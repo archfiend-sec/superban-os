@@ -331,7 +331,15 @@ class TestFullHealthAuditFixes(unittest.IsolatedAsyncioTestCase):
 
         # Tablet layout cascade fix present after desktop rule
         self.assertIn("@media (min-width: 768px) and (max-width: 850px)", html)
-        self.assertIn("width: 245px !important;", html)
+        self.assertIn("width: 240px !important;", html)
+
+        # Dashboard layout refinement checks
+        self.assertIn("--nav-h: 56px;", html)
+        self.assertIn("function showCurrentTargetDetail()", html)
+        self.assertIn("_kageTabScrollPositions", html)
+        self.assertIn('class="recon-user-cell"', html)
+        self.assertIn('class="recon-actions-cell"', html)
+        self.assertNotIn('<td style="padding: 11px 14px; display: flex;', html)
 
 
 if __name__ == "__main__":

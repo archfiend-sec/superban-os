@@ -74,8 +74,8 @@
   --line-soft: rgba(223, 231, 224, 0.07);
   --vermilion: #e0231c;
   --ember: #ff5a3c;
-  --pad: clamp(20px, 3.4vw, 56px);
-  --nav-h: 84px;
+  --pad: clamp(16px, 2.5vw, 32px);
+  --nav-h: 56px;
 }
 *, *::before, *::after { box-sizing: border-box; }
 html {
@@ -830,8 +830,8 @@ h1, h2, h3, h4 { font-family: 'Onest', sans-serif; font-weight: 400; margin: 0; 
   height: 6px;
   border-radius: 50%;
   background: var(--vermilion);
-  box-shadow: 0 0 8px var(--vermilion);
-  animation: pulseDot 1.4s infinite;
+  box-shadow: 0 0 4px rgba(224, 35, 28, 0.55);
+  flex-shrink: 0;
 }
 @keyframes pulseDot {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -898,8 +898,7 @@ h1, h2, h3, h4 { font-family: 'Onest', sans-serif; font-weight: 400; margin: 0; 
   height: 6px;
   border-radius: 50%;
   background: #34d399;
-  box-shadow: 0 0 6px #34d399;
-  animation: pulseDot 1.2s infinite;
+  box-shadow: 0 0 4px rgba(52, 211, 153, 0.45);
 }
 .btn-xs-outline {
   padding: 3px 8px;
@@ -919,9 +918,9 @@ h1, h2, h3, h4 { font-family: 'Onest', sans-serif; font-weight: 400; margin: 0; 
 .hud-body {
   flex: 1 1 auto;
   display: grid;
-  grid-template-columns: 295px minmax(0, 1fr);
+  grid-template-columns: 290px minmax(0, 1fr);
   overflow: hidden;
-  height: calc(100% - 40px);
+  height: calc(100% - 36px);
 }
 .hud-col {
   display: flex;
@@ -3568,27 +3567,27 @@ body.device-tablet #kage-mobile-dock {
    ═══════════════════════════════════════════════════════ */
 @media (min-width: 768px) and (max-width: 1180px) {
   :root {
-    --nav-h: 64px;
-    --pad: 18px;
+    --nav-h: 56px;
+    --pad: 14px;
   }
   .hud-body {
     display: grid !important;
-    grid-template-columns: 250px minmax(0, 1fr) !important;
+    grid-template-columns: 240px minmax(0, 1fr) !important;
     grid-template-rows: minmax(0, 1fr) !important;
     align-items: stretch !important;
-    height: calc(100% - 40px) !important;
+    height: calc(100% - 36px) !important;
   }
   .hud-col-left {
     display: flex !important;
     flex-direction: column !important;
-    width: 250px !important;
-    max-width: 250px !important;
-    min-width: 250px !important;
+    width: 240px !important;
+    max-width: 240px !important;
+    min-width: 240px !important;
     height: 100% !important;
     min-height: 0 !important;
     overflow: hidden !important;
-    border-right: 1px solid rgba(255, 255, 255, 0.1) !important;
-    background: rgba(8, 12, 18, 0.72) !important;
+    border-right: 1px solid rgba(255, 255, 255, 0.08) !important;
+    background: rgba(8, 12, 18, 0.85) !important;
   }
   .hud-col-center {
     display: flex !important;
@@ -3614,35 +3613,41 @@ body.device-tablet #kage-mobile-dock {
   /* Tablet Navigation Polish */
   .nav {
     height: 56px !important;
-    padding: 0 10px !important;
-    gap: 6px !important;
+    padding: 0 12px !important;
+    gap: 8px !important;
   }
   .brand {
     gap: 8px !important;
     flex-shrink: 0 !important;
   }
   .brand-tx i,
-  .hotkey-badge {
+  .hotkey-badge,
+  .nav-jp-sub {
     display: none !important;
   }
   .view-mode-pill {
     margin-left: 4px !important;
+    flex-shrink: 0 !important;
   }
   .view-pill-btn {
-    padding: 4px 8px !important;
-    font-size: 10px !important;
-    letter-spacing: 0.06em !important;
+    padding: 0 10px !important;
+    height: 28px !important;
+    font-size: 10.5px !important;
+    letter-spacing: 0.02em !important;
+    white-space: nowrap !important;
   }
   .nav-right-cluster {
     gap: 5px !important;
   }
   .kage-btn-pill {
-    padding: 5px 9px !important;
-    font-size: 10px !important;
+    padding: 0 10px !important;
+    height: 30px !important;
+    font-size: 10.5px !important;
+    white-space: nowrap !important;
   }
   .hud-top-bar {
-    padding: 0 8px !important;
-    gap: 6px !important;
+    padding: 0 10px !important;
+    gap: 8px !important;
   }
   .hud-sys-tag,
   .hud-top-bar .hud-divider {
@@ -3650,27 +3655,27 @@ body.device-tablet #kage-mobile-dock {
   }
   .hud-ticker-left,
   .hud-ticker-right {
-    gap: 5px !important;
+    gap: 6px !important;
   }
   .hud-ticker-center {
-    padding: 0 6px !important;
+    padding: 0 8px !important;
   }
   .hud-top-bar .btn-xs-outline {
-    padding: 2px 6px !important;
-    font-size: 8.5px !important;
+    padding: 3px 7px !important;
+    font-size: 9px !important;
   }
   .hud-tabs-bar {
-    padding: 6px 8px !important;
+    padding: 0 8px !important;
   }
   .kage-hud-tab {
     min-width: 0 !important;
-    padding: 6px 6px !important;
+    padding: 0 6px !important;
     gap: 4px !important;
     font-size: 10px !important;
   }
   .kage-tab-title {
     font-size: 10px !important;
-    letter-spacing: 0.04em !important;
+    letter-spacing: 0.02em !important;
   }
   .kage-tab-jp {
     display: none !important;
@@ -3702,12 +3707,12 @@ body.device-tablet #kage-mobile-dock {
 }
 @media (min-width: 851px) and (max-width: 1180px) {
   .hud-body {
-    grid-template-columns: 280px minmax(0, 1fr) !important;
+    grid-template-columns: 260px minmax(0, 1fr) !important;
   }
   .hud-col-left {
-    width: 280px !important;
-    max-width: 280px !important;
-    min-width: 280px !important;
+    width: 260px !important;
+    max-width: 260px !important;
+    min-width: 260px !important;
   }
 }
 
@@ -4295,32 +4300,35 @@ html, body {
 ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.45); }
 * { scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.22) transparent; }
 
-/* ── 03. TOP COMMAND BAR (Ultra-Sheer Frosted Glass Navigation) ── */
+/* ── 03. TOP COMMAND BAR (Crisp Enterprise Tactical Header) ── */
 .nav {
-  height: 56px !important;
-  background: rgba(10, 14, 22, 0.35) !important;
-  border-bottom: 1px solid var(--apple-glass-border) !important;
-  backdrop-filter: var(--apple-blur-nav) !important;
-  -webkit-backdrop-filter: var(--apple-blur-nav) !important;
-  padding: 0 20px !important;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2), var(--apple-glass-shine) !important;
-  transition: all var(--ease-apple) !important;
+  height: var(--nav-h, 56px) !important;
+  background: rgba(10, 14, 22, 0.92) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+  backdrop-filter: blur(16px) !important;
+  -webkit-backdrop-filter: blur(16px) !important;
+  padding: 0 16px !important;
+  gap: 10px !important;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35) !important;
+  transition: background var(--ease-apple) !important;
 }
 
 /* Brand Identity */
 .brand {
-  display: flex !important;
+  display: inline-flex !important;
   align-items: center !important;
-  gap: 12px !important;
+  gap: 10px !important;
+  flex-shrink: 0 !important;
+  white-space: nowrap !important;
   transition: opacity var(--ease-apple) !important;
 }
 .brand:hover {
-  opacity: 0.88;
+  opacity: 0.9;
 }
 .brand svg {
-  width: 28px !important;
-  height: 28px !important;
-  filter: drop-shadow(0 2px 8px rgba(255, 59, 48, 0.4));
+  width: 26px !important;
+  height: 26px !important;
+  flex-shrink: 0 !important;
 }
 .brand-tx b {
   font-family: var(--font-sans) !important;
@@ -4331,71 +4339,141 @@ html, body {
 }
 .brand-tx i {
   font-family: var(--font-mono) !important;
-  font-size: 8.5px !important;
-  letter-spacing: 0.22em !important;
+  font-size: 8px !important;
+  letter-spacing: 0.2em !important;
   color: var(--steel-grey) !important;
   font-style: normal !important;
   text-transform: uppercase !important;
-  margin-top: 1px !important;
+  margin-top: 2px !important;
 }
 
-/* Sanctuary vs War Room Mode Switcher (Apple Segmented Capsule) */
+/* Sanctuary vs War Room Mode Switcher (Compact Aligned Segmented Control) */
 .view-mode-pill {
-  background: rgba(255, 255, 255, 0.06) !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
-  border-radius: var(--apple-radius-pill) !important;
-  padding: 3px !important;
-  gap: 3px !important;
-  backdrop-filter: blur(16px) !important;
-  -webkit-backdrop-filter: blur(16px) !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.2) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  background: rgba(255, 255, 255, 0.04) !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  border-radius: 8px !important;
+  padding: 2px !important;
+  gap: 2px !important;
+  flex-shrink: 0 !important;
+  white-space: nowrap !important;
 }
 .view-pill-btn {
-  border-radius: var(--apple-radius-pill) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  height: 28px !important;
+  border-radius: 6px !important;
   font-family: var(--font-sans) !important;
   font-size: 11px !important;
-  letter-spacing: 0.03em !important;
+  letter-spacing: 0.02em !important;
   font-weight: 500 !important;
-  padding: 5px 14px !important;
-  color: rgba(255, 255, 255, 0.75) !important;
-  transition: all var(--ease-apple) !important;
+  padding: 0 11px !important;
+  white-space: nowrap !important;
+  color: rgba(255, 255, 255, 0.72) !important;
+  border: 1px solid transparent !important;
+  transition: background var(--ease-apple), color var(--ease-apple), border-color var(--ease-apple) !important;
 }
 .view-pill-btn:hover {
   color: #ffffff !important;
-  background: rgba(255, 255, 255, 0.08) !important;
+  background: rgba(255, 255, 255, 0.07) !important;
 }
 .view-pill-btn.active {
-  background: linear-gradient(180deg, rgba(255, 69, 58, 0.9) 0%, rgba(215, 30, 35, 0.95) 100%) !important;
+  background: rgba(224, 35, 28, 0.88) !important;
   color: #ffffff !important;
-  border: 1px solid rgba(255, 255, 255, 0.28) !important;
-  box-shadow: 0 2px 10px rgba(255, 59, 48, 0.45), var(--apple-glass-shine-intense) !important;
+  border-color: rgba(255, 110, 100, 0.4) !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3) !important;
 }
 .live-dot-pulse {
   background: #ffffff !important;
-  box-shadow: 0 0 8px rgba(255, 255, 255, 0.8) !important;
+  box-shadow: none !important;
 }
 
-/* Header Action Buttons (Frosted Transparent Pills) */
+/* Header Action Buttons (Consistent Height & Single-Line Alignment) */
 .kage-btn-pill {
-  background: rgba(255, 255, 255, 0.07) !important;
-  backdrop-filter: blur(16px) !important;
-  -webkit-backdrop-filter: blur(16px) !important;
-  border: 1px solid var(--apple-glass-border) !important;
-  color: rgba(255, 255, 255, 0.85) !important;
-  border-radius: var(--apple-radius-pill) !important;
-  padding: 5px 13px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  height: 32px !important;
+  padding: 0 12px !important;
+  border-radius: 7px !important;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid rgba(255, 255, 255, 0.11) !important;
+  color: rgba(255, 255, 255, 0.86) !important;
   font-size: 11px !important;
+  font-weight: 500 !important;
   font-family: var(--font-sans) !important;
   letter-spacing: 0.02em !important;
-  box-shadow: var(--apple-glass-shine), 0 2px 6px rgba(0, 0, 0, 0.15) !important;
-  transition: all var(--ease-apple) !important;
+  text-transform: none !important;
+  white-space: nowrap !important;
+  flex-shrink: 0 !important;
+  box-shadow: none !important;
+  transition: background var(--ease-apple), border-color var(--ease-apple), color var(--ease-apple) !important;
 }
 .kage-btn-pill:hover {
   color: #ffffff !important;
-  border-color: var(--apple-glass-border-bright) !important;
-  background: rgba(255, 255, 255, 0.14) !important;
-  box-shadow: var(--apple-glass-shine-intense), 0 4px 14px rgba(0, 0, 0, 0.25) !important;
-  transform: translateY(-0.5px) !important;
+  border-color: rgba(255, 255, 255, 0.24) !important;
+  background: rgba(255, 255, 255, 0.11) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+@media (max-width: 959px) and (min-width: 768px) {
+  .nav {
+    padding: 0 8px !important;
+    gap: 5px !important;
+  }
+  .brand svg {
+    width: 22px !important;
+    height: 22px !important;
+  }
+  .brand-tx b {
+    font-size: 12px !important;
+    letter-spacing: 0.08em !important;
+  }
+  .view-mode-pill {
+    margin-left: 2px !important;
+  }
+  .view-pill-btn {
+    padding: 0 7px !important;
+    height: 26px !important;
+    font-size: 9.5px !important;
+    gap: 4px !important;
+  }
+  .nav-right-cluster {
+    gap: 4px !important;
+  }
+  .kage-btn-pill {
+    padding: 0 7px !important;
+    height: 28px !important;
+    font-size: 9.5px !important;
+    gap: 4px !important;
+  }
+  .nav-vc-ext {
+    display: none !important;
+  }
+  #btn-audio.btn-round {
+    width: 28px !important;
+    height: 28px !important;
+  }
+}
+@media (max-width: 1365px) and (min-width: 960px) {
+  .nav-jp-sub,
+  .hotkey-badge {
+    display: none !important;
+  }
+  .nav {
+    padding: 0 12px !important;
+    gap: 8px !important;
+  }
+  .view-pill-btn {
+    padding: 0 9px !important;
+  }
+  .kage-btn-pill {
+    padding: 0 10px !important;
+    font-size: 10.5px !important;
+  }
 }
 .kage-btn-pill:active {
   transform: scale(0.97) !important;
@@ -4553,26 +4631,24 @@ html.warroom-active #vignette {
 @media (min-width: 768px) {
   /* Top Ticker Bar */
   .hud-top-bar {
-    height: 40px !important;
-    flex: 0 0 40px !important;
+    height: 36px !important;
+    flex: 0 0 36px !important;
     display: flex !important;
     align-items: center !important;
     justify-content: space-between !important;
-    background: rgba(10, 14, 22, 0.28) !important;
-    backdrop-filter: var(--apple-blur-card) !important;
-    -webkit-backdrop-filter: var(--apple-blur-card) !important;
-    border-bottom: 1px solid var(--apple-glass-border-subtle) !important;
-    padding: 0 16px !important;
+    background: rgba(12, 16, 24, 0.92) !important;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
+    padding: 0 14px !important;
     font-size: 10.5px !important;
     font-family: var(--font-mono) !important;
     gap: 12px !important;
     overflow: hidden !important;
-    box-shadow: var(--apple-glass-shine) !important;
+    box-shadow: none !important;
   }
   .hud-ticker-left {
     display: flex !important;
     align-items: center !important;
-    gap: 10px !important;
+    gap: 8px !important;
     flex: 0 0 auto !important;
     min-width: 0 !important;
     white-space: nowrap !important;
@@ -4581,11 +4657,11 @@ html.warroom-active #vignette {
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
-    flex: 1 1 auto !important;
+    flex: 1 1 0% !important;
     min-width: 0 !important;
     overflow: hidden !important;
     text-align: center !important;
-    padding: 0 14px !important;
+    padding: 0 10px !important;
   }
   .hud-target-title {
     display: inline-block !important;
@@ -4593,22 +4669,29 @@ html.warroom-active #vignette {
     overflow: hidden !important;
     text-overflow: ellipsis !important;
     white-space: nowrap !important;
-    color: var(--warm-white) !important;
+    color: var(--intel-cyan) !important;
     font-size: 11px !important;
     font-weight: 500 !important;
-    letter-spacing: 0.03em !important;
+    letter-spacing: 0.02em !important;
+    cursor: pointer !important;
+    padding: 2px 6px !important;
+    border-radius: 4px !important;
+    transition: background 0.15s ease !important;
+  }
+  .hud-target-title:hover {
+    background: rgba(56, 189, 248, 0.1) !important;
   }
   .hud-ticker-right {
     display: flex !important;
     align-items: center !important;
-    gap: 10px !important;
+    gap: 8px !important;
     flex: 0 0 auto !important;
     min-width: 0 !important;
     white-space: nowrap !important;
   }
   .hud-sys-tag {
     font-size: 9.5px !important;
-    letter-spacing: 0.14em !important;
+    letter-spacing: 0.12em !important;
     color: var(--signal-red) !important;
     font-weight: 600 !important;
   }
@@ -4619,10 +4702,10 @@ html.warroom-active #vignette {
   }
   .hud-blink-dot {
     background: var(--op-green) !important;
-    box-shadow: 0 0 8px var(--op-green) !important;
+    box-shadow: none !important;
   }
   .hud-divider {
-    color: var(--apple-glass-border-subtle) !important;
+    color: rgba(255, 255, 255, 0.16) !important;
     opacity: 0.8 !important;
   }
   #hud-target-group-name {
@@ -4632,31 +4715,32 @@ html.warroom-active #vignette {
     letter-spacing: 0.02em !important;
   }
   .btn-xs-outline {
-    background: rgba(255, 255, 255, 0.05) !important;
-    border: 1px solid var(--apple-glass-border) !important;
+    background: rgba(255, 255, 255, 0.04) !important;
+    border: 1px solid rgba(255, 255, 255, 0.12) !important;
     color: var(--steel-grey) !important;
-    border-radius: var(--apple-radius-pill) !important;
-    padding: 3px 9px !important;
+    border-radius: 5px !important;
+    padding: 3px 8px !important;
     font-size: 9px !important;
     font-family: var(--font-mono) !important;
     letter-spacing: 0.04em !important;
-    transition: all var(--ease-apple) !important;
-    box-shadow: var(--apple-glass-shine) !important;
+    transition: background var(--ease-apple), border-color var(--ease-apple), color var(--ease-apple) !important;
+    box-shadow: none !important;
+    white-space: nowrap !important;
   }
   .btn-xs-outline:hover, .btn-xs-outline.active {
     color: var(--warm-white) !important;
-    border-color: var(--apple-glass-border-bright) !important;
-    background: rgba(255, 255, 255, 0.12) !important;
+    border-color: rgba(255, 255, 255, 0.25) !important;
+    background: rgba(255, 255, 255, 0.1) !important;
   }
 
-  /* 2-Column Cockpit Grid (Maximized Live Intelligence Stage) */
+  /* 2-Column Cockpit Grid (Consistent Width & Unclipped Vertical Stage) */
   .hud-body {
     display: grid !important;
-    grid-template-columns: 310px minmax(0, 1fr) !important;
+    grid-template-columns: 290px minmax(0, 1fr) !important;
     grid-template-rows: minmax(0, 1fr) !important;
     flex: 1 1 0% !important;
-    height: calc(100% - 40px) !important;
-    max-height: calc(100% - 40px) !important;
+    height: calc(100% - 36px) !important;
+    max-height: calc(100% - 36px) !important;
     min-height: 0 !important;
     overflow: hidden !important;
     width: 100% !important;
@@ -4665,22 +4749,29 @@ html.warroom-active #vignette {
 }
 @media (min-width: 768px) and (max-width: 850px) {
   .hud-body {
-    grid-template-columns: 245px minmax(0, 1fr) !important;
+    grid-template-columns: 240px minmax(0, 1fr) !important;
   }
   .hud-col-left {
-    width: 245px !important;
-    max-width: 245px !important;
-    min-width: 245px !important;
+    width: 240px !important;
+    max-width: 240px !important;
+    min-width: 240px !important;
   }
 }
 @media (min-width: 851px) and (max-width: 1180px) {
   .hud-body {
-    grid-template-columns: 270px minmax(0, 1fr) !important;
+    grid-template-columns: 260px minmax(0, 1fr) !important;
   }
   .hud-col-left {
-    width: 270px !important;
-    max-width: 270px !important;
-    min-width: 270px !important;
+    width: 260px !important;
+    max-width: 260px !important;
+    min-width: 260px !important;
+  }
+}
+@media (min-width: 1181px) {
+  .hud-col-left {
+    width: 290px !important;
+    max-width: 290px !important;
+    min-width: 290px !important;
   }
 }
 @media (min-width: 768px) {
@@ -4845,38 +4936,49 @@ html.warroom-active #vignette {
 
 /* Tactical Strikes List */
 .hud-action-list {
-  gap: 3px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
 }
 .hud-action-btn {
-  background: rgba(255, 255, 255, 0.035) !important;
-  border: 1px solid rgba(255, 255, 255, 0.06) !important;
+  background: rgba(255, 255, 255, 0.03) !important;
+  border: 1px solid rgba(255, 255, 255, 0.07) !important;
   border-left: 2px solid transparent !important;
-  border-radius: var(--apple-radius-sm) !important;
-  color: var(--steel-grey) !important;
-  font-size: 11.5px !important;
-  padding: 8px 11px !important;
-  gap: 10px !important;
+  border-radius: 6px !important;
+  color: rgba(226, 232, 240, 0.85) !important;
+  font-size: 11px !important;
+  padding: 7px 10px !important;
+  gap: 8px !important;
+  min-width: 0 !important;
+  align-items: center !important;
   font-family: var(--font-sans) !important;
-  transition: all var(--ease-apple) !important;
+  transition: background var(--ease-apple), border-color var(--ease-apple), color var(--ease-apple) !important;
 }
-.hud-action-btn i {
+.hud-action-btn > span:first-of-type {
+  min-width: 0 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+}
+.hud-action-btn i,
+.hud-action-btn svg {
   color: var(--muted-grey) !important;
   flex-shrink: 0 !important;
   transition: color var(--ease-apple) !important;
 }
 .hud-action-btn:hover {
-  background: rgba(255, 255, 255, 0.09) !important;
-  border-color: var(--apple-glass-border) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
   border-left-color: var(--signal-red) !important;
-  color: var(--warm-white) !important;
-  transform: translateX(2px) !important;
-  box-shadow: var(--apple-glass-shine) !important;
+  color: #ffffff !important;
+  transform: none !important;
+  box-shadow: none !important;
 }
 .hud-action-btn:hover i {
   color: var(--signal-red) !important;
 }
 .hud-action-btn.danger {
-  border-color: rgba(255, 59, 48, 0.18) !important;
+  border-color: rgba(255, 59, 48, 0.2) !important;
 }
 .hud-action-btn.danger:hover {
   background: var(--signal-red-bg) !important;
@@ -4887,12 +4989,14 @@ html.warroom-active #vignette {
 .hud-tag-pill {
   font-family: var(--font-mono) !important;
   font-size: 8px !important;
-  letter-spacing: 0.08em !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.06em !important;
   color: var(--steel-grey) !important;
-  border: 1px solid var(--apple-glass-border) !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
   background: rgba(255, 255, 255, 0.04) !important;
   padding: 2px 6px !important;
-  border-radius: var(--apple-radius-pill) !important;
+  border-radius: 4px !important;
+  flex-shrink: 0 !important;
 }
 .hud-action-btn:hover .hud-tag-pill {
   border-color: var(--signal-red-bdr) !important;
@@ -4930,63 +5034,77 @@ html.warroom-active #vignette {
   color: var(--signal-red) !important;
 }
 
-/* ── 06. CENTRAL STAGE: SIGNAL WIRE & TABS (Transparent Segmented Bar) ── */
+/* ── 06. CENTRAL STAGE: ARCHITECTURAL MODULE TABS ── */
 .hud-tabs-bar {
-  background: rgba(10, 14, 22, 0.22) !important;
-  backdrop-filter: var(--apple-blur-card) !important;
-  -webkit-backdrop-filter: var(--apple-blur-card) !important;
-  border-bottom: 1px solid var(--apple-glass-border-subtle) !important;
+  background: rgba(11, 15, 23, 0.96) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
   width: 100% !important;
-  flex-shrink: 0 !important;
-  padding: 6px 14px !important;
+  height: 40px !important;
+  flex: 0 0 40px !important;
+  padding: 0 14px !important;
+  box-sizing: border-box !important;
 }
 .kage-hud-tabs {
   display: flex !important;
+  align-items: stretch !important;
   width: 100% !important;
-  gap: 3px !important;
+  height: 100% !important;
+  gap: 4px !important;
   border-bottom: none !important;
-  background: rgba(255, 255, 255, 0.04) !important;
-  border: 1px solid var(--apple-glass-border-subtle) !important;
-  border-radius: var(--apple-radius-pill) !important;
-  padding: 3px !important;
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
   overflow-x: auto !important;
+  overflow-y: hidden !important;
   scrollbar-width: none !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.15) !important;
+  box-shadow: none !important;
 }
 .kage-hud-tabs::-webkit-scrollbar {
   display: none !important;
 }
 .kage-hud-tab {
-  flex: 1 1 0 !important;
-  min-width: 125px !important;
+  flex: 0 0 auto !important;
+  min-width: 0 !important;
+  height: 100% !important;
   justify-content: center !important;
-  padding: 8px 14px !important;
-  border-bottom: none !important;
-  border-radius: var(--apple-radius-pill) !important;
-  color: var(--steel-grey) !important;
-  font-size: 11.5px !important;
-  gap: 8px !important;
-  transition: all var(--ease-apple) !important;
+  align-items: center !important;
+  padding: 0 11px !important;
+  border: none !important;
+  border-bottom: 2px solid transparent !important;
+  border-radius: 0 !important;
+  color: rgba(148, 163, 184, 0.85) !important;
+  font-size: 11px !important;
+  gap: 6px !important;
+  transition: background var(--ease-apple), color var(--ease-apple), border-color var(--ease-apple) !important;
   white-space: nowrap !important;
 }
 .kage-hud-tab:hover {
-  background: rgba(255, 255, 255, 0.07) !important;
+  background: rgba(255, 255, 255, 0.04) !important;
   color: var(--warm-white) !important;
 }
 .kage-hud-tab.active {
-  background: rgba(255, 255, 255, 0.14) !important;
-  border: 1px solid rgba(255, 255, 255, 0.22) !important;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2), var(--apple-glass-shine-intense) !important;
-  color: var(--warm-white) !important;
+  background: rgba(255, 255, 255, 0.06) !important;
+  border: none !important;
+  border-bottom: 2px solid var(--signal-red) !important;
+  box-shadow: none !important;
+  color: #ffffff !important;
 }
 .kage-tab-num {
-  font-family: var(--font-serif) !important;
-  font-size: 14px !important;
-  font-style: italic !important;
+  font-family: var(--font-mono) !important;
+  font-size: 10.5px !important;
+  font-style: normal !important;
+  font-weight: 600 !important;
   color: var(--muted-grey) !important;
 }
 .kage-hud-tab.active .kage-tab-num {
   color: var(--signal-red) !important;
+}
+.kage-tab-meta {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: baseline !important;
+  gap: 6px !important;
 }
 .kage-tab-title {
   font-family: var(--font-sans) !important;
@@ -4995,10 +5113,15 @@ html.warroom-active #vignette {
   letter-spacing: 0.03em !important;
 }
 .kage-tab-jp {
-  font-family: 'Noto Sans JP', sans-serif !important;
+  font-family: var(--font-mono) !important;
   font-size: 8.5px !important;
-  color: var(--steel-grey) !important;
-  letter-spacing: 0.12em !important;
+  color: rgba(148, 163, 184, 0.65) !important;
+  letter-spacing: 0.08em !important;
+}
+@media (max-width: 1439px) and (min-width: 768px) {
+  .kage-tab-jp {
+    display: none !important;
+  }
 }
 
 /* Stream Sub-Controls Bar (Ultra-Compact to Maximize Wiretap Message Feed) */
@@ -5041,25 +5164,32 @@ html.warroom-active #vignette {
 }
 @media (min-width: 768px) and (max-width: 1180px) {
   .hud-tabs-bar {
-    padding: 4px 8px !important;
+    height: 38px !important;
+    flex: 0 0 38px !important;
+    padding: 0 8px !important;
   }
   .kage-hud-tabs {
-    overflow: hidden !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
     gap: 2px !important;
   }
   .kage-hud-tab {
-    flex: 1 1 0 !important;
+    flex: 1 1 auto !important;
     min-width: 0 !important;
-    padding: 6px 4px !important;
+    padding: 0 6px !important;
     gap: 4px !important;
-    white-space: normal !important;
+    white-space: nowrap !important;
     text-align: center !important;
   }
+  .kage-tab-meta {
+    min-width: 0 !important;
+    gap: 0 !important;
+  }
   .kage-tab-num {
-    font-size: 11.5px !important;
+    font-size: 9.5px !important;
   }
   .kage-tab-title {
-    font-size: 9.5px !important;
+    font-size: 10px !important;
     letter-spacing: 0.02em !important;
   }
   .kage-tab-jp {
@@ -5067,7 +5197,7 @@ html.warroom-active #vignette {
   }
   .wiretap-sub-header {
     height: auto !important;
-    min-height: 26px !important;
+    min-height: 28px !important;
     padding: 4px 8px !important;
     flex-wrap: wrap !important;
     overflow: visible !important;
@@ -5183,10 +5313,26 @@ html.warroom-active #vignette {
   overflow-y: auto !important;
   overflow-x: hidden !important;
   box-sizing: border-box !important;
-  padding: 14px 18px 28px 18px !important;
+  padding: 12px 16px 24px 16px !important;
   overscroll-behavior-y: contain !important;
   touch-action: pan-y !important;
   -webkit-overflow-scrolling: touch !important;
+  scrollbar-width: thin !important;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent !important;
+}
+#tab-content-intel::-webkit-scrollbar,
+#tab-content-ghost::-webkit-scrollbar,
+#tab-content-alpha::-webkit-scrollbar,
+#wiretap-stream::-webkit-scrollbar {
+  width: 5px !important;
+  height: 5px !important;
+}
+#tab-content-intel::-webkit-scrollbar-thumb,
+#tab-content-ghost::-webkit-scrollbar-thumb,
+#tab-content-alpha::-webkit-scrollbar-thumb,
+#wiretap-stream::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16) !important;
+  border-radius: 4px !important;
 }
 
 /* High-Velocity 120 FPS Liquid Glass Cards (Zero-Jank Virtual Composite) */
@@ -5429,84 +5575,112 @@ html.warroom-active #vignette {
   line-height: 1.4 !important;
 }
 
-/* ── 08. MEMBER RECON TABLE (Transparent Data Sheet) ── */
+/* ── 08. MEMBER RECON TABLE (Crisp Structured Intelligence Grid) ── */
 .recon-table th, table[class="recon-table"] th {
-  background: rgba(14, 18, 28, 0.65) !important;
-  backdrop-filter: blur(16px) !important;
-  -webkit-backdrop-filter: blur(16px) !important;
-  color: var(--steel-grey) !important;
-  border-bottom: 1px solid var(--apple-glass-border) !important;
+  background: #0e1420 !important;
+  color: rgba(148, 163, 184, 0.9) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12) !important;
   font-family: var(--font-mono) !important;
-  font-size: 9px !important;
-  letter-spacing: 0.14em !important;
-  padding: 11px 14px !important;
-  position: sticky !important;
-  top: 0 !important;
-  z-index: 10 !important;
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+  font-size: 9.5px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.1em !important;
+  padding: 10px 14px !important;
+  text-transform: uppercase !important;
+  white-space: nowrap !important;
 }
 .recon-table td, table[class="recon-table"] td {
-  border-bottom: 1px solid var(--apple-glass-border-subtle) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
   font-size: 11px !important;
   padding: 10px 14px !important;
   color: var(--warm-white) !important;
+  vertical-align: middle !important;
 }
 .recon-table tr:hover td {
-  background: rgba(255, 255, 255, 0.06) !important;
+  background: rgba(255, 255, 255, 0.04) !important;
 }
 .recon-row {
   content-visibility: auto;
-  contain-intrinsic-size: 0 46px;
-  contain: layout paint;
+  contain-intrinsic-size: 0 52px;
 }
 .recon-table-scroll-wrap {
-  overscroll-behavior-x: contain;
-  overscroll-behavior-y: auto !important;
+  width: 100% !important;
+  overflow-x: auto !important;
+  overflow-y: hidden !important;
   -webkit-overflow-scrolling: touch !important;
-  contain: layout style;
+  overscroll-behavior-x: contain !important;
+}
+@media (min-width: 768px) {
+  .recon-table {
+    min-width: 780px !important;
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+}
+.recon-user-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.recon-actions-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 /* ── 09. PRIMARY & SECONDARY BUTTONS ── */
 .kage-action-btn, .kage-btn {
-  background: linear-gradient(180deg, rgba(255, 69, 58, 0.9) 0%, rgba(215, 30, 35, 0.95) 100%) !important;
-  border: 1px solid rgba(255, 255, 255, 0.28) !important;
-  border-radius: var(--apple-radius-sm) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  background: linear-gradient(180deg, rgba(224, 35, 28, 0.92) 0%, rgba(190, 24, 24, 0.96) 100%) !important;
+  border: 1px solid rgba(255, 110, 100, 0.35) !important;
+  border-radius: 6px !important;
   font-family: var(--font-sans) !important;
-  font-size: 11.5px !important;
-  letter-spacing: 0.03em !important;
+  font-size: 11px !important;
+  letter-spacing: 0.02em !important;
   font-weight: 600 !important;
-  padding: 9px 18px !important;
+  padding: 7px 13px !important;
   color: #ffffff !important;
-  box-shadow: 0 4px 16px rgba(255, 59, 48, 0.4), var(--apple-glass-shine-intense) !important;
-  transition: all var(--ease-apple) !important;
+  white-space: nowrap !important;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35) !important;
+  transition: background var(--ease-apple), border-color var(--ease-apple) !important;
 }
 .kage-action-btn:hover, .kage-btn:hover {
-  background: linear-gradient(180deg, rgba(255, 85, 75, 0.96) 0%, rgba(230, 40, 45, 1) 100%) !important;
-  border-color: rgba(255, 255, 255, 0.38) !important;
-  box-shadow: 0 6px 22px rgba(255, 59, 48, 0.55), var(--apple-glass-shine-intense) !important;
-  transform: translateY(-1px) !important;
+  background: linear-gradient(180deg, rgba(239, 50, 42, 0.98) 0%, rgba(205, 30, 30, 1) 100%) !important;
+  border-color: rgba(255, 160, 150, 0.5) !important;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4) !important;
+  transform: none !important;
 }
 .kage-action-btn:active, .kage-btn:active {
-  transform: scale(0.97) !important;
+  transform: scale(0.98) !important;
 }
 
 .kage-sub-btn {
-  background: rgba(255, 255, 255, 0.07) !important;
-  backdrop-filter: blur(14px) !important;
-  -webkit-backdrop-filter: blur(14px) !important;
-  border: 1px solid var(--apple-glass-border) !important;
-  border-radius: var(--apple-radius-sm) !important;
-  color: rgba(255, 255, 255, 0.85) !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  padding: 7px 12px !important;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid rgba(255, 255, 255, 0.11) !important;
+  border-radius: 6px !important;
+  color: rgba(255, 255, 255, 0.86) !important;
   font-family: var(--font-sans) !important;
   font-size: 11px !important;
-  box-shadow: var(--apple-glass-shine) !important;
-  transition: all var(--ease-apple) !important;
+  font-weight: 500 !important;
+  white-space: nowrap !important;
+  box-shadow: none !important;
+  transition: background var(--ease-apple), border-color var(--ease-apple), color var(--ease-apple) !important;
 }
 .kage-sub-btn:hover {
-  border-color: var(--apple-glass-border-bright) !important;
-  color: var(--warm-white) !important;
-  background: rgba(255, 255, 255, 0.12) !important;
-  box-shadow: var(--apple-glass-shine-intense) !important;
+  border-color: rgba(255, 255, 255, 0.24) !important;
+  color: #ffffff !important;
+  background: rgba(255, 255, 255, 0.1) !important;
+  box-shadow: none !important;
 }
 .kage-sub-btn:active {
   transform: scale(0.97) !important;
@@ -6036,10 +6210,13 @@ html.warroom-active #vignette {
     overflow-x: auto !important;
     -webkit-overflow-scrolling: touch !important;
   }
+  .recon-table colgroup {
+    display: none !important;
+  }
   .recon-table th, .recon-table td {
-    padding: 8px 10px !important;
-    font-size: 10px !important;
-    white-space: nowrap !important;
+    padding: 6px 0 !important;
+    font-size: 11px !important;
+    white-space: normal !important;
   }
 
   /* Apple iOS 18 Floating Island Dock */
@@ -6583,22 +6760,34 @@ html.warroom-active #vignette {
     min-height: 0 !important;
     overflow-y: auto !important;
     overflow-x: hidden !important;
-    padding: 16px !important;
+    padding: 12px 12px 14px 14px !important;
     -webkit-overflow-scrolling: touch !important;
     box-sizing: border-box !important;
+    scrollbar-width: thin !important;
+    scrollbar-color: rgba(255, 255, 255, 0.16) transparent !important;
+  }
+  .hud-left-scroll-area::-webkit-scrollbar {
+    width: 4px !important;
+  }
+  .hud-left-scroll-area::-webkit-scrollbar-track {
+    background: transparent !important;
+  }
+  .hud-left-scroll-area::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.16) !important;
+    border-radius: 4px !important;
+  }
+  .hud-left-scroll-area::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.3) !important;
   }
 
   .hud-left-footer-dock {
-    margin-top: auto !important;
+    margin-top: 14px !important;
     flex-shrink: 0 !important;
-    padding: 12px 16px 14px 16px !important;
-    background: rgba(12, 16, 26, 0.92) !important;
-    backdrop-filter: blur(24px) !important;
-    -webkit-backdrop-filter: blur(24px) !important;
-    border-top: 1px solid rgba(255, 255, 255, 0.12) !important;
-    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.12) !important;
-    border-radius: var(--apple-radius-md) !important;
-    z-index: 5 !important;
+    padding: 11px 12px 12px 12px !important;
+    background: rgba(14, 19, 28, 0.92) !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    box-shadow: none !important;
+    border-radius: 8px !important;
   }
 }
 
@@ -6624,12 +6813,11 @@ html.warroom-active #vignette {
 }
 
 .hud-pulse-dot-green {
-  width: 7px !important;
-  height: 7px !important;
+  width: 6px !important;
+  height: 6px !important;
   border-radius: 50% !important;
   background: #34c759 !important;
-  box-shadow: 0 0 8px #34c759 !important;
-  animation: pulseDotGreen 2s infinite ease-in-out !important;
+  box-shadow: 0 0 4px rgba(52, 199, 89, 0.5) !important;
   display: inline-block !important;
 }
 
@@ -6651,32 +6839,30 @@ html.warroom-active #vignette {
     overscroll-behavior-y: contain !important;
     display: flex !important;
     flex-direction: column !important;
-    padding: 14px 18px 48px 18px !important;
+    padding: 12px 16px 28px 16px !important;
     box-sizing: border-box !important;
-    scroll-behavior: smooth !important;
+    scroll-behavior: auto !important;
   }
 
   #tab-content-recon .sec-head {
     flex-shrink: 0 !important;
-    margin-bottom: 12px !important;
+    margin-bottom: 10px !important;
   }
 
   #recon-table-wrap {
     flex: none !important;
     width: 100% !important;
     height: auto !important;
-    min-height: 480px !important;
+    min-height: 360px !important;
     display: flex !important;
     flex-direction: column !important;
-    background: rgba(10, 14, 22, 0.72) !important;
-    backdrop-filter: blur(24px) !important;
-    -webkit-backdrop-filter: blur(24px) !important;
-    border: 1px solid rgba(255, 255, 255, 0.12) !important;
-    border-radius: 14px !important;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
-    overflow: visible !important;
+    background: rgba(12, 16, 24, 0.9) !important;
+    border: 1px solid rgba(255, 255, 255, 0.09) !important;
+    border-radius: 8px !important;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35) !important;
+    overflow: hidden !important;
     position: relative !important;
-    margin-bottom: 32px !important;
+    margin-bottom: 24px !important;
   }
 }
 
@@ -6798,25 +6984,22 @@ body.device-mobile #recon-table-wrap {
   touch-action: pan-y !important;
 }
 
-@media (min-width: 901px) {
+@media (min-width: 768px) {
   .recon-table-scroll-wrap {
     flex: none !important;
     width: 100% !important;
     height: auto !important;
     overflow-x: auto !important;
-    overflow-y: visible !important;
+    overflow-y: hidden !important;
     -webkit-overflow-scrolling: touch !important;
   }
 }
 
 .recon-table th, .recon-table thead th {
-  position: sticky !important;
-  top: 0 !important;
-  z-index: 10 !important;
-  background: rgba(14, 18, 27, 0.98) !important;
-  backdrop-filter: blur(16px) !important;
-  -webkit-backdrop-filter: blur(16px) !important;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.14) !important;
+  position: static !important;
+  z-index: 2 !important;
+  background: #0e1420 !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12) !important;
 }
 
 .recon-row:hover {
@@ -7090,15 +7273,15 @@ body.theme-light .kage-btn.secondary {
   </nav>
 
   <!-- DUAL MODE SWITCHER: SANCTUARY vs CYBER WAR ROOM HUD -->
-  <div class="view-mode-pill" style="margin-left: 10px;">
+  <div class="view-mode-pill" style="margin-left: 8px;">
     <button type="button" id="mode-btn-sanctuary" class="view-pill-btn" onclick="switchViewMode('sanctuary')" title="Sanctuary 3D Kyoto View">
       <i data-lucide="compass" style="width: 12px; height: 12px;"></i>
-      <span>Sanctuary // 閑雅</span>
+      <span>Sanctuary<span class="nav-jp-sub"> // 閑雅</span></span>
     </button>
     <button type="button" id="mode-btn-warroom" class="view-pill-btn active" onclick="switchViewMode('warroom')" title="Cyber War Room HUD (Hotkey: W)">
       <span class="live-dot-pulse"></span>
       <i data-lucide="shield-alert" style="width: 12px; height: 12px; color: var(--vermilion);"></i>
-      <span>War Room // 影</span>
+      <span>War Room<span class="nav-jp-sub"> // 影</span></span>
       <span class="hotkey-badge">W</span>
     </button>
   </div>
@@ -7132,7 +7315,7 @@ body.theme-light .kage-btn.secondary {
     <!-- Voice Chamber Apex -->
     <button type="button" onclick="openVCModal()" class="kage-btn-pill" title="Group Voice Chat Apex Controls">
       <i data-lucide="mic" style="width: 12px; height: 12px; color: var(--vermilion);"></i>
-      <span>Voice Chamber</span>
+      <span>Voice<span class="nav-vc-ext"> Chamber</span></span>
     </button>
 
     <!-- Forensic Search Engine -->
@@ -7145,7 +7328,7 @@ body.theme-light .kage-btn.secondary {
     <div class="kage-nav-dropdown-wrap" style="position: relative;">
       <button type="button" onclick="toggleNavToolsDropdown(event)" class="kage-btn-pill" title="Tactical Intelligence Modals">
         <i data-lucide="layers" style="width: 12px; height: 12px;"></i>
-        <span>Tools // 術策</span>
+        <span>Tools<span class="nav-jp-sub"> // 術策</span></span>
         <i data-lucide="chevron-down" style="width: 10px; height: 10px; opacity: 0.6;"></i>
       </button>
       <div id="nav-tools-dropdown" class="kage-nav-dropdown font-mono" style="display: none; position: absolute; right: 0; top: calc(100% + 8px); background: #080c10; border: 1px solid var(--line); border-radius: 4px; padding: 6px; min-width: 230px; box-shadow: 0 16px 40px rgba(0,0,0,0.85); z-index: 1000; flex-direction: column; gap: 3px;">
@@ -7238,7 +7421,7 @@ body.theme-light .kage-btn.secondary {
       </button>
     </div>
     <div class="hud-ticker-center">
-      <span id="hud-target-group-name" class="font-mono hud-target-title">Surveillance Active</span>
+      <button type="button" id="hud-target-group-name" onclick="showCurrentTargetDetail()" class="font-mono hud-target-title" title="Surveillance Active — click for full target details">Surveillance Active</button>
     </div>
     <div class="hud-ticker-right">
       <span class="font-mono text-muted" style="font-size: 11px;">INGESTION: <span id="hud-ingest-status" style="color: #34d399; font-weight: 600;">STREAMING</span></span>
@@ -7268,8 +7451,10 @@ body.theme-light .kage-btn.secondary {
       <div class="hud-left-scroll-area">
       <div class="hud-panel-title">
         <span><b style="color:var(--vermilion); font-family: 'JetBrains Mono', monospace;">01</b> // TARGET RECONNAISSANCE</span>
-        <span class="jp" style="font-size: 10px; color: var(--muted); letter-spacing: 0.15em;">偵察</span>
-        <button type="button" onclick="fetchDialogs()" class="btn-icon-xs" title="Refresh Dialogs"><i data-lucide="refresh-cw" style="width: 11px; height: 11px;"></i></button>
+        <span style="display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;">
+          <span class="jp" style="font-size: 10px; color: var(--muted); letter-spacing: 0.12em;">偵察</span>
+          <button type="button" onclick="fetchDialogs()" class="btn-icon-xs" title="Refresh Dialogs"><i data-lucide="refresh-cw" style="width: 11px; height: 11px;"></i></button>
+        </span>
       </div>
 
       <!-- Target Selector -->
@@ -7615,32 +7800,32 @@ body.theme-light .kage-btn.secondary {
       </div>
 
       <!-- TAB 4: MEMBER RECON MATRIX CONTAINER -->
-      <div id="tab-content-recon" class="kage-tab-hidden" style="display: none; flex-direction: column; overflow-y: auto; overflow-x: hidden; padding: 14px 18px 48px 18px; font-family: 'JetBrains Mono', monospace; scroll-behavior: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch;">
-        <div class="sec-head" style="margin-bottom: 18px;">
+      <div id="tab-content-recon" class="kage-tab-hidden" style="display: none; flex-direction: column; overflow-y: auto; overflow-x: hidden; padding: 12px 16px 28px 16px; font-family: 'JetBrains Mono', monospace; scroll-behavior: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch;">
+        <div class="sec-head" style="margin-bottom: 10px;">
           <span class="k"><b>04</b> — MEMBER RECONNAISSANCE GRID</span>
           <span class="rule"></span>
           <span class="k jp">偵察 // 衆生</span>
         </div>
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; border-bottom: 1px solid var(--line-soft); padding-bottom: 14px; flex-wrap: wrap; gap: 10px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; border-bottom: 1px solid var(--line-soft); padding-bottom: 10px; flex-wrap: wrap; gap: 8px;">
           <div>
-            <div style="font-size: 10px; letter-spacing: 0.2em; color: var(--muted); text-transform: uppercase;">DEEP PARTICIPANT RECONNAISSANCE</div>
-            <h3 style="font-size: 18px; color: var(--bone); font-weight: 500; margin-top: 4px; font-family: 'Onest', sans-serif;">Target Member Surveillance Grid</h3>
+            <div style="font-size: 9.5px; letter-spacing: 0.16em; color: var(--muted); text-transform: uppercase;">DEEP PARTICIPANT RECONNAISSANCE</div>
+            <h3 style="font-size: 16px; color: var(--bone); font-weight: 500; margin-top: 2px; font-family: 'Onest', sans-serif;">Target Member Surveillance Grid</h3>
           </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button type="button" onclick="start100kScan(100000)" id="btn-deep-scan-100k" class="kage-action-btn" style="background: linear-gradient(135deg, #059669, #10b981); color: #fff; border: 1px solid #34d399; font-weight: 700; box-shadow: 0 0 14px rgba(16, 185, 129, 0.35);">
-              <i data-lucide="zap" style="width: 14px; height: 14px;"></i> ⚡ 100K REPUTATION SCAN
+          <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center;">
+            <button type="button" onclick="start100kScan(100000)" id="btn-deep-scan-100k" class="kage-action-btn" style="background: linear-gradient(135deg, #059669, #10b981) !important; color: #fff; border: 1px solid #34d399 !important; font-weight: 700;">
+              <i data-lucide="zap" style="width: 13px; height: 13px;"></i> ⚡ 100K REPUTATION SCAN
             </button>
             <button type="button" onclick="start100kScan(10000)" id="btn-deep-scan-10k" class="kage-sub-btn" title="Quick scan of recent 10,000 messages">
               ⚡ 10K QUICK
             </button>
             <button type="button" onclick="runMemberRecon()" id="btn-run-recon" class="kage-sub-btn">
-              <i data-lucide="scan" style="width: 14px; height: 14px;"></i> SCAN MEMBERS
+              <i data-lucide="scan" style="width: 13px; height: 13px;"></i> SCAN MEMBERS
             </button>
             <button type="button" onclick="syncSavedChatCloudDB()" id="btn-saved-chat-sync" class="kage-sub-btn" style="color: #65C9E8; border-color: rgba(101,201,232,0.4);" title="Sync complete member reputation database & social graph to userbot Saved Messages ('me')">
-              <i data-lucide="cloud-upload" style="width: 12px; height: 12px;"></i> ☁️ SYNC TO SAVED CHAT
+              <i data-lucide="cloud-upload" style="width: 12px; height: 12px;"></i> SYNC TO SAVED CHAT
             </button>
             <button type="button" onclick="restoreSavedChatCloudDB()" id="btn-saved-chat-restore" class="kage-sub-btn" style="color: #38B98C; border-color: rgba(56,185,140,0.4);" title="Instant restore of group intelligence database directly from Telegram Saved Messages ('me')">
-              <i data-lucide="cloud-download" style="width: 12px; height: 12px;"></i> 📥 RESTORE CLOUD DB
+              <i data-lucide="cloud-download" style="width: 12px; height: 12px;"></i> RESTORE CLOUD DB
             </button>
             <button type="button" onclick="exportReconMembers()" id="btn-export-recon" class="kage-sub-btn">
               <i data-lucide="download" style="width: 12px; height: 12px;"></i> CSV Export
@@ -7649,8 +7834,8 @@ body.theme-light .kage-btn.secondary {
         </div>
 
         <!-- 100K DEEP SCAN REAL-TIME TELEMETRY PANEL -->
-        <div id="deep-scan-progress-panel" class="deep-scan-box" style="display: none; background: var(--deep-carbon); border: 1px solid var(--hairline); border-left: 3px solid var(--signal-red); border-radius: 4px; padding: 14px 18px; margin-bottom: 16px; box-shadow: 0 4px 24px rgba(0,0,0,0.7);">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
+        <div id="deep-scan-progress-panel" class="deep-scan-box" style="display: none; background: var(--deep-carbon); border: 1px solid var(--hairline); border-left: 3px solid var(--signal-red); border-radius: 6px; padding: 11px 14px; margin-bottom: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
             <div style="display: flex; align-items: center; gap: 10px;">
               <span class="loading-spin" style="width: 13px; height: 13px; border: 2px solid var(--signal-red); border-top-color: transparent;"></span>
               <span id="deep-scan-status-title" style="font-size: 11px; font-weight: 600; color: var(--warm-white); letter-spacing: 0.14em; font-family: var(--font-mono);">DEEP REPUTATION SCAN IN PROGRESS</span>
@@ -7664,15 +7849,15 @@ body.theme-light .kage-btn.secondary {
           <div style="width: 100%; height: 5px; background: rgba(255,255,255,0.06); border-radius: 3px; overflow: hidden; position: relative;">
             <div id="deep-scan-progress-fill" style="width: 0%; height: 100%; background: linear-gradient(90deg, var(--signal-red), var(--burnt-orange)); transition: width 0.3s ease;"></div>
           </div>
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-size: 10.5px; font-family: var(--font-mono); color: var(--steel-grey);">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 10.5px; font-family: var(--font-mono); color: var(--steel-grey);">
             <span id="deep-scan-counts-label" style="color: var(--warm-white);">Starting deep scan...</span>
             <span id="deep-scan-members-label" style="color: var(--op-green);">0 unique members profiled</span>
           </div>
         </div>
 
         <!-- AUTOMATED RECONNAISSANCE: DAILY 100K REPUTATION SCANNER -->
-        <div id="recon-auto-schedule-panel" style="background: rgba(10, 14, 20, 0.95); border: 1px solid var(--line-soft); border-left: 3px solid #10b981; border-radius: 4px; padding: 12px 16px; margin-bottom: 14px; box-shadow: 0 4px 20px rgba(0,0,0,0.5);">
-          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+        <div id="recon-auto-schedule-panel" style="background: rgba(10, 14, 20, 0.92); border: 1px solid var(--line-soft); border-left: 3px solid #10b981; border-radius: 6px; padding: 10px 14px; margin-bottom: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
             <div style="display: flex; align-items: center; gap: 10px;">
               <span id="recon-sched-pulse" style="width: 8px; height: 8px; border-radius: 50%; background: #6b7280; display: inline-block;"></span>
               <span style="font-size: 11px; font-weight: 700; color: var(--bone); letter-spacing: 0.14em; text-transform: uppercase;">
@@ -7778,8 +7963,8 @@ body.theme-light .kage-btn.secondary {
           </div>
         </div>
 
-        <div style="display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center;">
-          <input type="text" id="recon-search-filter" oninput="filterReconTable()" placeholder="Filter by name, @handle, or ID..." style="background: var(--bg-card, #030609); border: 1px solid var(--line-soft); border-radius: 4px; padding: 6px 12px; font-size: 11px; color: var(--bone); width: 240px;" />
+        <div style="display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; align-items: center;">
+          <input type="text" id="recon-search-filter" oninput="filterReconTable()" placeholder="Filter by name, @handle, or ID..." style="background: var(--bg-card, #030609); border: 1px solid var(--line-soft); border-radius: 5px; padding: 6px 10px; font-size: 11px; color: var(--bone); flex: 1 1 200px; max-width: 260px; min-width: 160px;" />
           <button type="button" onclick="setReconFilter('all')" id="recon-flt-all" class="flt-btn active" style="font-size: 10px;">ALL</button>
           <button type="button" onclick="setReconFilter('chatters')" id="recon-flt-chatters" class="flt-btn" style="font-size: 10px;">🔥 TOP CHATTERS (10+ MSGS)</button>
           <button type="button" onclick="setReconFilter('verified')" id="recon-flt-verified" class="flt-btn" style="font-size: 10px;">🛡️ HIGH REPUTATION (80%+)</button>
@@ -10341,14 +10526,17 @@ body.theme-light .kage-btn.secondary {
       const mobTitleEl = document.getElementById('nav-mob-group-title');
       if (mobTitleEl) mobTitleEl.innerText = _cachedTitle;
       const titleEl = document.getElementById('hud-target-group-name');
-      if (titleEl) titleEl.innerText = _cachedTitle;
-      if (currentSelectedGroupId && typeof syncDeepScanJobStatus === 'function') {
+      if (titleEl) {
+        titleEl.innerText = _cachedTitle;
+        titleEl.title = `${_cachedTitle} — Click to view full target details`;
+      }
+      if (typeof isOwnerVerified !== 'undefined' && isOwnerVerified && currentSelectedGroupId && typeof syncDeepScanJobStatus === 'function') {
         syncDeepScanJobStatus(currentSelectedGroupId);
       }
     });
   } else {
     window.addEventListener('DOMContentLoaded', () => {
-      if (currentSelectedGroupId && typeof syncDeepScanJobStatus === 'function') {
+      if (typeof isOwnerVerified !== 'undefined' && isOwnerVerified && currentSelectedGroupId && typeof syncDeepScanJobStatus === 'function') {
         syncDeepScanJobStatus(currentSelectedGroupId);
       }
     });
@@ -11198,6 +11386,19 @@ body.theme-light .kage-btn.secondary {
     return normalizeGroupId(gid1) === normalizeGroupId(gid2);
   }
 
+  function showCurrentTargetDetail() {
+    const activeGid = getActiveGroupId();
+    const selectedGroup = dialogsList.find(d => isSameGroup(d.id, activeGid));
+    if (selectedGroup) {
+      const countText = selectedGroup.members_count ? ` • ${Number(selectedGroup.members_count).toLocaleString()} members` : '';
+      showToast(`🎯 ${selectedGroup.title}${countText} (ID: ${selectedGroup.id})`, 'info');
+    } else {
+      const titleEl = document.getElementById('hud-target-group-name');
+      const txt = titleEl ? titleEl.innerText : 'No group selected';
+      showToast(`🎯 Target: ${txt}`, 'info');
+    }
+  }
+
   function syncGroupSelect(val) {
     syncDefconStatus(val);
     if (!val) return;
@@ -11213,8 +11414,12 @@ body.theme-light .kage-btn.secondary {
     const selectedGroup = dialogsList.find(d => isSameGroup(d.id, currentSelectedGroupId));
     if (selectedGroup) {
       localStorage.setItem('kage_selected_group_title', selectedGroup.title);
+      const fullLabel = `${selectedGroup.title} (${selectedGroup.members_count || '?'} members)`;
       const titleEl = document.getElementById('hud-target-group-name');
-      if (titleEl) titleEl.innerText = `${selectedGroup.title} (${selectedGroup.members_count || '?'} members)`;
+      if (titleEl) {
+        titleEl.innerText = fullLabel;
+        titleEl.title = `${fullLabel} (ID: ${selectedGroup.id})`;
+      }
       const badge = document.getElementById('wiretap-target-badge');
       if (badge && wiretapScope === 'current') {
         badge.innerText = `TARGET: ${selectedGroup.title}`;
@@ -11416,8 +11621,12 @@ body.theme-light .kage-btn.secondary {
       const selectedGroup = dialogsList.find(d => isSameGroup(d.id, currentSelectedGroupId));
       if (selectedGroup) {
         localStorage.setItem('kage_selected_group_title', selectedGroup.title);
+        const fullLabel = `${selectedGroup.title} (${selectedGroup.members_count || '?'} members)`;
         const titleEl = document.getElementById('hud-target-group-name');
-        if (titleEl) titleEl.innerText = `${selectedGroup.title} (${selectedGroup.members_count || '?'} members)`;
+        if (titleEl) {
+          titleEl.innerText = fullLabel;
+          titleEl.title = `${fullLabel} (ID: ${selectedGroup.id})`;
+        }
         const badge = document.getElementById('wiretap-target-badge');
         if (badge && wiretapScope === 'current') {
           badge.innerText = `TARGET: ${selectedGroup.title}`;
@@ -16988,7 +17197,16 @@ body.theme-light .kage-btn.secondary {
   let currentReconFilter = 'all';
   let centerGhostFilter = 'all';
 
+  const _kageTabScrollPositions = {};
   function switchCenterTab(tab, skipHistory = false) {
+    if (activeCenterTab) {
+      const prevEl = activeCenterTab === 'wiretap'
+        ? document.getElementById('wiretap-stream')
+        : document.getElementById(`tab-content-${activeCenterTab}`);
+      if (prevEl) {
+        _kageTabScrollPositions[activeCenterTab] = prevEl.scrollTop || 0;
+      }
+    }
     activeCenterTab = tab;
     if (!skipHistory && window.history && window.history.pushState) {
       if (tab !== 'wiretap') {
@@ -17042,9 +17260,21 @@ body.theme-light .kage-btn.secondary {
     }
 
     if (tab === 'wiretap') {
-      scrollWiretapToBottom(true);
+      if (typeof _kageTabScrollPositions.wiretap === 'number' && (!wiretapAutoScroll || userScrolledUpWiretap)) {
+        const wsEl = document.getElementById('wiretap-stream');
+        if (wsEl) wsEl.scrollTop = _kageTabScrollPositions.wiretap;
+      } else {
+        scrollWiretapToBottom(true);
+      }
       if (typeof updateWiretapScrollButtons === 'function') {
         updateWiretapScrollButtons(wiretapAutoScroll, !userScrolledUpWiretap && wiretapAutoScroll ? 'SCROLL: AUTO' : 'SCROLL: PAUSED (RESUME ↓)');
+      }
+    } else if (typeof _kageTabScrollPositions[tab] === 'number') {
+      const targetContent = document.getElementById(`tab-content-${tab}`);
+      if (targetContent) {
+        requestAnimationFrame(() => {
+          targetContent.scrollTop = _kageTabScrollPositions[tab];
+        });
       }
     }
     if (tab === 'alpha') refreshAlphaRadar();
@@ -18328,63 +18558,77 @@ body.theme-light .kage-btn.secondary {
 
     wrap.innerHTML = `
       <div class="recon-table-scroll-wrap">
-        <table class="recon-table" style="width: 100%; border-collapse: separate; border-spacing: 0; font-size: 11px; text-align: left;">
+        <table class="recon-table" style="width: 100%; border-collapse: collapse; font-size: 11px; text-align: left;">
+          <colgroup>
+            <col style="width: 24%;">
+            <col style="width: 17%;">
+            <col style="width: 20%;">
+            <col style="width: 12%;">
+            <col style="width: 15%;">
+            <col style="width: 12%;">
+          </colgroup>
           <thead>
-            <tr style="color: rgba(255, 255, 255, 0.7); background: rgba(14, 18, 27, 0.98); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);">
-              <th style="padding: 12px 14px; position: sticky; top: 0; z-index: 10; background: rgba(14, 18, 27, 0.98); border-bottom: 1px solid rgba(255, 255, 255, 0.12);">PARTICIPANT</th>
-              <th style="padding: 12px 14px; position: sticky; top: 0; z-index: 10; background: rgba(14, 18, 27, 0.98); border-bottom: 1px solid rgba(255, 255, 255, 0.12);">HANDLE / ID</th>
-              <th style="padding: 12px 14px; position: sticky; top: 0; z-index: 10; background: rgba(14, 18, 27, 0.98); border-bottom: 1px solid rgba(255, 255, 255, 0.12);">REPUTATION (100K)</th>
-              <th style="padding: 12px 14px; position: sticky; top: 0; z-index: 10; background: rgba(14, 18, 27, 0.98); border-bottom: 1px solid rgba(255, 255, 255, 0.12);">MESSAGES</th>
-              <th style="padding: 12px 14px; position: sticky; top: 0; z-index: 10; background: rgba(14, 18, 27, 0.98); border-bottom: 1px solid rgba(255, 255, 255, 0.12);">ACTIVITY &amp; TENURE</th>
-              <th style="padding: 12px 14px; position: sticky; top: 0; z-index: 10; background: rgba(14, 18, 27, 0.98); border-bottom: 1px solid rgba(255, 255, 255, 0.12); text-align: right;">INTEL ACTION</th>
+            <tr>
+              <th>PARTICIPANT</th>
+              <th>HANDLE / ID</th>
+              <th>REPUTATION (100K)</th>
+              <th style="text-align: right;">MESSAGES</th>
+              <th>ACTIVITY &amp; TENURE</th>
+              <th style="text-align: right;">INTEL ACTION</th>
             </tr>
           </thead>
           <tbody>
             ${members.slice(0, 250).map(m => {
               const initial = (m.full_name || 'U').charAt(0).toUpperCase();
               const color = m.trust_color || '#38bdf8';
+              const firstSeenText = m.first_seen ? m.first_seen.split('T')[0] : (m.vintage || 'Active');
+              const lastSeenText = m.last_seen ? ('Last: ' + (m.last_seen.includes('T') ? m.last_seen.split('T')[0] : m.last_seen)) : 'Observed in radar';
+              const archetypeLabel = m.persona_archetype ? escapeHtml(m.persona_archetype.split('//')[0].trim()) : '';
               return `
-                <tr class="recon-row" style="border-bottom: 1px solid rgba(255, 255, 255, 0.06); transition: background 0.15s ease;">
-                  <td style="padding: 11px 14px; display: flex; align-items: center; gap: 9px;">
-                    <div style="width: 26px; height: 26px; border-radius: 50%; background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.14); display: grid; place-items: center; font-size: 11px; font-weight: 600; color: #ffffff; flex-shrink: 0;">
-                      ${initial}
-                    </div>
-                    <div style="min-width: 0;">
-                      <span style="font-weight: 600; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; max-width: 180px;" title="${escapeHtml(m.full_name || 'Anonymous')}">${escapeHtml(m.full_name || 'Anonymous')}</span>
-                      ${m.is_premium ? '<span style="color: #c084fc; margin-right: 4px; font-size: 10px;" title="Telegram Premium">⭐ Premium</span>' : ''}
-                      ${m.is_verified ? '<span style="color: #34d399; font-size: 10px;" title="Telegram Verified">✓ Verified</span>' : ''}
+                <tr class="recon-row">
+                  <td>
+                    <div class="recon-user-cell">
+                      <div style="width: 28px; height: 28px; border-radius: 50%; background: rgba(255, 255, 255, 0.07); border: 1px solid rgba(255, 255, 255, 0.14); display: grid; place-items: center; font-size: 11px; font-weight: 600; color: #ffffff; flex-shrink: 0;">
+                        ${initial}
+                      </div>
+                      <div style="min-width: 0; flex: 1 1 auto;">
+                        <span style="font-weight: 600; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; max-width: 190px;" title="${escapeHtml(m.full_name || 'Anonymous')}">${escapeHtml(m.full_name || 'Anonymous')}</span>
+                        ${(m.is_premium || m.is_verified) ? `<div style="display: flex; align-items: center; gap: 6px; margin-top: 2px; flex-wrap: wrap;">${m.is_premium ? '<span style="color: #c084fc; font-size: 9.5px; white-space: nowrap;" title="Telegram Premium">⭐ Premium</span>' : ''}${m.is_verified ? '<span style="color: #34d399; font-size: 9.5px; white-space: nowrap;" title="Telegram Verified">✓ Verified</span>' : ''}</div>` : ''}
+                      </div>
                     </div>
                   </td>
-                  <td style="padding: 11px 14px; color: rgba(255, 255, 255, 0.7); font-family: 'JetBrains Mono', monospace; font-size: 10.5px;">
+                  <td style="color: rgba(255, 255, 255, 0.72); font-family: 'JetBrains Mono', monospace; font-size: 10.5px; white-space: nowrap;">
                     ${m.username ? '@' + escapeHtml(m.username) : '#' + m.id}
                   </td>
-                  <td style="padding: 11px 14px;">
-                    <span class="badge" style="font-size: 9px; padding: 3px 8px; border-radius: 6px; background: ${color}15; border: 1px solid ${color}; color: ${color}; font-weight: 700; white-space: nowrap; font-family: 'JetBrains Mono', monospace;">
+                  <td>
+                    <span class="badge" style="font-size: 9px; padding: 3px 8px; border-radius: 5px; background: ${color}18; border: 1px solid ${color}; color: ${color}; font-weight: 700; white-space: nowrap; font-family: 'JetBrains Mono', monospace;">
                       ${m.trust_score || 50}% ${m.trust_level || 'NEUTRAL'}
                     </span>
-                    ${m.persona_archetype ? `<div style="font-size: 8.5px; color: #38bdf8; margin-top: 3px; font-weight: 600;">🤖 ${escapeHtml(m.persona_archetype.split('//')[0].trim())}</div>` : ''}
+                    ${archetypeLabel ? `<div style="font-size: 9px; color: #38bdf8; margin-top: 3px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 185px;" title="${archetypeLabel}">🤖 ${archetypeLabel}</div>` : ''}
                   </td>
-                  <td style="padding: 11px 14px;">
+                  <td style="text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap;">
                     <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono', monospace;">
                       ${(m.message_count || 0).toLocaleString()} <span style="color: rgba(255, 255, 255, 0.45); font-size: 9px; font-weight: 400;">msgs</span>
-                      ${m.reactions_received ? `<span style="color: #f59e0b; margin-left: 5px;" title="${m.reactions_received} reactions received">🔥 ${m.reactions_received}</span>` : ''}
+                    </div>
+                    ${m.reactions_received ? `<div style="color: #f59e0b; font-size: 9.5px; margin-top: 2px;" title="${m.reactions_received} reactions received">🔥 ${m.reactions_received}</div>` : ''}
+                  </td>
+                  <td style="white-space: nowrap;">
+                    <div style="font-size: 10.5px; color: rgba(255, 255, 255, 0.85); white-space: nowrap;">
+                      ${escapeHtml(firstSeenText)}
+                    </div>
+                    <div style="font-size: 9.5px; color: rgba(255, 255, 255, 0.5); white-space: nowrap; margin-top: 2px;">
+                      ${escapeHtml(lastSeenText)}
                     </div>
                   </td>
-                  <td style="padding: 11px 14px;">
-                    <div style="font-size: 10px; color: rgba(255, 255, 255, 0.8);">
-                      ${m.first_seen ? m.first_seen.split('T')[0] : (m.vintage || 'Active')}
+                  <td style="text-align: right; white-space: nowrap;">
+                    <div class="recon-actions-cell">
+                      <button type="button" onclick="openWiretapDossier(${m.id}, '${escapeQuote(m.full_name)}', '${m.username || ''}')" class="act-pill" style="padding: 4px 10px; font-size: 10px; border-radius: 5px;">
+                        Dossier
+                      </button>
+                      <button type="button" onclick="quickAddWatchdog('user', '${m.username ? '@' + m.username : m.id}')" class="act-pill danger" style="padding: 4px 10px; font-size: 10px; border-radius: 5px;">
+                        Track
+                      </button>
                     </div>
-                    <div style="font-size: 9px; color: rgba(255, 255, 255, 0.45);">
-                      ${m.last_seen ? 'Last: ' + (m.last_seen.includes('T') ? m.last_seen.split('T')[0] : m.last_seen) : 'Observed in radar'}
-                    </div>
-                  </td>
-                  <td style="padding: 11px 14px; text-align: right;">
-                    <button type="button" onclick="openWiretapDossier(${m.id}, '${escapeQuote(m.full_name)}', '${m.username || ''}')" class="act-pill" style="padding: 4px 10px; font-size: 10px; border-radius: 6px;">
-                      Dossier
-                    </button>
-                    <button type="button" onclick="quickAddWatchdog('user', '${m.username ? '@' + m.username : m.id}')" class="act-pill danger" style="padding: 4px 10px; font-size: 10px; border-radius: 6px; margin-left: 4px;">
-                      Track
-                    </button>
                   </td>
                 </tr>
               `;
@@ -18392,7 +18636,7 @@ body.theme-light .kage-btn.secondary {
           </tbody>
         </table>
       </div>
-      <div class="recon-table-dock-footer" style="flex-shrink: 0; padding: 10px 16px; background: rgba(12, 16, 26, 0.95); border-top: 1px solid rgba(255, 255, 255, 0.08); display: flex; justify-content: space-between; align-items: center; font-size: 10px; color: rgba(255, 255, 255, 0.6); font-family: 'JetBrains Mono', monospace;">
+      <div class="recon-table-dock-footer" style="flex-shrink: 0; padding: 9px 14px; background: rgba(12, 16, 26, 0.96); border-top: 1px solid rgba(255, 255, 255, 0.08); display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 10px; color: rgba(255, 255, 255, 0.6); font-family: 'JetBrains Mono', monospace;">
         <span style="display: flex; align-items: center; gap: 6px;">
           <span style="width: 6px; height: 6px; border-radius: 50%; background: #10b981; display: inline-block;"></span>
           <span>RECON DATABASE ACTIVE • 0 SENSOR LEAKS</span>
