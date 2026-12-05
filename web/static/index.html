@@ -5039,6 +5039,48 @@ html.warroom-active #vignette {
 #wiretap-controls-sub::-webkit-scrollbar {
   display: none !important;
 }
+@media (min-width: 768px) and (max-width: 1180px) {
+  .hud-tabs-bar {
+    padding: 4px 8px !important;
+  }
+  .kage-hud-tabs {
+    overflow: hidden !important;
+    gap: 2px !important;
+  }
+  .kage-hud-tab {
+    flex: 1 1 0 !important;
+    min-width: 0 !important;
+    padding: 6px 4px !important;
+    gap: 4px !important;
+    white-space: normal !important;
+    text-align: center !important;
+  }
+  .kage-tab-num {
+    font-size: 11.5px !important;
+  }
+  .kage-tab-title {
+    font-size: 9.5px !important;
+    letter-spacing: 0.02em !important;
+  }
+  .kage-tab-jp {
+    display: none !important;
+  }
+  .wiretap-sub-header {
+    height: auto !important;
+    min-height: 26px !important;
+    padding: 4px 8px !important;
+    flex-wrap: wrap !important;
+    overflow: visible !important;
+  }
+  #wiretap-controls-sub {
+    flex-wrap: wrap !important;
+    white-space: normal !important;
+    overflow: visible !important;
+    gap: 4px !important;
+    height: auto !important;
+    width: 100% !important;
+  }
+}
 .hud-filter-toggle {
   background: rgba(255, 255, 255, 0.04) !important;
   border: 1px solid var(--apple-glass-border) !important;
