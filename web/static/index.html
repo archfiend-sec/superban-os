@@ -7043,6 +7043,45 @@ body.device-mobile #recon-table-wrap {
   }
 }
 
+/* Compact header allocation for 320px ultra-narrow phones so .mob-action-pill never overflows */
+@media (max-width: 359px) {
+  .nav {
+    padding: 0 8px !important;
+    gap: 4px !important;
+  }
+  .nav .brand {
+    gap: 5px !important;
+    flex-shrink: 0 !important;
+  }
+  .nav .brand svg {
+    width: 22px !important;
+    height: 22px !important;
+  }
+  .nav .brand-tx b {
+    font-size: 12px !important;
+    letter-spacing: 0.05em !important;
+  }
+  .nav .brand-tx i {
+    display: none !important;
+  }
+  .nav-mob-group-pill {
+    min-width: 0 !important;
+    max-width: 108px !important;
+    flex: 1 1 0 !important;
+    margin: 0 !important;
+    padding: 4px 6px !important;
+    gap: 4px !important;
+    font-size: 10px !important;
+  }
+  #nav-mob-group-title {
+    font-size: 10px !important;
+  }
+  .nav-right-cluster,
+  .nav-mobile-actions {
+    gap: 4px !important;
+  }
+}
+
 /* ── LIGHT THEME COMPLETE TERMINAL OVERRIDES (FINAL CASCADE PASS) ── */
 body.theme-light #kage-mobile-dock,
 body.theme-light .kage-dock {
