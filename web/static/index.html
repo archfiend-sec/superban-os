@@ -3614,28 +3614,76 @@ body.device-tablet #kage-mobile-dock {
   /* Tablet Navigation Polish */
   .nav {
     height: 56px !important;
-    padding: 0 14px !important;
-    gap: 8px !important;
+    padding: 0 10px !important;
+    gap: 6px !important;
   }
   .brand {
     gap: 8px !important;
+    flex-shrink: 0 !important;
   }
-  .brand-tx i {
+  .brand-tx i,
+  .hotkey-badge {
     display: none !important;
   }
   .view-mode-pill {
-    margin-left: 6px !important;
+    margin-left: 4px !important;
   }
   .view-pill-btn {
-    padding: 4px 10px !important;
-    font-size: 10.5px !important;
+    padding: 4px 8px !important;
+    font-size: 10px !important;
+    letter-spacing: 0.06em !important;
   }
   .nav-right-cluster {
-    gap: 6px !important;
+    gap: 5px !important;
   }
   .kage-btn-pill {
-    padding: 5px 10px !important;
-    font-size: 10.5px !important;
+    padding: 5px 9px !important;
+    font-size: 10px !important;
+  }
+  .hud-top-bar {
+    padding: 0 8px !important;
+    gap: 6px !important;
+  }
+  .hud-sys-tag,
+  .hud-top-bar .hud-divider {
+    display: none !important;
+  }
+  .hud-ticker-left,
+  .hud-ticker-right {
+    gap: 5px !important;
+  }
+  .hud-ticker-center {
+    padding: 0 6px !important;
+  }
+  .hud-top-bar .btn-xs-outline {
+    padding: 2px 6px !important;
+    font-size: 8.5px !important;
+  }
+  .hud-tabs-bar {
+    padding: 6px 8px !important;
+  }
+  .kage-hud-tab {
+    min-width: 0 !important;
+    padding: 6px 6px !important;
+    gap: 4px !important;
+    font-size: 10px !important;
+  }
+  .kage-tab-title {
+    font-size: 10px !important;
+    letter-spacing: 0.04em !important;
+  }
+  .kage-tab-jp {
+    display: none !important;
+  }
+  .wiretap-sub-header {
+    height: auto !important;
+    min-height: 26px !important;
+    padding: 4px 8px !important;
+  }
+  #wiretap-controls-sub {
+    flex-wrap: wrap !important;
+    white-space: normal !important;
+    gap: 4px !important;
   }
   /* Tablet Voice Chamber Apex Audio Suite */
   #vc-audio-suite > div:first-child {
@@ -4614,6 +4662,28 @@ html.warroom-active #vignette {
     width: 100% !important;
     align-items: stretch !important;
   }
+}
+@media (min-width: 768px) and (max-width: 850px) {
+  .hud-body {
+    grid-template-columns: 245px minmax(0, 1fr) !important;
+  }
+  .hud-col-left {
+    width: 245px !important;
+    max-width: 245px !important;
+    min-width: 245px !important;
+  }
+}
+@media (min-width: 851px) and (max-width: 1180px) {
+  .hud-body {
+    grid-template-columns: 270px minmax(0, 1fr) !important;
+  }
+  .hud-col-left {
+    width: 270px !important;
+    max-width: 270px !important;
+    min-width: 270px !important;
+  }
+}
+@media (min-width: 768px) {
   .hud-col {
     padding: 0 !important;
     height: 100% !important;
@@ -6392,12 +6462,12 @@ html.warroom-active #vignette {
   margin-top: 20px !important;
   font-size: 9px !important;
   color: #64748b !important;
-  letter-spacing: 0.08em !important;
+  letter-spacing: 0.06em !important;
   text-transform: uppercase !important;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", monospace !important;
-  white-space: nowrap !important;
-  overflow: hidden !important;
-  text-overflow: ellipsis !important;
+  white-space: normal !important;
+  line-height: 1.45 !important;
+  overflow-wrap: break-word !important;
 }
 
 
@@ -14431,6 +14501,217 @@ body.theme-light .kage-btn.secondary {
     }
   }
 
+  async function launchVoiceChat() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    const titleInput = document.getElementById('vc-new-title-input');
+    const title = (titleInput?.value || 'KAGE Tactical Voice Chamber').trim() || 'KAGE Tactical Voice Chamber';
+    try {
+      const res = await fetch('/api/vc/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid), title })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to launch Voice Chat');
+      playZenSound('gong');
+      showToast(`🎙️ Voice Chamber launched: "${title}"`, "success");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Launch VC error: ${e.message}`, "error");
+    }
+  }
+
+  async function terminateVoiceChat() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    const confirmed = await showKageConfirm(
+      "Terminate this Group Voice Chat for all participants immediately?",
+      { title: "KILL VOICE CHAMBER // 強制終了", confirmText: "KILL VC", danger: true }
+    );
+    if (!confirmed) return;
+    try {
+      if (typeof vcFullRecState !== 'undefined' && (vcFullRecState === 'recording' || vcFullRecState === 'paused')) {
+        await stopFullVCRecording().catch(() => {});
+      }
+      if (vcIsAudioActive) {
+        stopVCLiveAudio();
+      }
+      const res = await fetch('/api/vc/discard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid) })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to terminate Voice Chat');
+      vcIsConnected = false;
+      vcConnectionState = 'DISCONNECTED';
+      playZenSound('gong');
+      showToast("🛑 Voice Chamber terminated.", "info");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Terminate VC error: ${e.message}`, "error");
+    }
+  }
+
+  async function promptEditVCTitle() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    const titleEl = document.getElementById('vc-call-title');
+    const current = (titleEl?.innerText || 'Group Voice Chat').trim();
+    const nextTitle = window.prompt('Enter updated Voice Chamber title:', current);
+    if (!nextTitle || !nextTitle.trim() || nextTitle.trim() === current) return;
+    try {
+      const res = await fetch('/api/vc/title', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid), title: nextTitle.trim() })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to update VC title');
+      if (titleEl) titleEl.innerText = nextTitle.trim();
+      playZenSound('click');
+      showToast(`✓ Voice Chamber title updated.`, "success");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Edit VC title error: ${e.message}`, "error");
+    }
+  }
+
+  async function toggleVCJoinMuted() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    const currentlyMuted = Boolean(vcCurrentCallInfo && vcCurrentCallInfo.join_muted);
+    try {
+      const res = await fetch('/api/vc/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid), join_muted: !currentlyMuted })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to toggle entrance policy');
+      playZenSound('click');
+      showToast(!currentlyMuted ? "🔒 Entrance locked: new joiners auto-muted." : "🔓 Entrance opened: joiners may speak.", "info");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Entrance policy error: ${e.message}`, "error");
+    }
+  }
+
+  async function silenceAllVC() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    const confirmed = await showKageConfirm(
+      "Mute all non-admin speakers and lock Voice Chamber entrance?",
+      { title: "NUCLEAR SILENCE // 全員消音", confirmText: "SILENCE ALL", danger: true }
+    );
+    if (!confirmed) return;
+    try {
+      const res = await fetch('/api/vc/mute_all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid) })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to mute participants');
+      playZenSound('gong');
+      showToast(`🔇 Nuclear Silence executed (${data.muted_count || 0} speakers muted).`, "success");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Nuclear Silence error: ${e.message}`, "error");
+    }
+  }
+
+  async function copyVCInviteLink() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    try {
+      const res = await fetch(`/api/vc/invite_link?group_id=${encodeURIComponent(gid)}`);
+      const data = await res.json();
+      if (!res.ok || !data.link) throw new Error(data.detail || 'Could not export Voice Chat link');
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(data.link).catch(() => {});
+      }
+      playZenSound('click');
+      showToast(`🔗 VC Direct Link copied: ${data.link}`, "success");
+    } catch (e) {
+      showToast(`Direct Link error: ${e.message}`, "error");
+    }
+  }
+
+  async function massInviteToVC() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    let userIds = (typeof selectedIds !== 'undefined' && selectedIds.size > 0)
+      ? Array.from(selectedIds).map(id => Number(id)).filter(n => Number.isInteger(n) && n > 0)
+      : [];
+    if (userIds.length === 0) {
+      const raw = window.prompt("Select members in Recon or enter comma-separated Telegram User IDs to invite:");
+      if (!raw || !raw.trim()) return;
+      userIds = raw.split(',').map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n > 0);
+    }
+    if (userIds.length === 0) return showToast("No valid user IDs provided.", "warning");
+    try {
+      const res = await fetch('/api/vc/invite', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid), user_ids: userIds })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Failed to invite users');
+      playZenSound('click');
+      showToast(`📨 Invited ${data.invited || 0} user(s) to Voice Chamber.`, "success");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Invite VC error: ${e.message}`, "error");
+    }
+  }
+
+  async function editVCParticipant(userId, muted) {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    try {
+      const res = await fetch('/api/vc/participant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid), user_id: Number(userId), muted: Boolean(muted) })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Participant update failed');
+      playZenSound('click');
+      showToast(muted ? `🔇 Muted participant #${userId}` : `🎙️ Unmuted participant #${userId}`, "info");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Participant control error: ${e.message}`, "error");
+    }
+  }
+
+  async function setVCParticipantVolume(userId) {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select a target group first.", "warning");
+    const p = (vcCurrentCallInfo && vcCurrentCallInfo.participants)
+      ? vcCurrentCallInfo.participants.find(x => Number(x.user_id) === Number(userId))
+      : null;
+    const curVol = (p && p.volume) ? p.volume : 100;
+    const raw = window.prompt(`Set speaker output volume (1 - 200%) for #${userId}:`, String(curVol));
+    if (raw === null) return;
+    const vol = Math.max(1, Math.min(200, parseInt(raw, 10) || 100));
+    try {
+      const res = await fetch('/api/vc/participant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: Number(gid), user_id: Number(userId), volume: vol })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Volume update failed');
+      playZenSound('click');
+      showToast(`🔊 Volume set to ${vol}% for #${userId}`, "success");
+      refreshVCStatus();
+    } catch (e) {
+      showToast(`Volume control error: ${e.message}`, "error");
+    }
+  }
+
   function exportVCMembers() {
     if (!vcCurrentCallInfo || !vcCurrentCallInfo.participants || vcCurrentCallInfo.participants.length === 0) {
       return showToast("No active voice chat participants to export.", "warning");
@@ -14608,8 +14889,6 @@ body.theme-light .kage-btn.secondary {
   function closeSentinelModal(e) { if (e.target.id === 'sentinel-modal') e.target.style.display = 'none'; }
   function openPillarsModal() { const m = document.getElementById('pillars-modal'); if (m) m.style.display = 'flex'; }
   function closePillarsModal(e) { if (e.target.id === 'pillars-modal') e.target.style.display = 'none'; }
-  function openSweeperModal() { const m = document.getElementById('sweeper-modal'); if (m) m.style.display = 'flex'; }
-  function closeSweeperModal(e) { if (e.target.id === 'sweeper-modal') e.target.style.display = 'none'; }
   function openLeadsModal() { const m = document.getElementById('leads-modal'); if (m) m.style.display = 'flex'; }
   function closeLeadsModal(e) { if (e.target.id === 'leads-modal') e.target.style.display = 'none'; }
   function toggleReplShell() {
@@ -14953,8 +15232,10 @@ body.theme-light .kage-btn.secondary {
         switchCenterTab(activeCenterTab || 'wiretap', true);
       }
 
-      refreshWiretap();
-      loadThreatsHistory();
+      if (typeof isOwnerVerified !== 'undefined' && isOwnerVerified) {
+        refreshWiretap();
+        loadThreatsHistory();
+      }
     } else {
       if (glCanvas) glCanvas.style.setProperty('display', 'block', 'important');
       if (vignette) vignette.style.setProperty('display', 'block', 'important');
@@ -14978,7 +15259,7 @@ body.theme-light .kage-btn.secondary {
         window.startSanctuary3D();
       }
 
-      if (typeof initSanctuaryDashboard === 'function') {
+      if (typeof isOwnerVerified !== 'undefined' && isOwnerVerified && typeof initSanctuaryDashboard === 'function') {
         initSanctuaryDashboard();
       }
 
@@ -16344,14 +16625,51 @@ body.theme-light .kage-btn.secondary {
     }
   }
 
+  async function lookupDexScreenerToken(rawAddress) {
+    const cleanAddr = String(rawAddress || '').replace(/[^A-Za-z0-9]/g, '');
+    const searchUrl = `https://dexscreener.com/search?q=${encodeURIComponent(cleanAddr)}`;
+    if (!cleanAddr || cleanAddr.length < 16) {
+      return { found: false, url: searchUrl };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await _rawFetch(`https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(cleanAddr)}`, {
+        signal: controller.signal
+      });
+      if (!res.ok) return { found: false, url: searchUrl };
+      const payload = await res.json();
+      const pairs = Array.isArray(payload.pairs) ? payload.pairs : [];
+      if (pairs.length === 0) return { found: false, url: searchUrl };
+      const best = pairs.reduce((a, b) => ((b?.liquidity?.usd || 0) > (a?.liquidity?.usd || 0) ? b : a), pairs[0]);
+      const baseTok = best?.baseToken || {};
+      const safeUrl = (typeof best?.url === 'string' && best.url.startsWith('https://')) ? best.url : searchUrl;
+      return {
+        found: true,
+        name: baseTok.name || baseTok.symbol || 'Token',
+        symbol: baseTok.symbol || 'TOKEN',
+        price_usd: best?.priceUsd || '0',
+        price_change_24h: Number(best?.priceChange?.h24 || 0),
+        liquidity_usd: Number(best?.liquidity?.usd || 0),
+        fdv: Number(best?.fdv || best?.marketCap || 0),
+        chain: String(best?.chainId || 'unknown').toUpperCase(),
+        dex: String(best?.dexId || 'unknown').toUpperCase(),
+        url: safeUrl
+      };
+    } catch (e) {
+      return { found: false, url: searchUrl };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function quickCheckDex(address, targetElId) {
     playZenSound('blip');
     try {
-      const res = await fetch(`/api/crypto/dexscreener?address=${encodeURIComponent(address)}`);
-      const data = await res.json();
+      const data = await lookupDexScreenerToken(address);
       if (!data.found) {
         showToast(`No active liquidity pairs found on DexScreener for ${address.slice(0, 8)}...`, 'info');
-        window.open(`https://dexscreener.com/search?q=${encodeURIComponent(address)}`, '_blank');
+        window.open(data.url, '_blank');
         return;
       }
       showToast(`🪙 ${data.symbol} (${data.name}) | $${data.price_usd} | Liq: $${data.liquidity_usd ? data.liquidity_usd.toLocaleString() : '0'}`, 'success');
@@ -16362,10 +16680,10 @@ body.theme-light .kage-btn.secondary {
           el.innerHTML = `
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px;">
               <b style="color: var(--bone);">${escapeHtml(data.name)} (${escapeHtml(data.symbol)})</b>
-              <span style="color: ${data.price_change_24h >= 0 ? '#10b981' : '#ef4444'}; font-weight: 700;">$${data.price_usd} (${data.price_change_24h > 0 ? '+' : ''}${data.price_change_24h}%)</span>
+              <span style="color: ${data.price_change_24h >= 0 ? '#10b981' : '#ef4444'}; font-weight: 700;">$${escapeHtml(String(data.price_usd))} (${data.price_change_24h > 0 ? '+' : ''}${data.price_change_24h}%)</span>
             </div>
             <div style="color: var(--muted); font-size: 9px;">
-              Chain: <b style="color: var(--bone-dim);">${data.chain}</b> | DEX: <b style="color: var(--bone-dim);">${data.dex}</b> | Liq: <b style="color: #10b981;">$${data.liquidity_usd ? data.liquidity_usd.toLocaleString() : '0'}</b> | FDV: <b style="color: var(--bone-dim);">$${data.fdv ? data.fdv.toLocaleString() : '0'}</b>
+              Chain: <b style="color: var(--bone-dim);">${escapeHtml(data.chain)}</b> | DEX: <b style="color: var(--bone-dim);">${escapeHtml(data.dex)}</b> | Liq: <b style="color: #10b981;">$${data.liquidity_usd ? data.liquidity_usd.toLocaleString() : '0'}</b> | FDV: <b style="color: var(--bone-dim);">$${data.fdv ? data.fdv.toLocaleString() : '0'}</b>
             </div>
           `;
         }
@@ -18171,23 +18489,22 @@ body.theme-light .kage-btn.secondary {
     el.style.display = 'block';
     el.innerHTML = '<span class="loading-spin"></span> Querying DexScreener market pools...';
     try {
-      const res = await fetch(`/api/crypto/dexscreener?address=${encodeURIComponent(val)}`);
-      const data = await res.json();
+      const data = await lookupDexScreenerToken(val);
       if (data.found) {
         el.innerHTML = `
           <div style="margin-top: 4px; background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.3); border-radius: 4px; padding: 8px 12px; font-size: 11px; display: flex; gap: 14px; flex-wrap: wrap; align-items: center;">
             <span style="font-weight: 700; color: #f59e0b;">💎 ${escapeHtml(data.name)} ($${escapeHtml(data.symbol)})</span>
-            <span style="color: var(--bone);">Price: <b>$${data.price_usd}</b></span>
+            <span style="color: var(--bone);">Price: <b>$${escapeHtml(String(data.price_usd))}</b></span>
             <span style="color: #34d399;">Liq: <b>$${Number(data.liquidity_usd).toLocaleString()}</b></span>
             <span style="color: var(--bone);">FDV: <b>$${Number(data.fdv).toLocaleString()}</b></span>
             <span style="color: ${Number(data.price_change_24h) >= 0 ? '#34d399' : '#ef4444'};">24h: <b>${data.price_change_24h}%</b></span>
-            <a href="${data.url}" target="_blank" style="color: #38bdf8; text-decoration: underline; margin-left: auto;">Trade Pair ↗</a>
+            <a href="${escapeHtml(data.url)}" target="_blank" rel="noopener noreferrer" style="color: #38bdf8; text-decoration: underline; margin-left: auto;">Trade Pair ↗</a>
           </div>
         `;
       } else {
         el.innerHTML = `
           <div style="margin-top: 4px; background: rgba(255,255,255,0.02); border: 1px solid var(--line-soft); border-radius: 4px; padding: 6px 10px; font-size: 11px; color: var(--muted);">
-            No active DexScreener liquidity pools registered. <a href="${data.url}" target="_blank" style="color: #38bdf8;">Search DexScreener ↗</a>
+            No active DexScreener liquidity pools registered. <a href="${escapeHtml(data.url)}" target="_blank" rel="noopener noreferrer" style="color: #38bdf8;">Search DexScreener ↗</a>
           </div>
         `;
       }
@@ -21775,6 +22092,7 @@ body.theme-light .kage-btn.secondary {
   // COMPACT SYSTEM HEALTH MONITOR
   // ==========================================
   async function pollSystemHealth() {
+    if (!isOwnerVerified) return;
     try {
       const res = await fetch('/api/system/health');
       if (!res.ok) return;
@@ -21838,9 +22156,8 @@ body.theme-light .kage-btn.secondary {
     }
   }
 
-  // Poll system health every 10 seconds
+  // Poll system health every 10 seconds once authenticated
   setInterval(pollSystemHealth, 10000);
-  setTimeout(pollSystemHealth, 1500);
 
   // ==========================================
   // GLOBAL FORENSIC FULL-TEXT SEARCH
@@ -22049,6 +22366,10 @@ body.theme-light .kage-btn.secondary {
         currentOperatorUser = data.username || '';
         hideOwnerLockscreen();
         renderOperatorControls(data.is_owner);
+        pollSystemHealth();
+        if (currentViewMode === 'sanctuary' && typeof initSanctuaryDashboard === 'function') {
+          initSanctuaryDashboard();
+        }
         checkAuth();
         initCharts();
         initWebSocket();
@@ -22199,6 +22520,10 @@ body.theme-light .kage-btn.secondary {
 
       hideOwnerLockscreen();
       renderOperatorControls(Boolean(data.is_owner));
+      pollSystemHealth();
+      if (currentViewMode === 'sanctuary' && typeof initSanctuaryDashboard === 'function') {
+        initSanctuaryDashboard();
+      }
 
       const welcomeMsg = data.is_owner
         ? '👑 Master Owner clearance verified. War room unlocked.'

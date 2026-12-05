@@ -514,11 +514,12 @@ class SentinelShield:
                     if target_user == Config.get_owner_username() or target_user == 'owner':
                         await reply_safe("❌ Cannot revoke Master Owner.")
                         return
-                        return
                     
                     revoked = False
                     if self.db:
                         revoked = await self.db.revoke_operator_clearance(target_user)
+                        if hasattr(self.db, 'delete_web_sessions_for_user'):
+                            await self.db.delete_web_sessions_for_user(target_user)
                     if hasattr(self, 'engine') and self.engine:
                         await self.engine.notify_owner_clearance_revoked(target_user)
                     

@@ -8,11 +8,12 @@ import os
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Set
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -116,6 +117,26 @@ def _sanitize_csv_cell(val: Any) -> str:
     if s and s[0] in ('=', '+', '-', '@', '\t', '\r'):
         return f"'{s}"
     return s
+
+def _validate_safe_server_media_path(raw_path: Optional[str]) -> Optional[str]:
+    """Validate an optional server file path stays inside MEDIA_VAULT_DIR or temp dirs and isn't sensitive."""
+    if not raw_path:
+        return None
+    try:
+        candidate = Path(raw_path).resolve()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid media path")
+    allowed_roots = [
+        MEDIA_VAULT_DIR.resolve(),
+        Path("/tmp").resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+    if not any(candidate == root or root in candidate.parents for root in allowed_roots):
+        raise HTTPException(status_code=403, detail="Forbidden: media path outside authorized directory")
+    lower_name = candidate.name.lower()
+    if lower_name.endswith((".db", ".session", ".env", ".py", ".sh", ".json", ".key", ".pem")) or lower_name.startswith(".env"):
+        raise HTTPException(status_code=403, detail="Forbidden: unauthorized file type")
+    return str(candidate)
 
 def create_app(engine: SuperBanEngine):
     enable_docs = os.environ.get("ENABLE_API_DOCS", "0").strip().lower() in ("1", "true", "yes")
@@ -392,6 +413,7 @@ def create_app(engine: SuperBanEngine):
             "/api/auth/send_code",
             "/api/auth/verify_code",
             "/api/auth/import_session",
+            "/api/auth/qr",
             "/api/terminal/launch",
         )
         if any(path.startswith(prefix) for prefix in owner_exclusive_prefixes):
@@ -2968,8 +2990,9 @@ def create_app(engine: SuperBanEngine):
     @app.post("/api/vc/transcribe")
     async def transcribe_vc_endpoint(req: VCTranscribeReq):
         """Plan A: Voice Chat Speech-to-Text & AI Summarizer (dispatched to Master Owner DM)."""
+        safe_audio_path = _validate_safe_server_media_path(req.audio_path)
         try:
-            return await engine.transcribe_and_summarize_vc(req.group_id, req.audio_path)
+            return await engine.transcribe_and_summarize_vc(req.group_id, safe_audio_path)
         except Exception as e:
             logger.error(f"Failed to transcribe VC: {e}")
             raise HTTPException(status_code=500, detail=str(e))
@@ -2992,13 +3015,11 @@ def create_app(engine: SuperBanEngine):
                 group_rep = await engine.db.get_group_member_reputation(target_gid, user_id)
             if not group_rep:
                 try:
-                    engine.db.cursor.execute(
-                        "SELECT group_id FROM group_member_reputation WHERE user_id = ? ORDER BY message_count DESC LIMIT 1",
-                        (user_id,)
-                    )
-                    r = engine.db.cursor.fetchone()
-                    if r:
-                        group_rep = await engine.db.get_group_member_reputation(r[0], user_id)
+                    top_gid = None
+                    if hasattr(engine.db, "get_top_reputation_group_for_user"):
+                        top_gid = await engine.db.get_top_reputation_group_for_user(user_id)
+                    if top_gid is not None:
+                        group_rep = await engine.db.get_group_member_reputation(top_gid, user_id)
                 except Exception:
                     pass
 
@@ -3491,6 +3512,7 @@ def create_app(engine: SuperBanEngine):
     @app.post("/api/dispatcher/jobs")
     async def create_dispatch_job(req: CreateDispatchJobReq):
         import uuid
+        safe_media_path = _validate_safe_server_media_path(req.media_path)
         job_id = f"disp_{uuid.uuid4().hex[:8]}"
         return await engine.dispatch_multi_group_messages(
             job_id=job_id,
@@ -3499,7 +3521,7 @@ def create_app(engine: SuperBanEngine):
             group_ids=req.group_ids,
             batch_size=req.batch_size,
             interval_sec=req.sending_interval_sec,
-            media_path=req.media_path
+            media_path=safe_media_path
         )
 
     @app.post("/api/dispatcher/jobs/{job_id}/stop")
@@ -3623,14 +3645,14 @@ def create_app(engine: SuperBanEngine):
         active_dispatches = len(getattr(engine, "active_dispatch_tasks", {}))
         total_active_jobs = active_scans + active_siphons + active_dispatches
 
-        # Retrieve last message timestamp
+        # Retrieve last message timestamp via thread-safe locked DB lookup
         last_sync = "Live"
         if engine.db:
             try:
-                engine.db.cursor.execute("SELECT MAX(created_at) FROM intercepted_messages")
-                row = engine.db.cursor.fetchone()
-                if row and row[0]:
-                    last_sync = str(row[0])
+                if hasattr(engine.db, "get_latest_ingestion_timestamp"):
+                    ts = await engine.db.get_latest_ingestion_timestamp()
+                    if ts:
+                        last_sync = ts
             except Exception:
                 pass
 
@@ -3792,9 +3814,15 @@ def create_app(engine: SuperBanEngine):
         writer.writerow(["ID", "Timestamp", "Group Title", "Group ID", "Sender ID", "Sender Name", "Entity Type", "Entity Value", "Context"])
         for it in items:
             writer.writerow([
-                it.get("id"), it.get("timestamp"), it.get("group_title"), it.get("group_id"),
-                it.get("sender_id"), it.get("sender_name"), it.get("entity_type"),
-                it.get("entity_value"), it.get("context")
+                it.get("id"),
+                _sanitize_csv_cell(it.get("timestamp")),
+                _sanitize_csv_cell(it.get("group_title")),
+                it.get("group_id"),
+                it.get("sender_id"),
+                _sanitize_csv_cell(it.get("sender_name")),
+                _sanitize_csv_cell(it.get("entity_type")),
+                _sanitize_csv_cell(it.get("entity_value")),
+                _sanitize_csv_cell(it.get("context")),
             ])
         output.seek(0)
         return StreamingResponse(
@@ -3819,9 +3847,16 @@ def create_app(engine: SuperBanEngine):
             status = "DELETED" if it.get("is_deleted") else "EDITED"
             date_action = it.get("date_deleted") or it.get("date_edited") or ""
             writer.writerow([
-                it.get("id"), status, it.get("date_sent"), date_action, it.get("group_title"),
-                it.get("user_id"), it.get("full_name"), it.get("username"),
-                it.get("text"), it.get("original_text") or ""
+                it.get("id"),
+                status,
+                _sanitize_csv_cell(it.get("date_sent")),
+                _sanitize_csv_cell(date_action),
+                _sanitize_csv_cell(it.get("group_title")),
+                it.get("user_id"),
+                _sanitize_csv_cell(it.get("full_name")),
+                _sanitize_csv_cell(it.get("username")),
+                _sanitize_csv_cell(it.get("text")),
+                _sanitize_csv_cell(it.get("original_text") or ""),
             ])
         output.seek(0)
         return StreamingResponse(

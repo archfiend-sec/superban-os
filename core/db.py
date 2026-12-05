@@ -179,6 +179,7 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_intercepted_grp_msg ON intercepted_messages(group_id, message_id);
             CREATE INDEX IF NOT EXISTS idx_intercepted_user ON intercepted_messages(user_id);
             CREATE INDEX IF NOT EXISTS idx_intercepted_sent ON intercepted_messages(date_sent);
+            CREATE INDEX IF NOT EXISTS idx_intercepted_grp_date ON intercepted_messages(group_id, date_sent);
 
             CREATE TABLE IF NOT EXISTS message_ingestion_audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1758,6 +1759,14 @@ class DatabaseManager:
         async with self.lock:
             try:
                 sql = '''
+                    WITH recent_msgs AS (
+                        SELECT user_id, full_name, username, group_id, group_title, date_sent,
+                               CAST(strftime('%s', date_sent) AS INTEGER) AS ts_epoch
+                        FROM intercepted_messages
+                        WHERE user_id IS NOT NULL AND user_id > 0 AND date_sent IS NOT NULL
+                        ORDER BY id DESC
+                        LIMIT 1500
+                    )
                     SELECT 
                         m1.user_id AS u1_id, m1.full_name AS u1_name, m1.username AS u1_user,
                         m2.user_id AS u2_id, m2.full_name AS u2_name, m2.username AS u2_user,
@@ -1765,10 +1774,10 @@ class DatabaseManager:
                         COUNT(*) AS co_count,
                         MIN(m1.date_sent) as first_seen,
                         MAX(m1.date_sent) as last_seen
-                    FROM intercepted_messages m1
-                    JOIN intercepted_messages m2 ON m1.group_id = m2.group_id
+                    FROM recent_msgs m1
+                    JOIN recent_msgs m2 ON m1.group_id = m2.group_id
                         AND m1.user_id < m2.user_id
-                        AND abs(strftime('%s', m1.date_sent) - strftime('%s', m2.date_sent)) <= ?
+                        AND abs(m1.ts_epoch - m2.ts_epoch) <= ?
                     GROUP BY m1.user_id, m2.user_id, m1.group_id
                     HAVING co_count >= ?
                     ORDER BY co_count DESC LIMIT 50
@@ -2414,11 +2423,55 @@ class DatabaseManager:
             except Exception:
                 pass
 
+    async def get_latest_ingestion_timestamp(self) -> Optional[str]:
+        """Thread-safe lookup of most recent intercepted message timestamp."""
+        async with self.lock:
+            try:
+                self.cursor.execute("SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages")
+                row = self.cursor.fetchone()
+                if row and row[0]:
+                    return str(row[0])
+            except Exception as e:
+                logger.debug(f"get_latest_ingestion_timestamp error: {e}")
+        return None
+
+    async def get_top_reputation_group_for_user(self, user_id: int) -> Optional[int]:
+        """Thread-safe lookup of the group where a user has highest message activity."""
+        async with self.lock:
+            try:
+                self.cursor.execute(
+                    "SELECT group_id FROM group_member_reputation WHERE user_id = ? ORDER BY message_count DESC LIMIT 1",
+                    (user_id,)
+                )
+                row = self.cursor.fetchone()
+                if row and row[0] is not None:
+                    return int(row[0])
+            except Exception as e:
+                logger.debug(f"get_top_reputation_group_for_user error: {e}")
+        return None
+
+    async def get_recent_entity_markers(self, group_id: int, limit: int = 5) -> List[str]:
+        """Thread-safe polymorphic group lookup for recent extracted IOC markers."""
+        async with self.lock:
+            try:
+                variants = self.get_group_id_variants(group_id)
+                placeholders = ", ".join(["?"] * len(variants))
+                self.cursor.execute(
+                    f"SELECT entity_type, entity_value FROM extracted_entities WHERE group_id IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+                    (*variants, limit)
+                )
+                return [f"{r[0]}: {r[1]}" for r in self.cursor.fetchall()]
+            except Exception as e:
+                logger.debug(f"get_recent_entity_markers error: {e}")
+        return []
+
     async def get_vc_talker_leaderboard(self, group_id: int, call_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Fetch cumulative talk-time leaderboard for active voice chamber."""
         async with self.lock:
-            params = [group_id]
-            query = "SELECT user_id, full_name, username, total_spoke_sec, last_spoke_at FROM vc_talker_telemetry WHERE group_id = ?"
+            variants = self.get_group_id_variants(group_id)
+            placeholders = ", ".join(["?"] * len(variants))
+            params: List[Any] = list(variants)
+            query = f"SELECT user_id, full_name, username, total_spoke_sec, last_spoke_at FROM vc_talker_telemetry WHERE group_id IN ({placeholders})"
             if call_id:
                 query += " AND call_id = ?"
                 params.append(str(call_id))
@@ -2630,10 +2683,13 @@ class DatabaseManager:
     async def get_extracted_entities(self, group_id: Optional[int] = None, entity_type: Optional[str] = None, limit: int = 100) -> Dict[str, Any]:
         async with self.lock:
             query = "SELECT id, group_id, group_title, message_id, sender_id, sender_name, entity_type, entity_value, context, timestamp FROM extracted_entities WHERE 1=1"
-            params = []
+            params: List[Any] = []
+            variants: List[int] = []
             if group_id:
-                query += " AND group_id = ?"
-                params.append(group_id)
+                variants = self.get_group_id_variants(group_id)
+                placeholders = ", ".join(["?"] * len(variants))
+                query += f" AND group_id IN ({placeholders})"
+                params.extend(variants)
             if entity_type and entity_type != 'all':
                 query += " AND entity_type = ?"
                 params.append(entity_type)
@@ -2657,10 +2713,11 @@ class DatabaseManager:
 
             # Aggregate stats across database
             stats_query = "SELECT entity_type, COUNT(*) FROM extracted_entities"
-            stats_params = []
-            if group_id:
-                stats_query += " WHERE group_id = ?"
-                stats_params.append(group_id)
+            stats_params: List[Any] = []
+            if variants:
+                placeholders = ", ".join(["?"] * len(variants))
+                stats_query += f" WHERE group_id IN ({placeholders})"
+                stats_params.extend(variants)
             stats_query += " GROUP BY entity_type"
             self.cursor.execute(stats_query, stats_params)
             stats = {r[0]: r[1] for r in self.cursor.fetchall()}
@@ -2938,8 +2995,10 @@ class DatabaseManager:
             q_like = f"%{query}%"
             params = [q_like, q_like, q_like, q_like]
             if group_id:
-                sql += " AND group_id = ?"
-                params.append(group_id)
+                variants = self.get_group_id_variants(group_id)
+                placeholders = ", ".join(["?"] * len(variants))
+                sql += f" AND group_id IN ({placeholders})"
+                params.extend(variants)
             sql += " ORDER BY id DESC LIMIT ?"
             params.append(limit)
 

@@ -191,14 +191,18 @@ class SuperBanEngine:
             if evt.get("type") not in ("live_chat_message", "live_chat_action", "message_reactions_updated", "message_sender_resolved"):
                 asyncio.create_task(self.emit_telemetry(evt["type"], evt.get("data", {})))
         self.sentinel.register_callback(_forward_sentinel_telemetry)
+        self._vc_bound_client_ids: Set[int] = set()
+        self._attach_vc_event_listeners()
 
-    def set_client(self, client: TelegramClient):
-        """Update client reference and rebind SentinelShield event handlers dynamically."""
-        self.client = client
-        self.clients = [client]
-        if hasattr(self, 'sentinel') and self.sentinel:
-            self.sentinel.attach_client(client)
-        # Real-Time MTProto Voice Chat Listeners
+    def _attach_vc_event_listeners(self):
+        """Attach real-time MTProto Voice Chat listeners idempotently to active client."""
+        if not self.client or not hasattr(self.client, "on"):
+            return
+        client_key = id(self.client)
+        if not hasattr(self, "_vc_bound_client_ids"):
+            self._vc_bound_client_ids = set()
+        if client_key in self._vc_bound_client_ids:
+            return
         try:
             @self.client.on(events.Raw(types.UpdateGroupCallConnection))
             async def _on_vc_connection_update(event):
@@ -219,8 +223,18 @@ class SuperBanEngine:
                             asyncio.create_task(self.leave_voice_call(auto_send_saved=True))
                 except Exception as e:
                     logger.debug(f"Note on UpdateGroupCall: {e}")
+
+            self._vc_bound_client_ids.add(client_key)
         except Exception as e:
             logger.debug(f"Note attaching group call update listeners: {e}")
+
+    def set_client(self, client: TelegramClient):
+        """Update client reference and rebind SentinelShield event handlers dynamically."""
+        self.client = client
+        self.clients = [client]
+        if hasattr(self, 'sentinel') and self.sentinel:
+            self.sentinel.attach_client(client)
+        self._attach_vc_event_listeners()
 
     def register_listener(self, callback: Callable[[Dict[str, Any]], Any]):
         """Subscribe to real-time telemetry updates."""
@@ -268,6 +282,36 @@ class SuperBanEngine:
         self._dialogs_cache = groups
         self._dialogs_cache_time = time.time()
         return groups
+
+    def _iter_cached_dialogs(self):
+        """Yield normalized (gid, title, entity, is_group, is_channel, members_count) from _dialogs_cache."""
+        cache = getattr(self, "_dialogs_cache", None)
+        if not cache:
+            return
+        if isinstance(cache, dict):
+            for gid, ent in cache.items():
+                yield (
+                    gid,
+                    getattr(ent, "title", None) or getattr(ent, "first_name", None) or f"Entity #{gid}",
+                    ent,
+                    True,
+                    bool(getattr(ent, "broadcast", False)),
+                    getattr(ent, "participants_count", 0) or 0,
+                )
+        elif isinstance(cache, list):
+            for entry in cache:
+                if not isinstance(entry, dict):
+                    continue
+                ent = entry.get("entity")
+                gid = entry.get("id") or getattr(ent, "id", 0)
+                yield (
+                    gid,
+                    entry.get("title") or getattr(ent, "title", f"Entity #{gid}"),
+                    ent,
+                    bool(entry.get("is_group", True)),
+                    bool(entry.get("is_channel", False)),
+                    entry.get("members_count", getattr(ent, "participants_count", 0) or 0) if ent else entry.get("members_count", 0),
+                )
 
     async def get_group_entity(self, group_id: int):
         """Fast entity resolution without triggering MTProto flood wait."""
@@ -2787,9 +2831,9 @@ class SuperBanEngine:
 
     async def leave_voice_call(self, group_entity = None, auto_send_saved: bool = False) -> Dict[str, Any]:
         """Disconnect and leave the active voice chat cleanly, archiving and optionally auto-dispatching recording to Saved Messages."""
-        self.vc_connection_state = VCConnectionState.DISCONNECTING
-        self.vc_connection_stage = "Disconnecting"
         async with self.vc_connection_lock:
+            self.vc_connection_state = VCConnectionState.DISCONNECTING
+            self.vc_connection_stage = "Disconnecting"
             return await self._leave_voice_call_internal(group_entity, auto_send_saved)
 
     async def get_group_call_info(self, group_entity, auto_join: bool = False) -> Dict[str, Any]:
@@ -4322,9 +4366,10 @@ class SuperBanEngine:
                     if (d.get("is_group") or d.get("is_channel")) and d.get("entity"):
                         target_entities.append(d["entity"])
                 if not target_entities:
-                    # Fallback to cached dialogs if available
-                    for gid, ent in self._dialogs_cache.items():
-                        target_entities.append(ent)
+                    # Fallback to cached dialogs if available (supports list or dict cache)
+                    for _gid, _title, ent, is_grp, is_ch, _cnt in self._iter_cached_dialogs():
+                        if ent and (is_grp or is_ch):
+                            target_entities.append(ent)
 
             # Limit to top 10 authorized entities to respect rate limits and complete within bounds
             target_entities = target_entities[:10]
@@ -4479,15 +4524,16 @@ class SuperBanEngine:
                 })
         except Exception as e:
             logger.warning(f"Error fetching authorized sources: {e}")
-            # Fall back to cached dialogs if live fetch failed
-            for gid, ent in self._dialogs_cache.items():
+            # Fall back to cached dialogs if live fetch failed (supports list or dict cache)
+            norm_fn = self.db.normalize_gid if self.db and hasattr(self.db, "normalize_gid") else (lambda x: abs(int(x)))
+            for gid, title, ent, is_grp, is_ch, p_count in self._iter_cached_dialogs():
                 sources.append({
                     "id": gid,
-                    "normalized_id": self.db.normalize_gid(gid),
-                    "title": getattr(ent, 'title', f"Entity #{gid}"),
-                    "is_group": True,
-                    "is_channel": False,
-                    "participants_count": getattr(ent, 'participants_count', 0) or 0,
+                    "normalized_id": norm_fn(gid),
+                    "title": title,
+                    "is_group": is_grp,
+                    "is_channel": is_ch,
+                    "participants_count": p_count,
                     "can_send_messages": True,
                     "connection_health": "CONNECTED" if is_conn else "OFFLINE",
                     "unread_count": 0
@@ -4534,6 +4580,20 @@ class SuperBanEngine:
         group_id = entity.id
         group_title = getattr(entity, 'title', f"Entity #{group_id}")
 
+        since_dt: Optional[datetime] = None
+        if date_since:
+            try:
+                raw_since = str(date_since).strip()
+                if raw_since.isdigit():
+                    since_dt = datetime.fromtimestamp(int(raw_since), tz=timezone.utc)
+                else:
+                    since_dt = datetime.fromisoformat(raw_since.replace("Z", "+00:00"))
+                    if since_dt.tzinfo is None:
+                        since_dt = since_dt.replace(tzinfo=timezone.utc)
+            except Exception as dt_err:
+                logger.debug(f"Invalid date_since '{date_since}' ignored cleanly: {dt_err}")
+                since_dt = None
+
         try:
             async for msg in self.client.iter_messages(entity, limit=scope_limit):
                 if job_id in self._cancel_siphon_tasks:
@@ -4542,6 +4602,14 @@ class SuperBanEngine:
                         job_id, collected, processed, max(0, scope_limit - collected), failed, status='stopped'
                     )
                     return
+
+                if since_dt and getattr(msg, 'date', None):
+                    msg_dt = msg.date
+                    if msg_dt.tzinfo is None:
+                        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+                    if msg_dt < since_dt:
+                        logger.info(f"Siphon job {job_id} reached date_since boundary ({since_dt.isoformat()}); stopping scan.")
+                        break
 
                 processed += 1
                 try:
@@ -4954,7 +5022,23 @@ class SuperBanEngine:
         executive tactical summary, automatically dispatching the briefing to Master Owner via DM.
         """
         clean_gid = str(group_id).replace('-100', '').replace('-', '')
-        target_audio = audio_path
+        target_audio = None
+        if audio_path:
+            try:
+                import tempfile
+                cand = Path(audio_path).resolve()
+                allowed_roots = [
+                    Path("/tmp").resolve(),
+                    Path(tempfile.gettempdir()).resolve(),
+                    (Path(__file__).resolve().parent.parent / "media_vault").resolve(),
+                ]
+                is_in_safe_root = any(cand == root or root in cand.parents for root in allowed_roots)
+                is_safe_ext = cand.suffix.lower() in (".mp3", ".ogg", ".wav", ".m4a", ".webm", ".opus")
+                if is_in_safe_root and is_safe_ext and cand.is_file():
+                    target_audio = str(cand)
+            except Exception:
+                target_audio = None
+
         if not target_audio or not os.path.exists(target_audio):
             candidates = [
                 f"/tmp/vc_stream_{clean_gid}.mp3",
@@ -4984,11 +5068,15 @@ class SuperBanEngine:
 
         recent_entities = []
         try:
-            self.db.cursor.execute(
-                "SELECT entity_type, entity_value FROM extracted_entities WHERE group_id = ? ORDER BY id DESC LIMIT 5",
-                (group_id,)
-            )
-            recent_entities = [f"{r[0]}: {r[1]}" for r in self.db.cursor.fetchall()]
+            if self.db and hasattr(self.db, "get_recent_entity_markers"):
+                recent_entities = await self.db.get_recent_entity_markers(group_id, limit=5)
+            elif self.db and hasattr(self.db, "lock") and hasattr(self.db, "cursor"):
+                async with self.db.lock:
+                    self.db.cursor.execute(
+                        "SELECT entity_type, entity_value FROM extracted_entities WHERE group_id = ? ORDER BY id DESC LIMIT 5",
+                        (group_id,)
+                    )
+                    recent_entities = [f"{r[0]}: {r[1]}" for r in self.db.cursor.fetchall()]
         except Exception:
             pass
 
