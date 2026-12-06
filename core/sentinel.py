@@ -107,8 +107,11 @@ class SentinelShield:
                             event_type=item.get("event_type", "message"),
                             processing_status="recovered",
                             processing_result="retry_success",
-                            reply_to_msg_id=item.get("reply_to_msg_id")
+                            reply_to_msg_id=item.get("reply_to_msg_id"),
+                            origin=item.get("origin", "TELEGRAM_INBOUND"),
                         )
+                        if self.engine and hasattr(self.engine, "sync_metrics"):
+                            self.engine.sync_metrics["last_message_persisted_at"] = time.time()
                         await self.db.log_ingestion_audit(
                             item.get("event_type", "message"), item["group_id"], item["group_title"],
                             item["message_id"], "recovered", f"Ingested on retry attempt #{retry_count + 1}"
@@ -146,7 +149,13 @@ class SentinelShield:
         if self.client and self._handlers_registered:
             try:
                 for handler in getattr(self, '_active_handlers', []):
-                    self.client.remove_event_handler(handler)
+                    if isinstance(handler, tuple) and len(handler) == 2:
+                        try:
+                            self.client.remove_event_handler(handler[0], handler[1])
+                        except TypeError:
+                            self.client.remove_event_handler(handler[0])
+                    else:
+                        self.client.remove_event_handler(handler)
             except Exception:
                 pass
 
@@ -170,8 +179,14 @@ class SentinelShield:
         if self._handlers_registered:
             return
 
-        @self.client.on(events.ChatAction)
+        def _bind_handler(event_builder, fn):
+            wrapped = self.client.on(event_builder)(fn)
+            self._active_handlers.append((wrapped or fn, event_builder))
+            return wrapped or fn
+
         async def on_chat_action(event):
+            if self.engine and hasattr(self.engine, "mark_telegram_update"):
+                self.engine.mark_telegram_update()
             group_id = event.chat_id
 
             if event.user_joined or event.user_added or event.user_left:
@@ -232,13 +247,16 @@ class SentinelShield:
                         except Exception as e:
                             logger.debug(f"Sentinel bouncer failed: {e}")
 
-        @self.client.on(events.NewMessage)
+        _bind_handler(events.ChatAction, on_chat_action)
+
         async def on_new_message(event):
             # Non-blocking concurrent pipeline: Telethon update loop returns instantly
             asyncio.create_task(self._process_incoming_message(event))
+        _bind_handler(events.NewMessage, on_new_message)
 
-        @self.client.on(events.MessageDeleted)
         async def on_message_deleted(event):
+            if self.engine and hasattr(self.engine, "mark_telegram_update"):
+                self.engine.mark_telegram_update()
             group_id = getattr(event, 'chat_id', None)
             if not group_id:
                 peer = getattr(event, 'peer_id', None) or getattr(getattr(event, 'message', None), 'peer_id', None)
@@ -249,34 +267,51 @@ class SentinelShield:
                         group_id = -peer.chat_id if peer.chat_id > 0 else peer.chat_id
                     elif hasattr(peer, 'user_id'):
                         group_id = peer.user_id
-            deleted_ids = getattr(event, 'deleted_ids', [])
-            if self.db and deleted_ids:
-                try:
-                    records = await self.db.mark_messages_deleted(group_id, deleted_ids)
-                    if records:
-                        eff_gid = group_id or (records[0].get("group_id") if records else 0)
-                        logger.info(f"👻 Ghost Vault intercepted {len(records)} deleted messages in group {eff_gid}!")
-                        await self.emit_sentinel_event("ghost_messages_deleted", {
-                            "group_id": eff_gid,
-                            "count": len(records),
-                            "records": records,
-                            "timestamp": time.strftime("%H:%M:%S", time.localtime())
-                        })
-                        for rec in records:
-                            asyncio.create_task(self._check_deleted_siphon(rec))
-                    # Record audit for unintercepted deletions (observable but uncaptured before deletion)
-                    matched_mids = {r.get("message_id") for r in records} if records else set()
-                    for did in deleted_ids:
-                        if did not in matched_mids:
-                            await self.db.log_ingestion_audit(
-                                "delete", group_id or 0, "", did, "untracked",
-                                "Observable deletion event for unintercepted message"
-                            )
-                except Exception as e:
-                    logger.debug(f"Ghost Vault delete hook note: {e}")
+                else:
+                    orig_upd = getattr(event, 'original_update', None)
+                    chan_id = getattr(orig_upd, 'channel_id', None)
+                    if chan_id:
+                        group_id = -1000000000000 - chan_id if chan_id > 0 else chan_id
+            deleted_ids = list(getattr(event, 'deleted_ids', []) or [])
+            if deleted_ids:
+                records = []
+                if self.db:
+                    try:
+                        records = await self.db.mark_messages_deleted(group_id, deleted_ids)
+                        if records:
+                            eff_gid = group_id or (records[0].get("group_id") if records else 0)
+                            logger.info(f"👻 Ghost Vault intercepted {len(records)} deleted messages in group {eff_gid}!")
+                            await self.emit_sentinel_event("ghost_messages_deleted", {
+                                "group_id": eff_gid,
+                                "count": len(records),
+                                "records": records,
+                                "timestamp": time.strftime("%H:%M:%S", time.localtime())
+                            })
+                            for rec in records:
+                                asyncio.create_task(self._check_deleted_siphon(rec))
+                        # Record audit for unintercepted deletions (observable but uncaptured before deletion)
+                        matched_mids = {r.get("message_id") for r in records} if records else set()
+                        for did in deleted_ids:
+                            if did not in matched_mids:
+                                await self.db.log_ingestion_audit(
+                                    "delete", group_id or 0, "", did, "untracked",
+                                    "Observable deletion event for unintercepted message"
+                                )
+                    except Exception as e:
+                        logger.debug(f"Ghost Vault delete hook note: {e}")
 
-        @self.client.on(events.MessageEdited)
+                eff_del_gid = group_id or (records[0].get("group_id") if records else 0)
+                await self.emit_sentinel_event("wiretap_messages_deleted", {
+                    "group_id": eff_del_gid or 0,
+                    "deleted_ids": deleted_ids,
+                    "records": records or [],
+                    "timestamp": time.strftime("%H:%M:%S", time.localtime())
+                })
+        _bind_handler(events.MessageDeleted, on_message_deleted)
+
         async def on_message_edited(event):
+            if self.engine and hasattr(self.engine, "mark_telegram_update"):
+                self.engine.mark_telegram_update()
             group_id = getattr(event, 'chat_id', None)
             if not group_id:
                 peer = getattr(event, 'peer_id', None) or getattr(getattr(event, 'message', None), 'peer_id', None)
@@ -296,6 +331,24 @@ class SentinelShield:
             if self.db and getattr(event, 'id', None):
                 try:
                     record = await self.db.mark_message_edited(group_id, event.id, raw_text)
+                    if not record and hasattr(self.db, "upsert_edited_message"):
+                        snd = getattr(event, 'sender', None)
+                        snd_id = getattr(event, 'sender_id', None) or getattr(snd, 'id', 0) or 0
+                        cached_s = self._sender_cache.get(snd_id, {}) if snd_id else {}
+                        fn_s = f"{getattr(snd, 'first_name', '') or ''} {getattr(snd, 'last_name', '') or ''}".strip() if snd else ""
+                        full_nm = fn_s or cached_s.get("full_name") or (f"User #{snd_id}" if snd_id else "Anonymous")
+                        uname = (getattr(snd, 'username', '') if snd else "") or cached_s.get("username") or ""
+                        g_title = (getattr(getattr(event, 'chat', None), 'title', '') or '') or self._chat_title_cache.get(group_id or 0, "")
+                        record = await self.db.upsert_edited_message(
+                            group_id=group_id or 0,
+                            group_title=g_title,
+                            message_id=event.id,
+                            user_id=snd_id,
+                            full_name=full_nm,
+                            username=uname,
+                            new_text=raw_text,
+                            date_sent=getattr(event, 'date', None),
+                        )
                     if record:
                         eff_gid = group_id or record.get("group_id", 0)
                         logger.info(f"👻 Ghost Vault intercepted edited message #{event.id} in group {eff_gid}!")
@@ -311,11 +364,13 @@ class SentinelShield:
                         )
                 except Exception as e:
                     logger.debug(f"Ghost Vault edit hook note: {e}")
+        _bind_handler(events.MessageEdited, on_message_edited)
 
-        @self.client.on(events.Raw(types.UpdateMessageReactions))
         async def on_message_reactions_updated(update):
             """Real-time reaction telemetry dispatched to live wiretap HUD."""
             try:
+                if self.engine and hasattr(self.engine, "mark_telegram_update"):
+                    self.engine.mark_telegram_update()
                 peer = getattr(update, 'peer', None)
                 msg_id = getattr(update, 'msg_id', 0)
                 reactions_obj = getattr(update, 'reactions', None)
@@ -340,11 +395,11 @@ class SentinelShield:
                 })
             except Exception as e:
                 logger.debug(f"Reaction update hook notice: {e}")
+        _bind_handler(events.Raw(types.UpdateMessageReactions), on_message_reactions_updated)
 
         # ═══════════════════════════════════════════════════════════════
         #   PLAN I: TELEGRAM COMPANION CONTROLLER FOR MASTER OWNER
         # ═══════════════════════════════════════════════════════════════
-        @self.client.on(events.NewMessage)
         async def on_private_dm_companion(event):
             """Plan I: Non-Admin Remote Control in Telegram DM for Master Owner."""
             # Fast check: Process private DMs only (positive chat_id, is_private, or PeerUser)
@@ -623,13 +678,14 @@ class SentinelShield:
                     except Exception as ex:
                         await reply_safe(f"❌ Syntax Error: {ex}")
 
-            except Exception as e:
-                logger.error(f"Companion controller error: {e}", exc_info=True)
+            except Exception as ex_err:
+                logger.error(f"Companion controller error: {ex_err}", exc_info=True)
                 try:
-                    await reply_safe(f"⚠️ <b>Execution Error:</b> {html.escape(str(e))}")
+                    await reply_safe(f"⚠️ <b>Execution Error:</b> {html.escape(str(ex_err))}")
                 except Exception:
                     pass
 
+        _bind_handler(events.NewMessage, on_private_dm_companion)
         self._handlers_registered = True
 
     async def _bg_enrich_message(self, event, group_id: int, sender_id: Optional[int], message_id: int):
@@ -736,7 +792,8 @@ class SentinelShield:
             # Instant reply resolution from memory ring-buffer or quote header (0ms)
             reply_info = None
             is_reply = bool(getattr(event, 'is_reply', False))
-            reply_to_id = getattr(event, 'reply_to_msg_id', None)
+            raw_reply_id = getattr(event, 'reply_to_msg_id', None) if is_reply else None
+            reply_to_id = raw_reply_id if (isinstance(raw_reply_id, int) and not isinstance(raw_reply_id, bool)) else None
             if is_reply and reply_to_id:
                 if reply_to_id in self._recent_msg_cache:
                     c_msg = self._recent_msg_cache[reply_to_id]
@@ -864,13 +921,86 @@ class SentinelShield:
                 for k in old_keys:
                     self._recent_msg_cache.pop(k, None)
 
-            # ⚡ ZERO LATENCY BROADCAST: Emit message to wiretap stream immediately!
+            if self.engine and hasattr(self.engine, "mark_telegram_update"):
+                self.engine.mark_telegram_update(msg_ts)
+
+            is_outbound = bool(
+                is_self or
+                (self.engine and hasattr(self.engine, "is_recorded_outbound") and self.engine.is_recorded_outbound(group_id, msg_id))
+            )
+            msg_origin = "WEBSITE_OUTBOUND" if is_outbound else "TELEGRAM_INBOUND"
+            resolved_media_type = media_info.get("media_type") or ("media" if getattr(event, "media", None) else "text")
+            resolved_event_type = "threat" if is_threat else ("service" if getattr(event, 'action', None) else "message")
+            raw_meta = {
+                "media_emoji": media_info.get("media_emoji"),
+                "is_threat": is_threat,
+                "threat_type": threat_type,
+                "origin": msg_origin,
+            }
+
+            # Durable Persist-Before-Broadcast (bounded wait to prevent DB contention from blocking live feed)
+            persisted_before_emit = False
+            if self.db:
+                try:
+                    await asyncio.wait_for(
+                        self.db.save_intercepted_message(
+                            group_id=group_id,
+                            group_title=group_title,
+                            message_id=msg_id,
+                            user_id=sender_id or 0,
+                            full_name=full_name,
+                            username=username,
+                            text=display_text,
+                            media_type=resolved_media_type,
+                            media_path="",
+                            file_name=file_name,
+                            file_size=0,
+                            file_hash="",
+                            date_sent=getattr(event, 'date', None),
+                            event_type=resolved_event_type,
+                            processing_status="completed",
+                            processing_result=threat_type if is_threat else "ok",
+                            reply_to_msg_id=reply_to_id,
+                            raw_metadata=raw_meta,
+                            origin=msg_origin,
+                        ),
+                        timeout=0.25,
+                    )
+                    persisted_before_emit = True
+                    if self.engine and hasattr(self.engine, "sync_metrics"):
+                        self.engine.sync_metrics["last_message_persisted_at"] = time.time()
+                except Exception as pre_err:
+                    logger.warning(f"Fast pre-broadcast DB save deferred for #{msg_id} ({type(pre_err).__name__}); queueing durable retry")
+                    if hasattr(self, '_ingestion_retry_queue'):
+                        try:
+                            self._ingestion_retry_queue.put_nowait({
+                                "group_id": group_id,
+                                "group_title": group_title,
+                                "message_id": msg_id,
+                                "user_id": sender_id or 0,
+                                "full_name": full_name,
+                                "username": username,
+                                "text": display_text,
+                                "media_type": resolved_media_type,
+                                "file_name": file_name,
+                                "date_sent": getattr(event, 'date', None),
+                                "event_type": resolved_event_type,
+                                "reply_to_msg_id": reply_to_id,
+                                "origin": msg_origin,
+                            })
+                        except Exception:
+                            pass
+
+            # ⚡ PERSISTED LIVE BROADCAST: Emit message to wiretap stream!
             await self.emit_sentinel_event("live_chat_message", {
                 "message_id": msg_id,
                 "group_id": group_id,
                 "group_title": group_title,
                 "user_id": effective_uid,
                 "is_self": is_self,
+                "origin": msg_origin,
+                "persisted": persisted_before_emit,
+                "captured_at": time.time(),
                 "full_name": full_name,
                 "username": username,
                 "text": display_text,
@@ -910,8 +1040,8 @@ class SentinelShield:
             if (not sender and sender_id and sender_id not in self._sender_cache) or not group_title:
                 asyncio.create_task(self._bg_enrich_message(event, group_id, sender_id, msg_id))
 
-            # Ghost Media Vault preservation runs in background task
-            async def _bg_save_media_vault(ev, gid, gtitle, snd_id, fname, dtext, minfo):
+            # Ghost Media Vault preservation runs asynchronously without delaying DB row or live WS
+            async def _bg_save_media_vault(ev, gid, gtitle, snd_id, fname, dtext, minfo, already_persisted):
                 m_path = ""
                 f_size = 0
                 f_hash = ""
@@ -1000,7 +1130,23 @@ class SentinelShield:
                     finally:
                         if self.engine and hasattr(self.engine, '_media_download_tasks'):
                             self.engine._media_download_tasks.pop(task_key, None)
-                if self.db:
+                if self.db and m_path and already_persisted and hasattr(self.db, "update_intercepted_message_media"):
+                    try:
+                        await self.db.update_intercepted_message_media(gid, ev.id, m_path, f_size, f_hash)
+                    except Exception as mu_err:
+                        logger.debug(f"Media metadata update note: {mu_err}")
+                if m_path and minfo.get("media_url"):
+                    try:
+                        await self.emit_sentinel_event("message_media_ready", {
+                            "group_id": gid,
+                            "message_id": ev.id,
+                            "media_type": minfo.get("media_type"),
+                            "media_url": minfo.get("media_url"),
+                            "file_size": f_size,
+                        })
+                    except Exception:
+                        pass
+                if self.db and not already_persisted:
                     try:
                         await self.db.save_intercepted_message(
                             group_id=gid,
@@ -1023,8 +1169,10 @@ class SentinelShield:
                             raw_metadata={
                                 "media_emoji": minfo.get("media_emoji"),
                                 "is_threat": is_threat,
-                                "threat_type": threat_type
-                            }
+                                "threat_type": threat_type,
+                                "origin": msg_origin,
+                            },
+                            origin=msg_origin,
                         )
                     except Exception as ie:
                         logger.warning(f"Error saving message #{ev.id} to db, pushing to retry queue: {ie}")
@@ -1045,19 +1193,23 @@ class SentinelShield:
                                     "file_hash": f_hash,
                                     "date_sent": getattr(ev, 'date', None),
                                     "event_type": "threat" if is_threat else ("service" if getattr(ev, 'action', None) else "message"),
-                                    "reply_to_msg_id": reply_to_id
+                                    "reply_to_msg_id": reply_to_id,
+                                    "origin": msg_origin,
                                 })
                             except Exception:
                                 pass
 
-            raw_gid_val = str(abs(int(group_id))) if group_id else ""
-            bare_gid_val = raw_gid_val.replace("100", "", 1) if raw_gid_val.startswith("100") and len(raw_gid_val) > 5 else raw_gid_val
-            task_k = f"{bare_gid_val}_{msg_id}"
-            bg_media_task = asyncio.create_task(_bg_save_media_vault(event, group_id, group_title, sender_id or 0, file_name, display_text, media_info))
-            if self.engine:
-                if not hasattr(self.engine, '_media_download_tasks'):
-                    self.engine._media_download_tasks = {}
-                self.engine._media_download_tasks[task_k] = bg_media_task
+            if event.media or not persisted_before_emit:
+                raw_gid_val = str(abs(int(group_id))) if group_id else ""
+                bare_gid_val = raw_gid_val.replace("100", "", 1) if raw_gid_val.startswith("100") and len(raw_gid_val) > 5 else raw_gid_val
+                task_k = f"{bare_gid_val}_{msg_id}"
+                bg_media_task = asyncio.create_task(
+                    _bg_save_media_vault(event, group_id, group_title, sender_id or 0, file_name, display_text, media_info, persisted_before_emit)
+                )
+                if self.engine and event.media:
+                    if not hasattr(self.engine, '_media_download_tasks'):
+                        self.engine._media_download_tasks = {}
+                    self.engine._media_download_tasks[task_k] = bg_media_task
 
             # Background OSINT & Intelligence tracking tasks (STRICT OPSEC: Skip userbot)
             extracted_entities = self._extract_entities(text, group_id, group_title, msg_id, sender_id or 0, full_name)

@@ -1066,8 +1066,9 @@ class DatabaseManager:
                                        processing_status: str = "completed",
                                        processing_result: str = "ok",
                                        reply_to_msg_id: Optional[int] = None,
-                                       raw_metadata: Optional[Dict[str, Any]] = None):
-        """Store incoming message snapshot with checkpoint tracking and auditable deduplication."""
+                                       raw_metadata: Optional[Dict[str, Any]] = None,
+                                       origin: str = "TELEGRAM_INBOUND"):
+        """Store incoming message snapshot with checkpoint tracking, origin correlation, and auditable deduplication."""
         async with self.lock:
             try:
                 c_gid = self._clean_int(group_id)
@@ -1086,6 +1087,7 @@ class DatabaseManager:
                 c_proc_status = self._clean_str(processing_status, "completed")
                 c_proc_result = self._clean_str(processing_result, "ok")
                 c_reply_to = self._clean_optional_int(reply_to_msg_id)
+                c_origin = self._clean_str(origin, "TELEGRAM_INBOUND")
 
                 if date_sent is None:
                     event_ts = datetime.now()
@@ -1100,7 +1102,7 @@ class DatabaseManager:
                         event_ts = datetime.now()
 
                 now_dt = datetime.now()
-                safe_meta = {}
+                safe_meta = {"origin": c_origin}
                 if isinstance(raw_metadata, dict):
                     for mk, mv in raw_metadata.items():
                         safe_meta[str(mk)] = self._clean_str(mv) if not isinstance(mv, (int, float, bool, list, dict)) else mv
@@ -1171,6 +1173,32 @@ class DatabaseManager:
                 self.conn.commit()
             except Exception as e:
                 logger.error(f"save_intercepted_message error: {e}")
+
+    async def update_intercepted_message_media(self, group_id: Any, message_id: int,
+                                               media_path: str = "", file_size: int = 0, file_hash: str = ""):
+        """Update downloaded media metadata for an already-persisted intercepted message."""
+        if not message_id:
+            return
+        async with self.lock:
+            try:
+                variants = self.get_group_id_variants(group_id) if group_id else [0]
+                placeholders = ",".join("?" for _ in variants)
+                self.cursor.execute(
+                    f'''UPDATE intercepted_messages
+                    SET media_path = CASE WHEN ? != '' THEN ? ELSE media_path END,
+                        file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
+                        file_hash = CASE WHEN ? != '' THEN ? ELSE file_hash END
+                    WHERE group_id IN ({placeholders}) AND message_id = ?''',
+                    [
+                        self._clean_str(media_path), self._clean_str(media_path),
+                        self._clean_int(file_size), self._clean_int(file_size),
+                        self._clean_str(file_hash), self._clean_str(file_hash),
+                        *variants, self._clean_int(message_id)
+                    ]
+                )
+                self.conn.commit()
+            except Exception as e:
+                logger.debug(f"update_intercepted_message_media note: {e}")
 
     async def batch_save_intercepted_messages(self, records: List[Dict[str, Any]]) -> int:
         """High-performance batch upsert for historical message scans with checkpoint updates."""
@@ -1408,22 +1436,28 @@ class DatabaseManager:
                 "disclaimer": "Deleted messages are preserved when intercepted prior to deletion; historical messages before account authorization cannot be retrieved by Telegram MTProto."
             }
 
-    async def get_stored_messages(self, group_id: Optional[int] = None, limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
-        """Retrieve persisted messages from local database for offline fallback and historical continuity."""
+    async def get_stored_messages(self, group_id: Optional[int] = None, limit: int = 50, offset: int = 0, after_id: int = 0) -> List[Dict[str, Any]]:
+        """Retrieve persisted messages from local database for offline fallback, delta catch-up, and historical continuity."""
         async with self.lock:
             query = '''
                 SELECT id, group_id, group_title, message_id, user_id, full_name, username, text,
                        media_type, media_path, file_name, file_size, file_hash, is_deleted, is_edited,
                        original_text, date_sent, date_deleted, date_edited, event_type,
-                       reply_to_msg_id, processing_status
+                       reply_to_msg_id, processing_status, raw_metadata
                 FROM intercepted_messages
             '''
             params = []
+            conds = []
             if group_id:
                 variants = self.get_group_id_variants(group_id)
                 gid_placeholders = ",".join("?" for _ in variants)
-                query += f" WHERE group_id IN ({gid_placeholders})"
+                conds.append(f"group_id IN ({gid_placeholders})")
                 params.extend(variants)
+            if after_id and int(after_id) > 0:
+                conds.append("message_id > ?")
+                params.append(int(after_id))
+            if conds:
+                query += " WHERE " + " AND ".join(conds)
             query += " ORDER BY message_id DESC LIMIT ? OFFSET ?"
             params.extend([limit, offset])
 
@@ -1431,6 +1465,8 @@ class DatabaseManager:
             rows = self.cursor.fetchall()
             result = []
             for r in reversed(rows):
+                r_gid = r[1] or group_id or 0
+                r_gtitle = r[2] or ""
                 m_id = r[3]
                 u_id = r[4]
                 d_sent_str = str(r[16]) if r[16] else ""
@@ -1440,25 +1476,43 @@ class DatabaseManager:
                         ts = datetime.fromisoformat(str(r[16])).timestamp()
                     except Exception:
                         ts = time.time()
+                meta = {}
+                if len(r) > 22 and r[22]:
+                    try:
+                        meta = json.loads(r[22]) if isinstance(r[22], str) else {}
+                    except Exception:
+                        meta = {}
+                m_type = r[8] or None
+                m_url = None
+                if m_type and r_gid and m_id:
+                    raw_gid_s = str(abs(int(r_gid)))
+                    bare_gid = raw_gid_s.replace("100", "", 1) if raw_gid_s.startswith("100") and len(raw_gid_s) > 5 else raw_gid_s
+                    m_url = f"/api/media/preview/{bare_gid}/{m_id}"
+                is_del = bool(r[13])
+                is_ed = bool(r[14])
                 result.append({
+                    "id": r[0],
+                    "group_id": r_gid,
+                    "group_title": r_gtitle,
                     "message_id": m_id,
                     "user_id": u_id,
-                    "is_self": False,
+                    "is_self": meta.get("origin") == "WEBSITE_OUTBOUND",
+                    "origin": meta.get("origin", "TELEGRAM_INBOUND"),
                     "full_name": r[5] or "Anonymous",
                     "username": r[6] or "",
                     "text": r[7] or "",
                     "raw_text": r[7] or "",
                     "date": d_sent_str[11:19] if len(d_sent_str) >= 19 else d_sent_str,
                     "timestamp": ts,
-                    "is_threat": False,
-                    "threat_type": None,
+                    "is_threat": bool(meta.get("is_threat", False)),
+                    "threat_type": meta.get("threat_type"),
                     "confidence": 0,
                     "reason": None,
-                    "has_media": bool(r[8]),
-                    "media_type": r[8] or None,
-                    "media_emoji": "📎" if r[8] else None,
+                    "has_media": bool(m_type and m_type != "text"),
+                    "media_type": m_type if (m_type and m_type != "text") else None,
+                    "media_emoji": meta.get("media_emoji") or ("📎" if (m_type and m_type != "text") else None),
                     "file_name": r[10] or None,
-                    "media_url": None,
+                    "media_url": m_url if (m_type and m_type != "text") else None,
                     "is_reply": bool(r[20]),
                     "reply_to_msg_id": r[20],
                     "reply_to_sender": None,
@@ -1466,8 +1520,8 @@ class DatabaseManager:
                     "reply_to_media_type": None,
                     "reactions": [],
                     "recent_reactors": [],
-                    "is_deleted": bool(r[13]),
-                    "is_edited": bool(r[14]),
+                    "is_deleted": is_del,
+                    "is_edited": is_ed,
                     "original_text": r[15] or "",
                     "event_type": r[19] or "message",
                     "processing_status": r[21] or "completed"
@@ -1614,6 +1668,29 @@ class DatabaseManager:
             except Exception as e:
                 logger.debug(f"mark_message_edited error: {e}")
         return result
+
+    async def upsert_edited_message(self, group_id: int, group_title: str, message_id: int,
+                                    user_id: int, full_name: str, username: str,
+                                    new_text: str, date_sent: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+        """Persist an edit event even if the original message arrived before capture started."""
+        existing = await self.mark_message_edited(group_id, message_id, new_text)
+        if existing:
+            return existing
+        await self.save_intercepted_message(
+            group_id=group_id or 0,
+            group_title=group_title or "",
+            message_id=message_id,
+            user_id=user_id or 0,
+            full_name=full_name or "Anonymous",
+            username=username or "",
+            text="",
+            media_type="text",
+            date_sent=date_sent,
+            event_type="edit",
+            processing_status="edited",
+            processing_result="ok",
+        )
+        return await self.mark_message_edited(group_id, message_id, new_text)
 
     async def get_ghost_messages(self, group_id: Optional[int] = None, filter_mode: str = 'all', limit: int = 50) -> List[Dict[str, Any]]:
         """Retrieve deleted and edited messages from the Ghost Vault."""

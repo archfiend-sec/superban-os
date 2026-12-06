@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Set
@@ -28,6 +29,7 @@ from telethon.errors import (
 )
 
 from core.config import Config
+from core.db import DatabaseManager
 from core.engine import SuperBanEngine, OperationState
 from core.forensics import ForensicInspector
 from core.intel import IntelSynthesizer
@@ -157,6 +159,9 @@ def create_app(engine: SuperBanEngine):
     )
     
     connected_clients = set()
+    ws_client_meta: Dict[WebSocket, Dict[str, Any]] = {}
+    _ws_seq_counter = 0
+    _ws_event_buffer: deque = deque(maxlen=500)
     cached_members: Dict[int, list] = {}
     
     auth_state = {
@@ -164,13 +169,54 @@ def create_app(engine: SuperBanEngine):
         "phone_code_hash": ""
     }
 
+    def _extract_event_group_variants(payload: dict) -> Set[int]:
+        if not isinstance(payload, dict):
+            return set()
+        gid = payload.get("group_id")
+        if not gid and isinstance(payload.get("data"), dict):
+            gid = payload["data"].get("group_id")
+            if not gid and isinstance(payload["data"].get("record"), dict):
+                gid = payload["data"]["record"].get("group_id")
+        if not gid:
+            return set()
+        return set(DatabaseManager.get_group_id_variants(gid))
+
+    def _is_ws_authorized_for_variants(meta: Dict[str, Any], ev_variants: Set[int], bypass_subscription: bool = False) -> bool:
+        if not ev_variants:
+            return True
+        allowed_variants = meta.get("allowed_variants")
+        if allowed_variants is not None and allowed_variants.isdisjoint(ev_variants):
+            return False
+        if not bypass_subscription:
+            sub_variants = meta.get("subscribed_variants")
+            if sub_variants is not None and sub_variants.isdisjoint(ev_variants):
+                return False
+        return True
+
     async def broadcast_ws(payload: dict):
+        nonlocal _ws_seq_counter
+        _ws_seq_counter += 1
+        seq = _ws_seq_counter
+        event_out = dict(payload)
+        event_out["seq"] = seq
+        ev_variants = _extract_event_group_variants(event_out)
+
+        ev_type = event_out.get("type", "")
+        if ev_type not in ("initial", "pong", "server_ping"):
+            _ws_event_buffer.append((seq, ev_variants, event_out))
+
+        if hasattr(engine, "sync_metrics"):
+            engine.sync_metrics["last_ws_broadcast_at"] = time.time()
+
         if not connected_clients:
             return
 
         async def _safe_send(ws):
+            meta = ws_client_meta.get(ws, {})
+            if not _is_ws_authorized_for_variants(meta, ev_variants):
+                return None
             try:
-                await asyncio.wait_for(ws.send_json(payload), timeout=1.0)
+                await asyncio.wait_for(ws.send_json(event_out), timeout=1.0)
                 return None
             except Exception:
                 return ws
@@ -179,6 +225,7 @@ def create_app(engine: SuperBanEngine):
         for d in dead:
             if d and not isinstance(d, Exception):
                 connected_clients.discard(d)
+                ws_client_meta.pop(d, None)
 
     engine.register_listener(broadcast_ws)
     engine.sentinel.register_callback(broadcast_ws)
@@ -277,6 +324,7 @@ def create_app(engine: SuperBanEngine):
                 dead.append(ws)
         for d in dead:
             connected_clients.discard(d)
+            ws_client_meta.pop(d, None)
 
     async def evict_websockets_by_username(username: str, reason: str = "Clearance revoked"):
         """Zero-Trust Eviction: Terminate active real-time WebSocket streams when an operator is revoked or deleted."""
@@ -291,6 +339,7 @@ def create_app(engine: SuperBanEngine):
                 dead.append(ws)
         for d in dead:
             connected_clients.discard(d)
+            ws_client_meta.pop(d, None)
 
     def log_security_event_task(event_type: str, username: str, client_ip: str, detail: str, severity: str = "INFO"):
         """Safely dispatches persistent security audit events without blocking or throwing if DB is uninitialized."""
@@ -530,6 +579,7 @@ def create_app(engine: SuperBanEngine):
             except Exception:
                 pass
         connected_clients.clear()
+        ws_client_meta.clear()
 
         log_security_event_task(
             "OWNER_PIN_CHANGED", clean_user, client_ip, "Master Owner PIN successfully updated", "CRITICAL"
@@ -988,10 +1038,15 @@ def create_app(engine: SuperBanEngine):
             me = await engine.client.get_me() if is_auth else None
             if me:
                 engine._me_id = me.id
+                if hasattr(engine, "sync_metrics"):
+                    engine.sync_metrics["telegram_connected"] = True
+                    engine.sync_metrics["telegram_authorized"] = True
+                    engine.sync_metrics["telegram_error"] = None
                 if hasattr(engine, 'sentinel') and engine.sentinel:
                     engine.sentinel.attach_client(engine.client)
-            if me:
-                engine._me_id = me.id
+            elif hasattr(engine, "sync_metrics"):
+                engine.sync_metrics["telegram_connected"] = bool(engine.client and engine.client.is_connected())
+                engine.sync_metrics["telegram_authorized"] = bool(is_auth)
             phone_val = creds.get("phone", "") or auth_state.get("phone", "")
             return {
                 "authorized": is_auth,
@@ -1171,6 +1226,10 @@ def create_app(engine: SuperBanEngine):
             me = await engine.client.get_me()
             if me:
                 engine._me_id = me.id
+                if hasattr(engine, "sync_metrics"):
+                    engine.sync_metrics["telegram_connected"] = True
+                    engine.sync_metrics["telegram_authorized"] = True
+                    engine.sync_metrics["telegram_error"] = None
             if hasattr(engine, 'sentinel') and engine.sentinel:
                 engine.sentinel.attach_client(engine.client)
             return {
@@ -1231,6 +1290,10 @@ def create_app(engine: SuperBanEngine):
             await engine.client.connect()
             if me:
                 engine._me_id = me.id
+                if hasattr(engine, "sync_metrics"):
+                    engine.sync_metrics["telegram_connected"] = True
+                    engine.sync_metrics["telegram_authorized"] = True
+                    engine.sync_metrics["telegram_error"] = None
             if hasattr(engine, 'sentinel') and engine.sentinel:
                 engine.sentinel.attach_client(engine.client)
             await engine.get_dialogs(force=True)
@@ -1277,30 +1340,37 @@ def create_app(engine: SuperBanEngine):
             qr_auth_state["user"] = None
             qr_auth_state["error"] = None
 
+            async def _finalize_qr_user(u):
+                temp_s = StringSession()
+                temp_s.set_dc(engine.client.session.dc_id, engine.client.session.server_address, engine.client.session.port)
+                temp_s.auth_key = engine.client.session.auth_key
+                saved_str = temp_s.save()
+                if saved_str:
+                    Config.save_string_session(saved_str)
+                if getattr(u, "phone", None):
+                    Config.save_phone("+" + str(u.phone).lstrip("+"))
+                me = await engine.client.get_me()
+                if me:
+                    engine._me_id = me.id
+                if hasattr(engine, "sync_metrics"):
+                    engine.sync_metrics["telegram_connected"] = True
+                    engine.sync_metrics["telegram_authorized"] = True
+                    engine.sync_metrics["telegram_error"] = None
+                if hasattr(engine, "sentinel") and engine.sentinel:
+                    engine.sentinel.attach_client(engine.client)
+                await engine.get_dialogs(force=True)
+                qr_auth_state["status"] = "authorized"
+                qr_auth_state["user"] = {
+                    "id": u.id,
+                    "first_name": u.first_name,
+                    "username": u.username
+                }
+
             async def _wait_for_qr_scan():
                 try:
                     user = await qr.wait(timeout=120)
                     if user:
-                        temp_s = StringSession()
-                        temp_s.set_dc(engine.client.session.dc_id, engine.client.session.server_address, engine.client.session.port)
-                        temp_s.auth_key = engine.client.session.auth_key
-                        saved_str = temp_s.save()
-                        if saved_str:
-                            Config.save_string_session(saved_str)
-                        if getattr(user, "phone", None):
-                            Config.save_phone("+" + str(user.phone).lstrip("+"))
-                        me = await engine.client.get_me()
-                        if me:
-                            engine._me_id = me.id
-                        if hasattr(engine, "sentinel") and engine.sentinel:
-                            engine.sentinel.attach_client(engine.client)
-                        await engine.get_dialogs(force=True)
-                        qr_auth_state["status"] = "authorized"
-                        qr_auth_state["user"] = {
-                            "id": user.id,
-                            "first_name": user.first_name,
-                            "username": user.username
-                        }
+                        await _finalize_qr_user(user)
                 except SessionPasswordNeededError:
                     qr_auth_state["status"] = "password_needed"
                 except Exception as e:
@@ -1339,6 +1409,10 @@ def create_app(engine: SuperBanEngine):
             me = await engine.client.get_me()
             if me:
                 engine._me_id = me.id
+            if hasattr(engine, "sync_metrics"):
+                engine.sync_metrics["telegram_connected"] = True
+                engine.sync_metrics["telegram_authorized"] = True
+                engine.sync_metrics["telegram_error"] = None
             if hasattr(engine, "sentinel") and engine.sentinel:
                 engine.sentinel.attach_client(engine.client)
             await engine.get_dialogs(force=True)
@@ -1996,7 +2070,7 @@ def create_app(engine: SuperBanEngine):
             return {"action": "info", "reply": f"🤖 AI Copilot processed directive: \"{req.prompt}\". Analyzing group heuristics."}
 
     @app.get("/api/messages")
-    async def get_messages(group_id: int, limit: int = 35):
+    async def get_messages(group_id: int, limit: int = 35, after_id: int = 0):
         try:
             entity = None
             try:
@@ -2007,23 +2081,36 @@ def create_app(engine: SuperBanEngine):
 
             if not entity:
                 if engine.db and hasattr(engine.db, "get_stored_messages"):
-                    return await engine.db.get_stored_messages(group_id, limit=limit)
+                    return await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
                 return []
 
             msgs = []
             try:
-                msgs = await asyncio.wait_for(engine.get_recent_messages(entity, limit=limit), timeout=4.5)
+                if after_id and int(after_id) > 0:
+                    msgs = await asyncio.wait_for(engine.get_recent_messages(entity, limit=limit, after_id=after_id), timeout=4.5)
+                else:
+                    msgs = await asyncio.wait_for(engine.get_recent_messages(entity, limit=limit), timeout=4.5)
             except Exception as me:
                 logger.warning(f"Live get_recent_messages timed out/failed for {group_id}: {me}")
                 msgs = []
 
+            if after_id and int(after_id) > 0 and engine.db and hasattr(engine.db, "get_stored_messages"):
+                stored_delta = await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
+                if stored_delta:
+                    by_mid = {int(m["message_id"]): m for m in (msgs or []) if m.get("message_id")}
+                    for sm in stored_delta:
+                        sm_id = int(sm.get("message_id") or 0)
+                        if sm_id and sm_id not in by_mid:
+                            by_mid[sm_id] = sm
+                    return sorted(by_mid.values(), key=lambda x: int(x.get("message_id") or 0))
+
             if not msgs and engine.db and hasattr(engine.db, "get_stored_messages"):
-                return await engine.db.get_stored_messages(group_id, limit=limit)
+                return await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
             return msgs
         except Exception as e:
             logger.error(f"Failed to fetch messages for group {group_id}: {e}")
             if engine.db and hasattr(engine.db, "get_stored_messages"):
-                return await engine.db.get_stored_messages(group_id, limit=limit)
+                return await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
             return []
 
     @app.get("/api/messages/ingestion/health")
@@ -2506,19 +2593,98 @@ def create_app(engine: SuperBanEngine):
 
         session_user = session.get("username", "operator")
         session_role = session.get("role", "operator")
+        if token and isinstance(getattr(websocket, "scope", None), dict):
+            websocket.scope["owner_token"] = token
+            websocket.scope["operator_username"] = str(session_user).strip().lstrip('@').lower()
+
+        allowed_groups = session.get("allowed_groups")
+        allowed_variants: Optional[Set[int]] = None
+        if isinstance(allowed_groups, (list, tuple, set)):
+            allowed_variants = set()
+            for ag in allowed_groups:
+                allowed_variants.update(DatabaseManager.get_group_id_variants(ag))
+
+        meta: Dict[str, Any] = {
+            "token": token,
+            "username": session_user,
+            "role": session_role,
+            "allowed_variants": allowed_variants,
+            "subscribed_variants": None,
+            "connected_at": time.time(),
+            "last_activity": time.time(),
+        }
 
         await websocket.accept()
         connected_clients.add(websocket)
+        ws_client_meta[websocket] = meta
         try:
-            await websocket.send_json({"type": "initial", "telemetry": engine.telemetry})
+            await websocket.send_json({
+                "type": "initial",
+                "telemetry": engine.telemetry,
+                "current_seq": _ws_seq_counter,
+                "sync_metrics": getattr(engine, "sync_metrics", {}),
+            })
+
+            raw_since_seq = websocket.query_params.get("since_seq")
+            if raw_since_seq:
+                try:
+                    since_seq = int(raw_since_seq)
+                    for b_seq, b_variants, b_evt in list(_ws_event_buffer):
+                        if b_seq > since_seq and _is_ws_authorized_for_variants(meta, b_variants):
+                            await websocket.send_json(b_evt)
+                except Exception:
+                    pass
+
             while True:
-                data = await websocket.receive_text()
+                try:
+                    data = await asyncio.wait_for(websocket.receive_text(), timeout=25.0)
+                except asyncio.TimeoutError:
+                    await websocket.send_json({"type": "server_ping", "ts": time.time()})
+                    continue
+                meta["last_activity"] = time.time()
                 if data == "ping":
                     await websocket.send_text("pong")
+                    continue
+                try:
+                    ctrl = json.loads(data)
+                except Exception:
+                    continue
+                if not isinstance(ctrl, dict):
+                    continue
+                ctype = ctrl.get("type")
+                if ctype == "ping":
+                    await websocket.send_text("pong")
+                elif ctype == "subscribe":
+                    scope = ctrl.get("scope", "current")
+                    req_gid = ctrl.get("group_id")
+                    if scope == "all" or not req_gid:
+                        meta["subscribed_variants"] = None
+                    else:
+                        req_variants = set(DatabaseManager.get_group_id_variants(req_gid))
+                        # Reject unauthorized group scope attempts server-side
+                        if allowed_variants is not None and allowed_variants.isdisjoint(req_variants):
+                            await websocket.send_json({
+                                "type": "subscription_rejected",
+                                "group_id": req_gid,
+                                "detail": "Not authorized for target group scope",
+                            })
+                        else:
+                            meta["subscribed_variants"] = req_variants
+                elif ctype == "resume":
+                    try:
+                        since_seq = int(ctrl.get("since_seq", 0) or 0)
+                        for b_seq, b_variants, b_evt in list(_ws_event_buffer):
+                            if b_seq > since_seq and _is_ws_authorized_for_variants(meta, b_variants):
+                                await websocket.send_json(b_evt)
+                    except Exception:
+                        pass
         except WebSocketDisconnect:
-            connected_clients.discard(websocket)
+            pass
         except Exception:
+            pass
+        finally:
             connected_clients.discard(websocket)
+            ws_client_meta.pop(websocket, None)
 
     # ═══════════════════════════════════════════════════════
     #   SOVEREIGN NON-ADMIN INTELLIGENCE & SPYCRAFT SUITE
@@ -3639,7 +3805,17 @@ def create_app(engine: SuperBanEngine):
     # =========================================================================
     @app.get("/api/system/health")
     async def get_system_health():
-        is_conn = bool(engine.client and engine.client.is_connected())
+        is_conn = bool(engine.client and hasattr(engine.client, "is_connected") and engine.client.is_connected())
+        metrics = getattr(engine, "sync_metrics", {})
+        is_auth = bool(metrics.get("telegram_authorized", False))
+        if is_conn and not is_auth and hasattr(engine.client, "is_user_authorized"):
+            try:
+                is_auth = bool(await asyncio.wait_for(engine.client.is_user_authorized(), timeout=1.5))
+                metrics["telegram_authorized"] = is_auth
+            except Exception as ae:
+                metrics["telegram_error"] = f"{type(ae).__name__}: {ae}"
+        metrics["telegram_connected"] = is_conn
+
         active_scans = len(getattr(engine, "active_deep_scans", {}))
         active_siphons = len(getattr(engine, "active_siphon_tasks", {}))
         active_dispatches = len(getattr(engine, "active_dispatch_tasks", {}))
@@ -3656,14 +3832,34 @@ def create_app(engine: SuperBanEngine):
             except Exception:
                 pass
 
+        tg_err = metrics.get("telegram_error")
+        if not is_conn:
+            sync_status = "AUTH_REQUIRED" if tg_err and any(k in str(tg_err) for k in ("AuthKey", "not authorized", "SessionRevoked")) else "DISCONNECTED"
+        elif not is_auth:
+            sync_status = "AUTH_REQUIRED"
+        elif tg_err:
+            sync_status = "DEGRADED"
+        else:
+            sync_status = "LIVE"
+
         return {
             "telegram_connected": is_conn,
+            "telegram_authorized": is_auth,
+            "telegram_error": tg_err,
             "backend_healthy": True,
             "active_jobs_count": total_active_jobs,
             "active_scans": active_scans,
             "active_siphons": active_siphons,
             "active_dispatches": active_dispatches,
-            "last_sync": last_sync
+            "last_sync": last_sync,
+            "sync_status": sync_status,
+            "websocket_clients": len(connected_clients),
+            "last_telegram_update_at": metrics.get("last_telegram_update_at"),
+            "last_message_persisted_at": metrics.get("last_message_persisted_at"),
+            "last_ws_broadcast_at": metrics.get("last_ws_broadcast_at"),
+            "last_catch_up_at": metrics.get("last_catch_up_at"),
+            "last_sync_latency_ms": metrics.get("last_sync_latency_ms"),
+            "reconnect_attempts": metrics.get("reconnect_attempts", 0),
         }
 
     @app.get("/api/export/members")
@@ -3872,6 +4068,8 @@ def create_app(engine: SuperBanEngine):
 
     @app.on_event("shutdown")
     async def on_app_shutdown():
+        if hasattr(engine, 'stop_mtproto_watchdog'):
+            engine.stop_mtproto_watchdog()
         if hasattr(engine, 'recon_scheduler') and engine.recon_scheduler:
             engine.recon_scheduler.stop()
 

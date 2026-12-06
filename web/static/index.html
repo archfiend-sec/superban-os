@@ -5283,6 +5283,7 @@ html.warroom-active #vignette {
 
 /* Wiretap Stream Layout & Liquid Glass Cards */
 .wiretap-stream-wrap {
+  position: relative !important;
   flex: 1 1 0% !important;
   height: 100% !important;
   max-height: 100% !important;
@@ -5293,6 +5294,32 @@ html.warroom-active #vignette {
   padding: 0 !important;
   gap: 0 !important;
   box-sizing: border-box !important;
+}
+#wiretap-new-msg-pill {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 35;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(12, 17, 24, 0.94);
+  color: #38bdf8;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+}
+#wiretap-new-msg-pill:hover {
+  border-color: #38bdf8;
+  background: rgba(20, 30, 44, 0.98);
 }
 #wiretap-stream {
   flex: 1 1 0% !important;
@@ -6839,6 +6866,14 @@ html.warroom-active #vignette {
   box-shadow: 0 0 4px rgba(52, 199, 89, 0.5) !important;
   display: inline-block !important;
 }
+.hud-pulse-dot-green.status-degraded {
+  background: #f59e0b !important;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.65) !important;
+}
+.hud-pulse-dot-green.status-offline {
+  background: #ef4444 !important;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.65) !important;
+}
 
 @keyframes pulseDotGreen {
   0% { transform: scale(0.9); opacity: 0.7; }
@@ -7604,7 +7639,7 @@ body.theme-light input[type="checkbox"]:checked {
       <button type="button" id="hud-target-group-name" onclick="showCurrentTargetDetail()" class="font-mono hud-target-title" title="Surveillance Active — click for full target details">Surveillance Active</button>
     </div>
     <div class="hud-ticker-right">
-      <span class="font-mono text-muted" style="font-size: 11px;">INGESTION: <span id="hud-ingest-status" style="color: #34d399; font-weight: 600;">STREAMING</span></span>
+      <span class="font-mono text-muted" style="font-size: 11px;">INGESTION: <span id="hud-ingest-status" style="color: #94a3b8; font-weight: 600;">CHECKING</span></span>
       <span class="hud-divider">/</span>
       <button type="button" onclick="toggleScreenWakeLock()" id="hud-wakelock-toggle" class="btn-xs-outline active" title="Prevent screen from sleeping / keep display awake constantly">👁️ AWAKE: ON</button>
       <span class="hud-divider">/</span>
@@ -7798,8 +7833,8 @@ body.theme-light input[type="checkbox"]:checked {
         </div>
         <div class="hud-left-status-banner">
           <span style="display: flex; align-items: center; gap: 6px;">
-            <span class="hud-pulse-dot-green"></span>
-            <span class="hud-dock-status-label">MTPROTO SENSOR // ONLINE</span>
+            <span class="hud-pulse-dot-green status-degraded"></span>
+            <span class="hud-dock-status-label">MTPROTO SENSOR // CHECKING</span>
           </span>
           <span style="color: var(--muted); font-size: 9px;">ZERO SENSOR LEAK</span>
         </div>
@@ -7893,7 +7928,7 @@ body.theme-light input[type="checkbox"]:checked {
             </div>
             <div class="hud-filter-toggle">
               <button type="button" onclick="showIngestionHealthModal()" id="wiretap-ingestion-health-btn" class="flt-btn" title="View Message Ingestion Health, Backlog & Audit Status" style="border-color: rgba(56, 189, 248, 0.35); color: #38bdf8;">
-                <span id="wiretap-ingestion-health-txt">📡 INGESTION: 100% HEALTHY</span>
+                <span id="wiretap-ingestion-health-txt">📡 INGESTION: CHECKING</span>
               </button>
             </div>
             <div class="hud-filter-toggle">
@@ -7908,6 +7943,11 @@ body.theme-light input[type="checkbox"]:checked {
             <span style="font-size: 10px; color: var(--muted);">Messages sent in target groups will appear here live with instant moderation controls.</span>
           </div>
         </div>
+        <button type="button" id="wiretap-new-msg-pill" onclick="jumpToLatestWiretap()" title="Jump to newest live messages">
+          <span>↓</span>
+          <span id="wiretap-new-msg-count">0</span>
+          <span>NEW MESSAGES</span>
+        </button>
       </div>
 
       <!-- TAB 2: AI CHAT INTEL SYNTHESIZER CONTAINER -->
@@ -11609,7 +11649,8 @@ body.theme-light input[type="checkbox"]:checked {
       if (mobTitleEl) mobTitleEl.innerText = selectedGroup.title;
     }
 
-    // Isolate surveillance: refresh wiretap, participants, and threats for this group only!
+    // Isolate surveillance: update WS subscription, refresh wiretap, participants, and threats for this group only!
+    if (typeof sendWsSubscribe === 'function') sendWsSubscribe(val, wiretapScope);
     refreshWiretap();
     scanSelectedGroup();
     loadThreatsHistory();
@@ -12678,7 +12719,11 @@ body.theme-light input[type="checkbox"]:checked {
     const token = (typeof getStoredOwnerToken === 'function' ? getStoredOwnerToken() : (sessionStorage.getItem('owner_token') || ''));
     const loc = window.location;
     const proto = loc.protocol === "https:" ? "wss://" : "ws://";
-    const wsUri = proto + loc.host + "/ws" + (token ? ("?token=" + encodeURIComponent(token)) : "");
+    const seqQuery = (typeof lastServerSeq === 'number' && lastServerSeq > 0) ? (`since_seq=${encodeURIComponent(String(lastServerSeq))}`) : "";
+    const qsParts = [];
+    if (token) qsParts.push("token=" + encodeURIComponent(token));
+    if (seqQuery) qsParts.push(seqQuery);
+    const wsUri = proto + loc.host + "/ws" + (qsParts.length ? ("?" + qsParts.join("&")) : "");
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -12686,15 +12731,25 @@ body.theme-light input[type="checkbox"]:checked {
       ws = new WebSocket(wsUri);
     } catch (e) {
       console.warn("WebSocket init error:", e);
+      if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
       return;
     }
     ws.onopen = () => {
+      const wasReconnect = Boolean(wsHasConnectedOnce);
+      wsHasConnectedOnce = true;
       wsMissedPongs = 0;
       wsReconnectAttempts = 0;
       lastWiretapActivityTime = Date.now();
-      
+      if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+
       const activeGid = typeof getActiveGroupId === 'function' ? getActiveGroupId() : null;
+      if (typeof sendWsSubscribe === 'function') {
+        sendWsSubscribe(activeGid, typeof wiretapScope !== 'undefined' ? wiretapScope : 'current');
+      }
       if (activeGid && typeof syncDeepScanJobStatus === 'function') syncDeepScanJobStatus(activeGid);
+      if (wasReconnect && typeof syncWiretapCatchup === 'function') {
+        syncWiretapCatchup();
+      }
 
       // Real-time keep-alive heartbeat: prevents mobile 5G/WiFi carrier NAT freeze
       if (wsHeartbeatTimer) clearInterval(wsHeartbeatTimer);
@@ -12719,6 +12774,35 @@ body.theme-light input[type="checkbox"]:checked {
       }
       try {
         const msg = JSON.parse(event.data);
+        if (msg.type === 'server_ping') {
+          wsMissedPongs = 0;
+          return;
+        }
+        if (typeof msg.seq === 'number' && msg.seq > 0) {
+          if (lastServerSeq > 0 && msg.seq > lastServerSeq + 1 && typeof syncWiretapCatchup === 'function') {
+            syncWiretapCatchup();
+          }
+          if (msg.seq > lastServerSeq) lastServerSeq = msg.seq;
+        }
+        if (msg.type === 'initial') {
+          if (typeof msg.current_seq === 'number' && msg.current_seq > lastServerSeq) {
+            lastServerSeq = msg.current_seq;
+          }
+          if (msg.sync_metrics) {
+            lastBackendHealth = { ...(lastBackendHealth || {}), ...msg.sync_metrics };
+          }
+          if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+          if (msg.telemetry) {
+            // Fall through below to telemetry gauge update
+          } else {
+            return;
+          }
+        }
+        if (msg.type === 'sync_status_changed') {
+          lastBackendHealth = { ...(lastBackendHealth || {}), ...(msg.data || msg) };
+          if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+          return;
+        }
         if (msg.type === 'deep_scan_progress' || msg.type === 'scan_progress' || msg.type === 'deep_scan_started') {
           if (typeof handleDeepScanProgress === 'function') handleDeepScanProgress(msg.data || msg);
         } else if (msg.type === 'deep_scan_complete' || msg.type === 'scan_complete') {
@@ -12754,6 +12838,8 @@ body.theme-light input[type="checkbox"]:checked {
           appendWiretapMessage(msg.data || msg);
         } else if (msg.type === 'message_sender_resolved') {
           if (typeof handleMessageSenderResolved === 'function') handleMessageSenderResolved(msg.data || msg);
+        } else if (msg.type === 'message_media_ready') {
+          if (typeof handleWiretapMediaReady === 'function') handleWiretapMediaReady(msg.data || msg);
         } else if (msg.type === 'live_chat_action') {
           appendWiretapAction(msg.data || msg);
         } else if (msg.type === 'ai_threat_neutralized') {
@@ -12762,6 +12848,8 @@ body.theme-light input[type="checkbox"]:checked {
           updateDefconUI(msg.data.level);
         } else if (msg.type === 'ghost_messages_deleted') {
           handleGhostMessagesDeleted(msg.data || msg);
+        } else if (msg.type === 'wiretap_messages_deleted') {
+          if (typeof handleWiretapMessagesDeleted === 'function') handleWiretapMessagesDeleted(msg.data || msg);
         } else if (msg.type === 'ghost_message_edited') {
           handleGhostMessageEdited(msg.data || msg);
         } else if (msg.type === 'surveillance_target_hit') {
@@ -12807,12 +12895,15 @@ body.theme-light input[type="checkbox"]:checked {
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = null;
       }
+      if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
     };
     ws.onclose = (e) => {
+      wsLastDisconnectedAt = Date.now();
       if (wsHeartbeatTimer) {
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = null;
       }
+      if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
       if (e.code === 1008 || e.code === 4001) {
         console.warn("WebSocket authorization clearance rejected (1008).");
         return;
@@ -15343,6 +15434,175 @@ body.theme-light input[type="checkbox"]:checked {
   let wiretapMessageCount = 0;
   let activeWiretapFetchId = 0;
   const wiretapSeenIds = new Set();
+  let wiretapMaxIdByGroup = {};
+  let wiretapUnreadCount = 0;
+  let lastServerSeq = 0;
+  let wsHasConnectedOnce = false;
+  let wsLastDisconnectedAt = 0;
+  let lastBackendHealth = null;
+  let lastHiddenAt = 0;
+
+  function wiretapCompositeKey(gid, mid) {
+    if (mid === undefined || mid === null || mid === '') return null;
+    const normGid = normalizeGroupId(gid) || '0';
+    return `${normGid}:${mid}`;
+  }
+
+  function recordWiretapSeen(gid, mid) {
+    const key = wiretapCompositeKey(gid, mid);
+    if (key) wiretapSeenIds.add(key);
+    const normGid = normalizeGroupId(gid) || '0';
+    const numMid = Number(mid);
+    if (normGid && !isNaN(numMid) && numMid > 0) {
+      wiretapMaxIdByGroup[normGid] = Math.max(wiretapMaxIdByGroup[normGid] || 0, numMid);
+    }
+    return key;
+  }
+
+  function findWiretapCard(gid, mid) {
+    if (mid === undefined || mid === null || mid === '') return null;
+    const normGid = normalizeGroupId(gid);
+    if (normGid && normGid !== '0') {
+      const exact = document.getElementById(`wiretap-card-${normGid}-${mid}`) ||
+        document.querySelector(`.wiretap-card[data-gid="${normGid}"][data-mid="${mid}"]`);
+      if (exact) return exact;
+    }
+    return document.querySelector(`.wiretap-card[data-mid="${mid}"]`) || document.getElementById(`wiretap-card-${mid}`);
+  }
+
+  function updateUnreadNewMsgPill() {
+    const pill = document.getElementById('wiretap-new-msg-pill');
+    const cntEl = document.getElementById('wiretap-new-msg-count');
+    if (!pill) return;
+    if (wiretapUnreadCount > 0 && (userScrolledUpWiretap || !wiretapAutoScroll)) {
+      if (cntEl) cntEl.innerText = String(wiretapUnreadCount);
+      pill.style.display = 'inline-flex';
+    } else {
+      wiretapUnreadCount = 0;
+      pill.style.display = 'none';
+    }
+  }
+
+  function jumpToLatestWiretap() {
+    wiretapUnreadCount = 0;
+    userScrolledUpWiretap = false;
+    wiretapAutoScroll = true;
+    updateUnreadNewMsgPill();
+    updateWiretapScrollButtons(true, 'SCROLL: AUTO');
+    scrollWiretapToBottom(true);
+  }
+
+  function insertWiretapCardSorted(stream, card) {
+    if (!stream || !card) return;
+    const newMid = Number(card.getAttribute('data-mid') || 0);
+    const newTs = Number(card.getAttribute('data-ts') || 0);
+    const newGid = card.getAttribute('data-gid') || '0';
+
+    const existingCards = stream.querySelectorAll('.wiretap-card[data-mid]');
+    for (let i = existingCards.length - 1; i >= 0; i--) {
+      const c = existingCards[i];
+      const cTs = Number(c.getAttribute('data-ts') || 0);
+      const cMid = Number(c.getAttribute('data-mid') || 0);
+      const cGid = c.getAttribute('data-gid') || '0';
+      const inOrder = (newGid === cGid && newMid && cMid)
+        ? (newMid >= cMid)
+        : (newTs >= cTs);
+      if (inOrder) {
+        if (c.nextSibling) stream.insertBefore(card, c.nextSibling);
+        else stream.appendChild(card);
+        return;
+      }
+    }
+    const firstCard = stream.querySelector('.wiretap-card');
+    if (firstCard) stream.insertBefore(card, firstCard);
+    else stream.appendChild(card);
+  }
+
+  function sendWsSubscribe(gid, scope) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({
+        type: 'subscribe',
+        scope: scope || 'current',
+        group_id: (scope === 'all' || !gid) ? null : parseInt(gid, 10)
+      }));
+    } catch (_) {}
+  }
+
+  function updateWiretapSyncStatusUI() {
+    const ingestEl = document.getElementById('hud-ingest-status');
+    const dockLbl = document.querySelector('.hud-dock-status-label');
+    const dockDot = document.querySelector('.hud-pulse-dot-green');
+    const healthBtnTxt = document.getElementById('wiretap-ingestion-health-txt');
+    const h = lastBackendHealth || {};
+    const wsOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
+    const wsConnecting = Boolean(ws && ws.readyState === WebSocket.CONNECTING);
+    const tgConn = h.telegram_connected;
+    const tgAuth = h.telegram_authorized;
+    const tgErr = h.telegram_error;
+
+    let label = 'CHECKING';
+    let color = '#94a3b8';
+    let dockText = 'MTPROTO SENSOR // CHECKING';
+    let dotClass = 'hud-pulse-dot-green status-degraded';
+    let healthBadgeText = '📡 SYNC: CHECKING';
+
+    if (!isOwnerVerified) {
+      label = 'LOCKED';
+      color = '#94a3b8';
+      dockText = 'MTPROTO SENSOR // STANDBY';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = '🔒 SYNC: LOCKED';
+    } else if (tgConn === false) {
+      if (h.sync_status === 'AUTH_REQUIRED' || (tgErr && /AuthKey|not authorized|SessionRevoked/i.test(tgErr))) {
+        label = 'TG AUTH REQ';
+        color = '#ef4444';
+        dockText = 'MTPROTO SENSOR // AUTH REQUIRED';
+        dotClass = 'hud-pulse-dot-green status-offline';
+        healthBadgeText = '🔐 TG AUTH REQUIRED';
+      } else {
+        label = 'TG OFFLINE';
+        color = '#ef4444';
+        dockText = 'MTPROTO SENSOR // OFFLINE';
+        dotClass = 'hud-pulse-dot-green status-offline';
+        healthBadgeText = '⚠️ TG OFFLINE';
+      }
+    } else if (tgAuth === false && tgConn === true) {
+      label = 'TG AUTH REQ';
+      color = '#f59e0b';
+      dockText = 'MTPROTO SENSOR // UNAUTHORIZED';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = '🔐 TG UNAUTHORIZED';
+    } else if (!wsOpen) {
+      label = wsConnecting ? 'RECONNECTING' : 'WS OFFLINE';
+      color = '#f59e0b';
+      dockText = wsConnecting ? 'MTPROTO SENSOR // SYNCING WS' : 'MTPROTO SENSOR // WS OFFLINE';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = wsConnecting ? '↻ SYNC: RECONNECTING' : '⚠️ WS DISCONNECTED';
+    } else if (tgConn && tgAuth) {
+      if (tgErr) {
+        label = 'DEGRADED';
+        color = '#f59e0b';
+        dockText = 'MTPROTO SENSOR // DEGRADED';
+        dotClass = 'hud-pulse-dot-green status-degraded';
+        healthBadgeText = '⚠️ SYNC: DEGRADED';
+      } else {
+        label = 'LIVE';
+        color = '#34d399';
+        dockText = 'MTPROTO SENSOR // LIVE';
+        dotClass = 'hud-pulse-dot-green';
+        healthBadgeText = '📡 INGESTION: LIVE';
+      }
+    }
+
+    if (ingestEl) {
+      ingestEl.innerText = label;
+      ingestEl.style.color = color;
+    }
+    if (dockLbl) dockLbl.innerText = dockText;
+    if (dockDot) dockDot.className = dotClass;
+    if (healthBtnTxt) healthBtnTxt.innerText = healthBadgeText;
+  }
 
   let isUserInteractingWithWiretap = false;
   let userScrolledUpWiretap = false;
@@ -15440,9 +15700,11 @@ body.theme-light input[type="checkbox"]:checked {
     if (targetTop < 0) return;
 
     if (force) {
+      wiretapUnreadCount = 0;
       userScrolledUpWiretap = false;
       isTouchDragging = false;
       pendingScrollAfterTouch = false;
+      updateUnreadNewMsgPill();
       if (wiretapAutoScroll) {
         updateWiretapScrollButtons(true, 'SCROLL: AUTO');
       }
@@ -15486,8 +15748,10 @@ body.theme-light input[type="checkbox"]:checked {
 
     // Automatic resume: when user reaches within 85px of bottom, re-lock autoscroll
     if (distFromBottom <= 85) {
-      if (userScrolledUpWiretap) {
+      if (userScrolledUpWiretap || wiretapUnreadCount > 0) {
         userScrolledUpWiretap = false;
+        wiretapUnreadCount = 0;
+        updateUnreadNewMsgPill();
         if (wiretapAutoScroll) {
           updateWiretapScrollButtons(true, 'SCROLL: AUTO');
         }
@@ -15590,6 +15854,12 @@ body.theme-light input[type="checkbox"]:checked {
       if (curBtn) curBtn.classList.add('active');
       if (allBtn) allBtn.classList.remove('active');
       const activeGid = getActiveGroupId();
+      sendWsSubscribe(activeGid, 'current');
+      const stream = document.getElementById('wiretap-stream');
+      if (stream) {
+        // Purge any foreign-group cards accumulated while viewing ALL GROUPS
+        stream.removeAttribute('data-loaded-gid');
+      }
       const selectedGroup = dialogsList.find(d => isSameGroup(d.id, activeGid));
       if (badge) {
         badge.innerText = selectedGroup ? `TARGET: ${selectedGroup.title}` : 'TARGET ONLY';
@@ -15600,6 +15870,7 @@ body.theme-light input[type="checkbox"]:checked {
     } else {
       if (curBtn) curBtn.classList.remove('active');
       if (allBtn) allBtn.classList.add('active');
+      sendWsSubscribe(null, 'all');
       if (badge) {
         badge.innerText = 'SCOPE: ALL GROUPS';
         badge.className = 'badge badge-muted';
@@ -15731,20 +16002,65 @@ body.theme-light input[type="checkbox"]:checked {
     }
   });
 
-  // Zero-Latency Streaming: Batch polling and catchup sync completely eliminated per directive.
+  // Event-driven delta catch-up invoked strictly upon reconnect, wake/focus after absence, or WS seq gap
   async function syncWiretapCatchup() {
-    return;
-  }
-
-  // Active Connection Wakeup: auto-reconnects WS if disconnected when returning to tab or waking device
-  function handleConnectionWakeup() {
     if (!isOwnerVerified) return;
-    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-      initWebSocket();
+    const activeGid = getActiveGroupId();
+    if (!activeGid && wiretapScope === 'current') return;
+
+    const targetGids = [];
+    if (wiretapScope === 'current' && activeGid) {
+      targetGids.push(String(activeGid));
+    } else {
+      const seenGroupSet = new Set();
+      document.querySelectorAll('#wiretap-stream .wiretap-card[data-raw-gid]').forEach(c => {
+        const rg = c.getAttribute('data-raw-gid');
+        if (rg && rg !== '0' && !seenGroupSet.has(rg)) {
+          seenGroupSet.add(rg);
+          targetGids.push(rg);
+        }
+      });
+      if (activeGid && targetGids.length === 0) targetGids.push(String(activeGid));
+    }
+
+    for (const gid of targetGids.slice(0, 5)) {
+      const normGid = normalizeGroupId(gid) || '0';
+      const afterId = wiretapMaxIdByGroup[normGid] || 0;
+      try {
+        const res = await fetch(`/api/messages?group_id=${encodeURIComponent(gid)}&limit=50&after_id=${afterId}`);
+        if (!res.ok) continue;
+        const msgs = await res.json();
+        if (!Array.isArray(msgs) || msgs.length === 0) continue;
+        if (wiretapScope === 'current' && !isSameGroup(getActiveGroupId(), gid)) return;
+        const grp = dialogsList.find(d => isSameGroup(d.id, gid));
+        const gTitle = grp ? grp.title : '';
+        msgs.forEach(m => {
+          if (!m.group_id) m.group_id = Number(gid) || gid;
+          if (!m.group_title && gTitle) m.group_title = gTitle;
+          appendWiretapMessage(m, false, false);
+        });
+      } catch (e) {
+        console.debug('Catch-up sync note:', e);
+      }
     }
   }
 
-  window.addEventListener('online', handleConnectionWakeup);
+  // Active Connection Wakeup: auto-reconnects WS and fetches missed delta messages when waking/returning
+  function handleConnectionWakeup() {
+    if (!isOwnerVerified) return;
+    const wasDead = !ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING;
+    if (wasDead) {
+      initWebSocket();
+    } else if (lastHiddenAt && (Date.now() - lastHiddenAt > 5000)) {
+      syncWiretapCatchup();
+    }
+    lastHiddenAt = 0;
+  }
+
+  window.addEventListener('online', () => {
+    handleConnectionWakeup();
+    if (isOwnerVerified) syncWiretapCatchup();
+  });
   window.addEventListener('focus', handleConnectionWakeup);
 
   document.addEventListener('visibilitychange', () => {
@@ -15754,6 +16070,7 @@ body.theme-light input[type="checkbox"]:checked {
         window.startSanctuary3D();
       }
     } else {
+      lastHiddenAt = Date.now();
       if (typeof window.pauseSanctuary3D === 'function') {
         window.pauseSanctuary3D();
       }
@@ -15780,6 +16097,8 @@ body.theme-light input[type="checkbox"]:checked {
     const stream = document.getElementById('wiretap-stream');
     if (!stream) return;
 
+    const initState = stream.querySelector('.wiretap-init-state');
+
     const selectedGroup = dialogsList.find(d => isSameGroup(d.id, gid));
     const targetName = selectedGroup ? selectedGroup.title : `Entity #${gid}`;
 
@@ -15789,22 +16108,27 @@ body.theme-light input[type="checkbox"]:checked {
     if (isNewGroup) {
       stream.innerHTML = '';
       wiretapSeenIds.clear();
+      wiretapMaxIdByGroup = {};
       wiretapMessageCount = 0;
+      wiretapUnreadCount = 0;
+      updateUnreadNewMsgPill();
       const countEl = document.getElementById('wiretap-count');
       if (countEl) countEl.innerText = '0';
 
-      const initState = document.createElement('div');
-      initState.className = 'wiretap-init-state';
-      initState.innerHTML = `
+      const newInitState = document.createElement('div');
+      newInitState.className = 'wiretap-init-state';
+      newInitState.innerHTML = `
         <i data-lucide="radio" style="width: 28px; height: 28px; color: var(--muted); opacity: 0.6;"></i>
         <p>Synchronizing wiretap with <b>${escapeHtml(targetName)}</b>...</p>
         <span style="font-size: 10px; color: var(--muted);">Target isolation active. Incoming messages from other groups are blocked.</span>
       `;
-      stream.appendChild(initState);
-      safeCreateIcons(initState);
+      stream.appendChild(newInitState);
+      safeCreateIcons(newInitState);
     }
 
     const fetchId = ++activeWiretapFetchId;
+    const requestedGid = gid;
+    sendWsSubscribe(gid, wiretapScope);
 
     try {
       const abortCtrl = new AbortController();
@@ -15812,39 +16136,35 @@ body.theme-light input[type="checkbox"]:checked {
       const res = await fetch(`/api/messages?group_id=${gid}&limit=40`, { signal: abortCtrl.signal });
       clearTimeout(abortTimer);
       // If user switched to another group while fetching, discard response!
-      if (fetchId !== activeWiretapFetchId) return;
+      if (fetchId !== activeWiretapFetchId || !isSameGroup(getActiveGroupId(), requestedGid)) return;
 
       if (res.ok) {
         const msgs = await res.json();
         // Check again after json parsing
-        if (fetchId !== activeWiretapFetchId) return;
+        if (fetchId !== activeWiretapFetchId || !isSameGroup(getActiveGroupId(), requestedGid)) return;
 
         if (Array.isArray(msgs) && msgs.length > 0) {
-          const initState = stream.querySelector('.wiretap-init-state');
-          if (initState) initState.remove();
+          const curInit = stream.querySelector('.wiretap-init-state');
+          if (curInit) curInit.remove();
 
           stream.setAttribute('data-loaded-gid', String(gid));
 
-          // Use DocumentFragment for fast 60fps rendering without DOM thrashing
-          const fragment = document.createDocumentFragment();
           let addedCount = 0;
-
           msgs.forEach(m => {
-            m.group_id = gid;
-            m.group_title = targetName;
-            const seenKey = (m.message_id !== undefined && m.message_id !== null) ? String(m.message_id) : null;
+            if (!m.group_id) m.group_id = gid;
+            if (!m.group_title) m.group_title = targetName;
+            const seenKey = wiretapCompositeKey(m.group_id, m.message_id);
             if (seenKey && wiretapSeenIds.has(seenKey)) return;
             const card = createWiretapMessageCard(m);
             if (card) {
-              fragment.appendChild(card);
-              if (seenKey) wiretapSeenIds.add(seenKey);
+              safeCreateIcons(card);
+              insertWiretapCardSorted(stream, card);
+              recordWiretapSeen(m.group_id, m.message_id);
               addedCount++;
             }
           });
 
           if (addedCount > 0) {
-            safeCreateIcons(fragment);
-            stream.appendChild(fragment);
             wiretapMessageCount += addedCount;
             const countEl = document.getElementById('wiretap-count');
             if (countEl) countEl.innerText = wiretapMessageCount;
@@ -16405,9 +16725,9 @@ body.theme-light input[type="checkbox"]:checked {
     return escaped;
   }
 
-  function scrollToWiretapTarget(msgId) {
+  function scrollToWiretapTarget(msgId, groupId = null) {
     if (!msgId) return;
-    const targetCard = document.getElementById(`wiretap-card-${msgId}`);
+    const targetCard = findWiretapCard(groupId || getActiveGroupId(), msgId);
     if (targetCard) {
       targetCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
       targetCard.classList.remove('highlight-target');
@@ -16462,8 +16782,9 @@ body.theme-light input[type="checkbox"]:checked {
 
   function renderWiretapReactionsRowHtml(reactions, groupId, messageId) {
     const hasReactions = Array.isArray(reactions) && reactions.length > 0;
+    const normGid = normalizeGroupId(groupId) || '0';
     if (!hasReactions) {
-      return `<div class="wiretap-reactions-row" id="wiretap-reactions-${messageId}" style="display: none !important;"></div>`;
+      return `<div class="wiretap-reactions-row" id="wiretap-reactions-${normGid}-${messageId}" data-rx-gid="${normGid}" data-rx-mid="${messageId}" style="display: none !important;"></div>`;
     }
     const badgesHtml = reactions.map(r => `
       <button type="button" class="reaction-count-pill" onclick="openMessageReactorsModal(${groupId}, ${messageId})" title="View who dropped ${escapeHtml(r.emoji)}">
@@ -16473,7 +16794,7 @@ body.theme-light input[type="checkbox"]:checked {
     `).join('');
 
     return `
-      <div class="wiretap-reactions-row has-reactions" id="wiretap-reactions-${messageId}" style="display: flex !important;">
+      <div class="wiretap-reactions-row has-reactions" id="wiretap-reactions-${normGid}-${messageId}" data-rx-gid="${normGid}" data-rx-mid="${messageId}" style="display: flex !important;">
         <div class="wiretap-reactions-badges">${badgesHtml}</div>
         <button type="button" class="reaction-view-btn" onclick="openMessageReactorsModal(${groupId}, ${messageId})" title="Inspect who reacted to this message">
           <i data-lucide="eye" style="width: 10px; height: 10px;"></i>
@@ -16485,10 +16806,13 @@ body.theme-light input[type="checkbox"]:checked {
 
   function handleMessageReactionsUpdated(data) {
     if (!data || !data.message_id) return;
-    const container = document.getElementById(`wiretap-reactions-${data.message_id}`);
-    const reactions = data.reactions || [];
     const activeGid = getActiveGroupId();
     const effectiveGid = data.group_id || activeGid;
+    const normGid = normalizeGroupId(effectiveGid) || '0';
+    const container = document.getElementById(`wiretap-reactions-${normGid}-${data.message_id}`) ||
+      document.querySelector(`.wiretap-reactions-row[data-rx-gid="${normGid}"][data-rx-mid="${data.message_id}"]`) ||
+      document.getElementById(`wiretap-reactions-${data.message_id}`);
+    const reactions = data.reactions || [];
 
     if (container) {
       if (reactions.length > 0) {
@@ -16529,9 +16853,17 @@ body.theme-light input[type="checkbox"]:checked {
       (data.username && (data.username === 'PROTECTED' || data.username === 'PROTECTED_SENSOR'))
     );
 
+    const effectiveGid = data.group_id || activeGid;
+    const normGid = normalizeGroupId(effectiveGid) || '0';
     const card = document.createElement('div');
     card.className = `wiretap-card ${isSelf ? 'wiretap-self-card' : ''} ${data.is_threat ? 'threat-card' : ''} ${isDeleted ? 'ghost-deleted-card' : ''} ${isEdited ? 'ghost-edited-card' : ''}`;
-    if (data.message_id) card.id = `wiretap-card-${data.message_id}`;
+    if (data.message_id) {
+      card.id = `wiretap-card-${normGid}-${data.message_id}`;
+      card.setAttribute('data-mid', String(data.message_id));
+    }
+    card.setAttribute('data-gid', normGid);
+    if (effectiveGid) card.setAttribute('data-raw-gid', String(effectiveGid));
+    card.setAttribute('data-ts', String(Number(data.timestamp || 0)));
     card.setAttribute('onclick', 'handleWiretapCardClick(this, event)');
 
     // OPSEC STEALTH SHIELD: If this message was sent by your own userbot/session, strictly mask its identity!
@@ -16543,8 +16875,6 @@ body.theme-light input[type="checkbox"]:checked {
     const groupBadge = (wiretapScope === 'all' && data.group_title) ? `
       <span class="wiretap-group-tag" title="${escapeHtml(data.group_title)}">in ${escapeHtml(data.group_title)}</span>
     ` : '';
-
-    const effectiveGid = data.group_id || activeGid;
 
     // Reputation Score Pill: Clean, single-line, readable sentence case
     const tierColor = isSelf ? '#10b981' : (data.trust_color || '#38bdf8');
@@ -16661,7 +16991,7 @@ body.theme-light input[type="checkbox"]:checked {
       ${data.is_threat ? `
         <div class="wiretap-threat-badge">
           <i data-lucide="shield-alert" style="width: 11px; height: 11px;"></i>
-          <span>${data.threat_type || 'THREAT'} (${data.confidence || 95}%) — ${escapeHtml(data.reason || 'Pattern matched')}</span>
+          <span>${escapeHtml(data.threat_type || 'THREAT')} (${data.confidence || 95}%) — ${escapeHtml(data.reason || 'Pattern matched')}</span>
         </div>
       ` : ''}
       <div class="wiretap-card-toolbar">
@@ -16698,17 +17028,18 @@ body.theme-light input[type="checkbox"]:checked {
 
   function appendWiretapMessage(data, playSoundFx = true, skipScroll = false) {
     const activeGid = getActiveGroupId();
+    const effectiveGid = data.group_id || activeGid;
 
     // STRICT GROUP ISOLATION: Discard messages belonging to any other group in TARGET ONLY mode!
     if (wiretapScope === 'current') {
-      if (activeGid && data.group_id && !isSameGroup(data.group_id, activeGid)) {
+      if (activeGid && effectiveGid && !isSameGroup(effectiveGid, activeGid)) {
         return;
       }
     }
 
-    const seenKey = (data.message_id !== undefined && data.message_id !== null) ? String(data.message_id) : null;
+    const seenKey = wiretapCompositeKey(effectiveGid, data.message_id);
     if (seenKey && wiretapSeenIds.has(seenKey)) return;
-    if (seenKey) wiretapSeenIds.add(seenKey);
+    recordWiretapSeen(effectiveGid, data.message_id);
 
     const stream = document.getElementById('wiretap-stream');
     if (!stream) return;
@@ -16718,10 +17049,10 @@ body.theme-light input[type="checkbox"]:checked {
 
     if (wiretapFilter === 'threats' && !data.is_threat) return;
 
-    const card = createWiretapMessageCard(data);
+    const card = createWiretapMessageCard({ ...data, group_id: effectiveGid });
     if (!card) return;
 
-    stream.appendChild(card);
+    insertWiretapCardSorted(stream, card);
     wiretapMessageCount++;
 
     // Keep DOM buffer bounded to 160 cards with scroll-anchoring to prevent jump
@@ -16761,13 +17092,18 @@ body.theme-light input[type="checkbox"]:checked {
     safeCreateIcons(card);
 
     if (!skipScroll) {
-      scrollWiretapToBottom(false);
+      if (userScrolledUpWiretap || !wiretapAutoScroll) {
+        wiretapUnreadCount++;
+        updateUnreadNewMsgPill();
+      } else {
+        scrollWiretapToBottom(false);
+      }
     }
   }
 
   function handleMessageSenderResolved(data) {
     if (!data || !data.message_id) return;
-    const card = document.getElementById(`wiretap-card-${data.message_id}`);
+    const card = findWiretapCard(data.group_id || getActiveGroupId(), data.message_id);
     if (card && !card.classList.contains('wiretap-self-card')) {
       if (data.full_name) {
         const nameEl = card.querySelector('.wiretap-sender-name');
@@ -16783,6 +17119,25 @@ body.theme-light input[type="checkbox"]:checked {
         }
       }
     }
+  }
+
+  function handleWiretapMediaReady(data) {
+    if (!data || !data.message_id || !data.media_url) return;
+    const card = findWiretapCard(data.group_id || getActiveGroupId(), data.message_id);
+    if (!card) return;
+    const tok = (typeof getStoredOwnerToken === 'function' ? getStoredOwnerToken() : (sessionStorage.getItem('owner_token') || '')).trim();
+    const sep = data.media_url.includes('?') ? '&' : '?';
+    const freshUrl = `${data.media_url}${tok ? (sep + 'token=' + encodeURIComponent(tok)) : ''}&_r=${Date.now()}`;
+    card.querySelectorAll('.wiretap-media-box img, .wiretap-media-box video, .wiretap-media-box audio').forEach(el => {
+      if (!el.complete && el.tagName === 'IMG') {
+        el.src = freshUrl;
+      } else if (el.tagName === 'VIDEO' || el.tagName === 'AUDIO') {
+        if (el.readyState === 0) {
+          el.src = freshUrl;
+          try { el.load(); } catch (_) {}
+        }
+      }
+    });
   }
 
   function appendWiretapAction(data) {
@@ -16819,7 +17174,7 @@ body.theme-light input[type="checkbox"]:checked {
   }
 
   async function deleteWiretapMsg(groupId, messageId) {
-    const card = document.getElementById(`wiretap-card-${messageId}`);
+    const card = findWiretapCard(groupId, messageId);
     if (card) {
       card.style.opacity = '0.3';
       card.style.transform = 'scale(0.97)';
@@ -19151,9 +19506,12 @@ body.theme-light input[type="checkbox"]:checked {
         </div>
       `;
       wiretapSeenIds.clear();
+      wiretapMaxIdByGroup = {};
       wiretapMessageCount = 0;
+      wiretapUnreadCount = 0;
       userScrolledUpWiretap = false;
       isUserInteractingWithWiretap = false;
+      updateUnreadNewMsgPill();
       updateWiretapScrollButtons(wiretapAutoScroll, 'SCROLL: AUTO');
       const countEl = document.getElementById('wiretap-count');
       if (countEl) countEl.innerText = '0';
@@ -19679,7 +20037,7 @@ body.theme-light input[type="checkbox"]:checked {
 
     // Dynamically update card in live Wiretap stream
     (data.records || []).forEach(r => {
-      const card = document.getElementById(`wiretap-card-${r.message_id}`);
+      const card = findWiretapCard(r.group_id || data.group_id || getActiveGroupId(), r.message_id);
       if (card) {
         card.classList.remove('ghost-edited-card');
         card.classList.add('ghost-deleted-card');
@@ -19728,7 +20086,7 @@ body.theme-light input[type="checkbox"]:checked {
 
     const r = data.record;
     if (r && r.message_id) {
-      const card = document.getElementById(`wiretap-card-${r.message_id}`);
+      const card = findWiretapCard(r.group_id || data.group_id || getActiveGroupId(), r.message_id);
       if (card) {
         card.classList.add('ghost-edited-card');
         let textEl = card.querySelector('.wiretap-text');
@@ -19770,6 +20128,31 @@ body.theme-light input[type="checkbox"]:checked {
         }
       }
     }
+  }
+
+  function handleWiretapMessagesDeleted(data) {
+    if (!data || !Array.isArray(data.deleted_ids)) return;
+    const gid = data.group_id || getActiveGroupId();
+    data.deleted_ids.forEach(did => {
+      const card = findWiretapCard(gid, did);
+      if (card && !card.classList.contains('ghost-deleted-card')) {
+        card.classList.remove('ghost-edited-card');
+        card.classList.add('ghost-deleted-card');
+        let textEl = card.querySelector('.wiretap-text');
+        const origTxt = textEl ? textEl.innerText : '(Deleted in Telegram)';
+        if (!textEl) {
+          textEl = document.createElement('div');
+          textEl.className = 'wiretap-text';
+          const headerEl = card.querySelector('.wiretap-header');
+          if (headerEl && headerEl.nextSibling) card.insertBefore(textEl, headerEl.nextSibling);
+          else card.appendChild(textEl);
+        }
+        textEl.innerHTML = `
+          <div style="font-size: 10px; color: #ef4444; font-weight: 700; margin-bottom: 4px;">🗑️ [MESSAGE DELETED IN TELEGRAM]:</div>
+          <div style="text-decoration: line-through; opacity: 0.85;">${escapeHtml(origTxt)}</div>
+        `;
+      }
+    });
   }
 
   // ==========================================
@@ -20779,7 +21162,7 @@ body.theme-light input[type="checkbox"]:checked {
       if (res.ok && data.success) {
         playZenSound('kill');
         showToast('🚨 MTProto report dispatched to Telegram Trust & Safety!', 'success');
-        const card = document.getElementById(`wiretap-card-${messageId}`);
+        const card = findWiretapCard(groupId, messageId);
         if (card) {
           const badge = document.createElement('div');
           badge.className = 'badge';
@@ -22563,6 +22946,8 @@ body.theme-light input[type="checkbox"]:checked {
       const res = await fetch('/api/system/health');
       if (!res.ok) return;
       const data = await res.json();
+      lastBackendHealth = data;
+      updateWiretapSyncStatusUI();
 
       // 1. Telegram MTProto connection
       const tgStatus = document.getElementById('health-tg-status');
@@ -22613,6 +22998,8 @@ body.theme-light input[type="checkbox"]:checked {
         }
       }
     } catch (e) {
+      lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: false, sync_status: 'DISCONNECTED' };
+      updateWiretapSyncStatusUI();
       const beStatus = document.getElementById('health-backend-status');
       const beDot = document.getElementById('health-be-dot');
       if (beStatus && beDot) {
@@ -22881,6 +23268,7 @@ body.theme-light input[type="checkbox"]:checked {
     const pinInput = document.getElementById('owner-pin-input');
 
     updateLogoutButtonVisibility(false);
+    if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
     if (!lock) return;
 
     lock.style.display = 'flex';

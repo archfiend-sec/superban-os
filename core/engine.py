@@ -7,7 +7,7 @@ import json
 import re
 from collections import defaultdict, Counter
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Any, Optional, Callable, Set
+from typing import List, Dict, Any, Optional, Callable, Set, Tuple
 from telethon import TelegramClient, events, types
 from telethon.tl.functions.channels import EditBannedRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import GetFullChatRequest
@@ -183,12 +183,37 @@ class SuperBanEngine:
         self.active_drip_tasks: Dict[str, asyncio.Task] = {}
         self._cancel_drip_tasks: Set[str] = set()
 
+        # Real-time Synchronization Telemetry & Outbound Correlation
+        self.sync_metrics: Dict[str, Any] = {
+            "telegram_connected": bool(client and hasattr(client, "is_connected") and client.is_connected()),
+            "telegram_authorized": False,
+            "telegram_error": None,
+            "last_telegram_update_at": None,
+            "last_message_persisted_at": None,
+            "last_ws_broadcast_at": None,
+            "last_catch_up_at": None,
+            "last_sync_latency_ms": None,
+            "reconnect_attempts": 0,
+        }
+        self._outbound_sent_messages: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        self._mtproto_watchdog_task: Optional[asyncio.Task] = None
+        self._mtproto_watchdog_stop: bool = False
+        self._mtproto_reconnect_failures: int = 0
+        self._permanent_auth_error: bool = False
+
         # Real-Time Autonomous Sentinel
         self.sentinel = SentinelShield(self.client, self.db, engine=self)
         self.sentinel.engine = self
         def _forward_sentinel_telemetry(evt):
-            # Guard against duplicating high-frequency chat messages over WebSocket
-            if evt.get("type") not in ("live_chat_message", "live_chat_action", "message_reactions_updated", "message_sender_resolved"):
+            # Guard against duplicating high-frequency or dedicated wiretap events over WebSocket
+            if evt.get("type") not in (
+                "live_chat_message",
+                "live_chat_action",
+                "message_reactions_updated",
+                "message_sender_resolved",
+                "wiretap_messages_deleted",
+                "message_media_ready",
+            ):
                 asyncio.create_task(self.emit_telemetry(evt["type"], evt.get("data", {})))
         self.sentinel.register_callback(_forward_sentinel_telemetry)
         self._vc_bound_client_ids: Set[int] = set()
@@ -232,9 +257,166 @@ class SuperBanEngine:
         """Update client reference and rebind SentinelShield event handlers dynamically."""
         self.client = client
         self.clients = [client]
+        self._me_id = None
+        self._permanent_auth_error = False
+        self._mtproto_reconnect_failures = 0
+        self.sync_metrics["telegram_error"] = None
+        self.sync_metrics["telegram_connected"] = bool(client and hasattr(client, "is_connected") and client.is_connected())
         if hasattr(self, 'sentinel') and self.sentinel:
             self.sentinel.attach_client(client)
         self._attach_vc_event_listeners()
+
+    def record_outbound_message(self, group_id: Any, message_id: Optional[int], source: str = "website", extra: Optional[Dict[str, Any]] = None):
+        """Record an outbound website-triggered message ID for deterministic echo correlation."""
+        if not message_id:
+            return
+        norm_gid = DatabaseManager.normalize_gid(group_id) if hasattr(DatabaseManager, "normalize_gid") else abs(int(group_id or 0))
+        key = (int(norm_gid), int(message_id))
+        self._outbound_sent_messages[key] = {
+            "origin": "WEBSITE_OUTBOUND",
+            "source": source,
+            "sent_at": time.time(),
+            **(extra or {}),
+        }
+        if len(self._outbound_sent_messages) > 500:
+            for old_k in list(self._outbound_sent_messages.keys())[:150]:
+                self._outbound_sent_messages.pop(old_k, None)
+
+    def is_recorded_outbound(self, group_id: Any, message_id: Optional[int]) -> bool:
+        """Check whether (group_id, message_id) originated from a tracked website outbound action."""
+        if not message_id:
+            return False
+        norm_gid = DatabaseManager.normalize_gid(group_id) if hasattr(DatabaseManager, "normalize_gid") else abs(int(group_id or 0))
+        return (int(norm_gid), int(message_id)) in self._outbound_sent_messages
+
+    def mark_telegram_update(self, event_ts: Optional[float] = None):
+        """Update live MTProto receipt timestamp and measured ingest delay."""
+        now_ts = time.time()
+        self.sync_metrics["last_telegram_update_at"] = now_ts
+        self.sync_metrics["telegram_connected"] = bool(self.client and hasattr(self.client, "is_connected") and self.client.is_connected())
+        if isinstance(event_ts, (int, float)) and 0 < event_ts <= now_ts + 5:
+            latency_ms = max(0.0, round((now_ts - float(event_ts)) * 1000.0, 1))
+            self.sync_metrics["last_sync_latency_ms"] = latency_ms
+
+    def start_mtproto_watchdog(self, interval: float = 20.0):
+        """Start background MTProto health/reconnect watchdog idempotently."""
+        self._mtproto_watchdog_stop = False
+        if self._mtproto_watchdog_task and not self._mtproto_watchdog_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._mtproto_watchdog_task = loop.create_task(self._mtproto_watchdog_loop(interval))
+        except RuntimeError:
+            pass
+
+    def stop_mtproto_watchdog(self):
+        """Stop background MTProto health/reconnect watchdog."""
+        self._mtproto_watchdog_stop = True
+        if self._mtproto_watchdog_task and not self._mtproto_watchdog_task.done():
+            self._mtproto_watchdog_task.cancel()
+
+    async def _mtproto_watchdog_loop(self, interval: float = 20.0):
+        """Maintain single authoritative MTProto socket health, reconnect with backoff, and catch up missed updates."""
+        was_connected = bool(self.client and hasattr(self.client, "is_connected") and self.client.is_connected())
+        while not self._mtproto_watchdog_stop:
+            try:
+                await asyncio.sleep(interval)
+                if not self.client:
+                    self.sync_metrics["telegram_connected"] = False
+                    self.sync_metrics["telegram_authorized"] = False
+                    continue
+
+                is_conn = bool(hasattr(self.client, "is_connected") and self.client.is_connected())
+                if is_conn:
+                    try:
+                        is_auth = await asyncio.wait_for(self.client.is_user_authorized(), timeout=6.0)
+                        self.sync_metrics["telegram_connected"] = True
+                        self.sync_metrics["telegram_authorized"] = bool(is_auth)
+                        if is_auth:
+                            self.sync_metrics["telegram_error"] = None
+                            self._mtproto_reconnect_failures = 0
+                            self._permanent_auth_error = False
+                            if not getattr(self, "_me_id", None):
+                                await self.get_me_id()
+                            if hasattr(self, "sentinel") and self.sentinel:
+                                self.sentinel.attach_client(self.client)
+                            if not was_connected:
+                                was_connected = True
+                                if hasattr(self.client, "catch_up"):
+                                    try:
+                                        await asyncio.wait_for(self.client.catch_up(), timeout=10.0)
+                                        self.sync_metrics["last_catch_up_at"] = time.time()
+                                    except Exception as ce:
+                                        logger.debug(f"Watchdog catch_up note: {ce}")
+                                await self.emit_telemetry("sync_status_changed", {
+                                    "sync_status": "LIVE",
+                                    "reason": "mtproto_reconnected",
+                                    "telegram_connected": True,
+                                    "telegram_authorized": True,
+                                })
+                        continue
+                    except Exception as check_err:
+                        err_msg = f"{type(check_err).__name__}: {check_err}"
+                        self.sync_metrics["telegram_error"] = err_msg
+                        is_conn = False
+
+                was_connected = False
+                self.sync_metrics["telegram_connected"] = False
+                if self._permanent_auth_error:
+                    continue
+
+                # Avoid pointless reconnect attempts when there is no saved session or auth key
+                has_auth_key = bool(getattr(getattr(self.client, "session", None), "auth_key", None))
+                if not has_auth_key:
+                    continue
+
+                backoff = min(60.0, 5.0 * (2 ** min(self._mtproto_reconnect_failures, 4)))
+                self.sync_metrics["reconnect_attempts"] = int(self.sync_metrics.get("reconnect_attempts", 0)) + 1
+                try:
+                    await asyncio.wait_for(self.client.connect(), timeout=12.0)
+                    is_auth = await asyncio.wait_for(self.client.is_user_authorized(), timeout=8.0)
+                    self.sync_metrics["telegram_connected"] = bool(self.client.is_connected())
+                    self.sync_metrics["telegram_authorized"] = bool(is_auth)
+                    self.sync_metrics["telegram_error"] = None
+                    self._mtproto_reconnect_failures = 0
+                    if is_auth:
+                        await self.get_me_id()
+                        if hasattr(self, "sentinel") and self.sentinel:
+                            self.sentinel.attach_client(self.client)
+                        if hasattr(self.client, "catch_up"):
+                            try:
+                                await asyncio.wait_for(self.client.catch_up(), timeout=10.0)
+                                self.sync_metrics["last_catch_up_at"] = time.time()
+                            except Exception:
+                                pass
+                        was_connected = True
+                        await self.emit_telemetry("sync_status_changed", {
+                            "sync_status": "LIVE",
+                            "reason": "mtproto_reconnected",
+                            "telegram_connected": True,
+                            "telegram_authorized": True,
+                        })
+                except Exception as rec_err:
+                    self._mtproto_reconnect_failures += 1
+                    err_name = type(rec_err).__name__
+                    self.sync_metrics["telegram_error"] = f"{err_name}: {rec_err}"
+                    if err_name in ("AuthKeyNotFound", "AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "UserDeactivatedError", "SessionRevokedError"):
+                        self._permanent_auth_error = True
+                        logger.error(f"MTProto session invalidated ({err_name}); stopping auto-reconnect until re-authenticated.")
+                        await self.emit_telemetry("sync_status_changed", {
+                            "sync_status": "AUTH_REQUIRED",
+                            "reason": err_name,
+                            "telegram_connected": False,
+                            "telegram_authorized": False,
+                            "telegram_error": self.sync_metrics["telegram_error"],
+                        })
+                    else:
+                        logger.warning(f"MTProto reconnect failed ({err_name}), next backoff {backoff:.0f}s")
+                        await asyncio.sleep(max(0.0, backoff - interval))
+            except asyncio.CancelledError:
+                break
+            except Exception as w_err:
+                logger.debug(f"MTProto watchdog tick note: {w_err}")
 
     def register_listener(self, callback: Callable[[Dict[str, Any]], Any]):
         """Subscribe to real-time telemetry updates."""
@@ -254,10 +436,18 @@ class SuperBanEngine:
 
     async def ensure_connected(self):
         """Ensure client is actively connected to Telegram MTProto network."""
-        if not self.client.is_connected():
+        if self.client and not self.client.is_connected():
             try:
-                await self.client.connect()
+                await asyncio.wait_for(self.client.connect(), timeout=10.0)
+                self.sync_metrics["telegram_connected"] = bool(self.client.is_connected())
+                if self.client.is_connected():
+                    self.sync_metrics["telegram_error"] = None
             except Exception as e:
+                err_name = type(e).__name__
+                self.sync_metrics["telegram_connected"] = False
+                self.sync_metrics["telegram_error"] = f"{err_name}: {e}"
+                if err_name in ("AuthKeyNotFound", "AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "SessionRevokedError"):
+                    self._permanent_auth_error = True
                 logger.warning(f"Engine client auto-reconnect attempt: {e}")
 
     async def get_dialogs(self, force: bool = False):
@@ -1799,11 +1989,14 @@ class SuperBanEngine:
                 pass
         return getattr(self, '_me_id', None) if isinstance(getattr(self, '_me_id', None), int) else None
 
-    async def get_recent_messages(self, group_entity, limit: int = 30) -> List[Dict[str, Any]]:
-        """Retrieve recent messages for live surveillance wiretap (including stickers, gifs, photos, videos, voice, tagged replies)."""
+    async def get_recent_messages(self, group_entity, limit: int = 30, after_id: int = 0) -> List[Dict[str, Any]]:
+        """Retrieve recent (or catch-up delta since after_id) messages for live wiretap."""
         res = []
         try:
-            messages = await self.client.get_messages(group_entity, limit=limit)
+            gm_kwargs: Dict[str, Any] = {"limit": limit}
+            if after_id and int(after_id) > 0:
+                gm_kwargs["min_id"] = int(after_id)
+            messages = await self.client.get_messages(group_entity, **gm_kwargs)
             gid = getattr(group_entity, 'id', 0)
             if not gid and isinstance(group_entity, int):
                 gid = group_entity
@@ -1881,6 +2074,7 @@ class SuperBanEngine:
                     "message_id": msg.id,
                     "user_id": sender_id or 0,
                     "is_self": is_self,
+                    "origin": "WEBSITE_OUTBOUND" if (is_self or self.is_recorded_outbound(gid, msg.id)) else "TELEGRAM_INBOUND",
                     "full_name": full_name,
                     "username": username,
                     "text": display_text,
@@ -1991,7 +2185,7 @@ class SuperBanEngine:
             if not res and self.db and hasattr(self.db, "get_stored_messages"):
                 logger.info(f"Falling back to stored SQLite messages for group {gid}")
                 gid_val = getattr(group_entity, 'id', group_entity) if group_entity else None
-                return await self.db.get_stored_messages(gid_val, limit=limit)
+                return await self.db.get_stored_messages(gid_val, limit=limit, after_id=after_id)
         return res
 
     async def recover_coverage_gap(self, group_id: int, start_id: int, end_id: int) -> Dict[str, Any]:
@@ -4303,6 +4497,7 @@ class SuperBanEngine:
             warn_text,
             reply_to=message_id
         )
+        self.record_outbound_message(group_id, getattr(msg, "id", None), source="counter_threat_warning", extra={"reply_to": message_id})
 
         try:
             from telethon.tl.functions.messages import SendReactionRequest
@@ -4776,6 +4971,7 @@ class SuperBanEngine:
                         sent_msg = await self.client.send_message(entity, text)
 
                     successful += 1
+                    self.record_outbound_message(gid, getattr(sent_msg, "id", None), source="dispatch", extra={"job_id": job_id})
                     await self.db.update_dispatch_delivery_result(job_id, gid, 'sent', message_id=sent_msg.id)
                 except Exception as e:
                     failed += 1
