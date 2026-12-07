@@ -2246,7 +2246,10 @@ def create_app(engine: SuperBanEngine):
         if not entity:
             raise HTTPException(status_code=404, detail="Target group not found")
         try:
-            return await engine.get_group_call_info(entity, auto_join=auto_join)
+            return await asyncio.wait_for(engine.get_group_call_info(entity, auto_join=auto_join), timeout=15.0)
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(f"Timed out querying VC status for group {group_id}")
+            raise HTTPException(status_code=504, detail="Timed out querying Telegram Voice Chat status.")
         except PermissionError as pe:
             logger.warning(f"Permission denied accessing voice chat in group {group_id}: {pe}")
             raise HTTPException(status_code=403, detail=str(pe))
@@ -2265,7 +2268,13 @@ def create_app(engine: SuperBanEngine):
         if not entity:
             raise HTTPException(status_code=404, detail="Target group not found")
         try:
-            return await engine.join_voice_call(entity, muted=req.muted, webrtc_params=req.webrtc_params)
+            return await asyncio.wait_for(
+                engine.join_voice_call(entity, muted=req.muted, webrtc_params=req.webrtc_params),
+                timeout=18.0
+            )
+        except (asyncio.TimeoutError, TimeoutError) as te:
+            logger.warning(f"Timed out joining VC in group {req.group_id}: {te}")
+            raise HTTPException(status_code=504, detail=str(te) or "Timed out connecting to Telegram Voice Chat.")
         except PermissionError as pe:
             logger.warning(f"Permission denied joining VC: {pe}")
             raise HTTPException(status_code=403, detail=str(pe))
@@ -2424,7 +2433,13 @@ def create_app(engine: SuperBanEngine):
     @app.post("/api/vc/leave")
     async def leave_vc(req: VCLeaveReq):
         try:
-            return await engine.leave_voice_call(group_entity=req.group_id, auto_send_saved=req.auto_send_saved)
+            return await asyncio.wait_for(
+                engine.leave_voice_call(group_entity=req.group_id, auto_send_saved=req.auto_send_saved),
+                timeout=12.0
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning("Timed out leaving VC")
+            raise HTTPException(status_code=504, detail="Timed out disconnecting from Telegram Voice Chat.")
         except Exception as e:
             logger.error(f"Failed to leave VC: {e}")
             raise HTTPException(status_code=500, detail=str(e))

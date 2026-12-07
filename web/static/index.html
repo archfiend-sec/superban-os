@@ -3531,7 +3531,9 @@ body.device-tablet #kage-mobile-dock {
   #vc-spectrum-container {
     width: 100% !important;
     max-width: 100% !important;
+    flex: 0 0 32px !important;
     height: 32px !important;
+    max-height: 32px !important;
     min-width: 0 !important;
   }
   #vc-spectrum-canvas {
@@ -5692,8 +5694,13 @@ html.warroom-active #vignette {
   padding: 8px 18px !important;
   color: #ffffff !important;
   white-space: nowrap !important;
+  max-width: 100% !important;
+  min-width: 0;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  box-sizing: border-box !important;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35) !important;
-  transition: background var(--ease-apple), border-color var(--ease-apple) !important;
+  transition: background var(--ease-apple), border-color var(--ease-apple), opacity var(--ease-apple) !important;
 }
 .kage-action-btn:hover, .kage-btn:hover {
   background: linear-gradient(180deg, rgba(239, 50, 42, 0.98) 0%, rgba(205, 30, 30, 1) 100%) !important;
@@ -5703,6 +5710,96 @@ html.warroom-active #vignette {
 }
 .kage-action-btn:active, .kage-btn:active {
   transform: scale(0.98) !important;
+}
+.kage-btn > svg, .kage-btn > i,
+.kage-btn-secondary > svg, .kage-btn-secondary > i {
+  flex-shrink: 0;
+}
+.kage-btn > span, .kage-btn-secondary > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+}
+.kage-btn.kage-btn-emerald {
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.92) 0%, rgba(5, 150, 105, 0.98) 100%) !important;
+  border: 1px solid rgba(52, 211, 153, 0.5) !important;
+  color: #ffffff !important;
+}
+.kage-btn.kage-btn-emerald:hover {
+  background: linear-gradient(180deg, rgba(16, 185, 129, 1) 0%, rgba(4, 120, 87, 1) 100%) !important;
+  border-color: rgba(110, 231, 183, 0.72) !important;
+}
+.kage-btn.kage-btn-indigo {
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.92) 0%, rgba(79, 70, 229, 0.98) 100%) !important;
+  border: 1px solid rgba(165, 180, 252, 0.5) !important;
+  color: #ffffff !important;
+}
+.kage-btn.kage-btn-indigo:hover {
+  background: linear-gradient(180deg, rgba(129, 140, 248, 0.98) 0%, rgba(67, 56, 202, 1) 100%) !important;
+  border-color: rgba(199, 210, 254, 0.72) !important;
+}
+.kage-btn.kage-btn-amber {
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.9) 0%, rgba(217, 119, 6, 0.98) 100%) !important;
+  border: 1px solid rgba(252, 211, 77, 0.5) !important;
+  color: #ffffff !important;
+}
+.kage-btn.kage-btn-soft-danger {
+  background: rgba(224, 35, 28, 0.22) !important;
+  border: 1px solid var(--vermilion) !important;
+  color: #f87171 !important;
+}
+.kage-btn.kage-btn-soft-danger:hover {
+  background: rgba(224, 35, 28, 0.34) !important;
+  border-color: #f87171 !important;
+  color: #ffffff !important;
+}
+#vc-connection-badge {
+  max-width: 310px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: middle;
+}
+#vc-connection-badge > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+#vc-tactical-actions-bar {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)) !important;
+  gap: 10px !important;
+  margin-bottom: 16px !important;
+  align-items: stretch !important;
+}
+#vc-tactical-actions-bar > button {
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 38px !important;
+  padding: 8px 10px !important;
+  font-size: 10.5px !important;
+  letter-spacing: 0.02em !important;
+  font-weight: 600 !important;
+  font-family: var(--font-sans) !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  box-sizing: border-box !important;
+}
+@media (max-width: 600px) {
+  #vc-connection-badge {
+    max-width: 100%;
+  }
+  #vc-tactical-actions-bar {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)) !important;
+    gap: 8px !important;
+  }
 }
 
 .kage-sub-btn {
@@ -9114,32 +9211,32 @@ body.theme-light input[type="checkbox"]:checked {
 
 <!-- MODAL: VOICE CHAMBER APEX COMMAND SUITE -->
 <div id="vc-modal" class="kage-modal-overlay" style="display: none;" onclick="closeVCModal(event)">
-  <div class="kage-modal font-mono" style="padding: 26px; max-width: 980px; width: 95vw;">
+  <div class="kage-modal font-mono" style="padding: 22px 24px 28px 24px; max-width: 980px; width: 95vw;">
     <div class="mob-sheet-handle" onclick="closeVCModal()" title="Tap to close sheet"></div>
-    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line-soft); padding-bottom: 16px; margin-bottom: 20px;">
-      <div style="display: flex; align-items: center; gap: 12px;">
-        <div style="width: 38px; height: 38px; border-radius: 50%; background: rgba(224,35,28,0.15); border: 1px solid var(--vermilion); display: grid; place-items: center;">
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--line-soft); padding-bottom: 12px; margin-bottom: 14px;">
+      <div style="display: flex; align-items: center; gap: 12px; flex: 1; min-width: 0;">
+        <div style="width: 38px; height: 38px; border-radius: 50%; background: rgba(224,35,28,0.15); border: 1px solid var(--vermilion); display: grid; place-items: center; flex-shrink: 0;">
           <i data-lucide="mic" style="width: 18px; height: 18px; color: var(--vermilion);"></i>
         </div>
-        <div>
+        <div style="min-width: 0;">
           <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
             <h3 class="display" style="font-size: 20px; color: var(--bone); margin: 0;">VOICE CHAMBER APEX // 音声管制</h3>
             <span id="vc-modal-status-badge" class="badge badge-muted">CHECKING...</span>
-            <span id="vc-connection-badge" class="badge badge-muted" style="font-size: 10px;">
-              <i data-lucide="radio" style="width: 10px; height: 10px; display: inline;"></i> REMOTE RADAR
+            <span id="vc-connection-badge" class="badge badge-muted" style="font-size: 10px;" title="Remote Voice Chat connection telemetry">
+              <i data-lucide="radio" style="width: 10px; height: 10px; display: inline; flex-shrink: 0;"></i> REMOTE RADAR
             </span>
           </div>
           <span class="eyebrow" style="color: var(--muted); font-size: 10px;">Sovereign Telegram Group Call Command, MTProto Stream Link &amp; Forensic Intel</span>
         </div>
       </div>
-      <div style="display: flex; align-items: center; gap: 8px;">
+      <div style="display: flex; align-items: center; gap: 8px; flex-shrink: 0;">
         <button onclick="refreshVCStatus()" class="btn-icon-xs" title="Refresh VC frequency &amp; members"><i data-lucide="refresh-cw" style="width: 12px; height: 12px;"></i></button>
         <button onclick="document.getElementById('vc-modal').style.display = 'none'" class="kage-btn-pill">✕ Close</button>
       </div>
     </div>
 
     <!-- TARGET ENTITY SELECTION STRIP -->
-    <div style="display: flex; align-items: center; justify-content: space-between; background: rgba(5,7,10,0.6); border: 1px solid var(--line-soft); padding: 10px 14px; border-radius: var(--radius-card); margin-bottom: 20px; flex-wrap: wrap; gap: 10px;">
+    <div style="display: flex; align-items: center; justify-content: space-between; background: rgba(5,7,10,0.6); border: 1px solid var(--line-soft); padding: 9px 14px; border-radius: var(--radius-card); margin-bottom: 14px; flex-wrap: wrap; gap: 10px;">
       <div style="display: flex; align-items: center; gap: 8px; font-size: 12px;">
         <span class="text-muted">TARGET ENTITY:</span>
         <b id="vc-modal-group-title" style="color: var(--bone);">Loading...</b>
@@ -9161,8 +9258,8 @@ body.theme-light input[type="checkbox"]:checked {
     </div>
 
     <!-- VOICE CHAT STATUS OVERVIEW PANEL -->
-    <div id="vc-live-panel" style="display: none; margin-bottom: 20px;">
-      <div style="display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 12px; margin-bottom: 16px;">
+    <div id="vc-live-panel" style="display: none; margin-bottom: 14px;">
+      <div style="display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 12px; margin-bottom: 12px;">
         <div style="background: rgba(10,14,18,0.8); border: 1px solid var(--line); padding: 12px 14px; border-radius: var(--radius-card);">
           <span class="kage-label">ACTIVE CALL TITLE</span>
           <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 4px;">
@@ -9184,13 +9281,13 @@ body.theme-light input[type="checkbox"]:checked {
       </div>
 
       <!-- LIVE WEBRTC AUDIO TRANSMISSION & SPECTRUM SUITE -->
-      <div id="vc-audio-suite" style="background: rgba(8,12,16,0.9); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px 16px; margin-bottom: 16px; box-shadow: 0 4px 20px rgba(0,0,0,0.4);">
+      <div id="vc-audio-suite" style="background: rgba(8,12,16,0.9); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px 16px; margin-bottom: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.4);">
         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <button id="btn-toggle-vc-audio" onclick="toggleVCLiveAudio()" class="kage-btn" style="padding: 7px 14px; font-size: 11px; background: #059669; border-color: #10b981; display: inline-flex; align-items: center; gap: 6px;" title="Stream live audio from Telegram Voice Chat directly into your speakers">
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; max-width: 100%;">
+            <button id="btn-toggle-vc-audio" onclick="toggleVCLiveAudio()" class="kage-btn kage-btn-emerald" style="padding: 7px 14px; font-size: 11px; background: #059669; border-color: #10b981; display: inline-flex; align-items: center; gap: 6px;" title="Stream live audio from Telegram Voice Chat directly into your speakers">
               <i data-lucide="volume-2" style="width: 14px; height: 14px;"></i> <span id="vc-audio-btn-text">Hear VC (Live Audio)</span>
             </button>
-            <div id="vc-audio-status-pill" class="badge badge-muted" style="font-size: 10px; display: inline-flex; align-items: center;">
+            <div id="vc-audio-status-pill" class="badge badge-muted" style="font-size: 10px; display: inline-flex; align-items: center; white-space: nowrap; flex-shrink: 0;">
               <span id="vc-audio-status-dot" style="display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); margin-right: 6px;"></span>
               <span id="vc-audio-status-text">AUDIO IDLE</span>
             </div>
@@ -9199,7 +9296,7 @@ body.theme-light input[type="checkbox"]:checked {
           <!-- CYBER SPECTRUM VISUALIZER -->
           <div id="vc-spectrum-container" style="flex: 1 1 200px; min-width: 150px; max-width: 280px; height: 32px; background: rgba(5,7,10,0.85); border: 1px solid var(--line-soft); border-radius: var(--radius-control); overflow: hidden; display: flex; align-items: center; justify-content: center; position: relative; box-shadow: inset 0 1px 4px rgba(0,0,0,0.6);" title="Voice Chamber Apex Live Frequency Spectrum">
             <canvas id="vc-spectrum-canvas" style="width: 100%; height: 100%; display: block;"></canvas>
-            <span id="vc-spectrum-placeholder" style="position: absolute; font-size: 9px; font-weight: 600; color: var(--muted); letter-spacing: 0.12em; pointer-events: none; text-shadow: 0 1px 3px rgba(0,0,0,0.8); transition: opacity 0.25s ease; user-select: none;">LIVE FREQUENCY BARS</span>
+            <span id="vc-spectrum-placeholder" style="position: absolute; font-size: 8.5px; font-weight: 600; color: var(--muted); letter-spacing: 0.1em; pointer-events: none; text-shadow: 0 1px 3px rgba(0,0,0,0.8); transition: opacity 0.25s ease; user-select: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 94%;">LIVE FREQUENCY BARS</span>
           </div>
 
           <!-- MASTER OUTPUT VOLUME -->
@@ -9239,7 +9336,7 @@ body.theme-light input[type="checkbox"]:checked {
       </div>
 
       <!-- RECORDING TRANSPARENCY NOTICE -->
-      <div id="vc-recording-notice-banner" style="background: rgba(224,35,28,0.06); border: 1px solid rgba(224,35,28,0.25); border-radius: var(--radius-control); padding: 8px 12px; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px;">
+      <div id="vc-recording-notice-banner" style="background: rgba(224,35,28,0.06); border: 1px solid rgba(224,35,28,0.25); border-radius: var(--radius-control); padding: 8px 12px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px;">
         <div style="display: flex; align-items: center; gap: 8px; color: var(--bone);">
           <i data-lucide="shield-alert" style="width: 14px; height: 14px; color: var(--vermilion); flex-shrink: 0;"></i>
           <span><b style="color: var(--vermilion);">RECORDING TRANSPARENCY NOTICE:</b> Voice Chamber capture is active. Audio received on this channel is recorded for intelligence archiving to userbot Saved Messages (<code style="color: #10b981;">'me'</code>).</span>
@@ -9248,7 +9345,7 @@ body.theme-light input[type="checkbox"]:checked {
       </div>
 
       <!-- FULL-SESSION RECORDING SUITE -->
-      <div id="vc-full-recording-panel" style="background: rgba(10,14,20,0.85); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px 16px; margin-bottom: 16px; box-shadow: 0 4px 16px rgba(0,0,0,0.3);">
+      <div id="vc-full-recording-panel" style="background: rgba(10,14,20,0.85); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px 16px; margin-bottom: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.3);">
         <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line-soft); padding-bottom: 8px;">
           <div style="display: flex; align-items: center; gap: 10px;">
             <div style="display: flex; align-items: center; gap: 6px;">
@@ -9266,7 +9363,7 @@ body.theme-light input[type="checkbox"]:checked {
         </div>
 
         <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-          <button id="btn-full-rec-start" type="button" onclick="startFullVCRecording()" class="kage-btn" style="padding: 6px 14px; font-size: 11px; background: rgba(224,35,28,0.22); border-color: var(--vermilion); color: #f87171; display: inline-flex; align-items: center; gap: 6px;" title="Start continuous full-session recording">
+          <button id="btn-full-rec-start" type="button" onclick="startFullVCRecording()" class="kage-btn kage-btn-soft-danger" style="padding: 6px 14px; font-size: 11px; background: rgba(224,35,28,0.22); border-color: var(--vermilion); color: #f87171; display: inline-flex; align-items: center; gap: 6px;" title="Start continuous full-session recording">
             <i data-lucide="circle-dot" style="width: 12px; height: 12px; color: #ef4444;"></i> <span>Start Recording</span>
           </button>
           <button id="btn-full-rec-pause" type="button" onclick="pauseFullVCRecording()" class="kage-btn-pill" style="padding: 6px 12px; font-size: 11px; display: none; align-items: center; gap: 6px; background: rgba(245,158,11,0.2); border-color: #f59e0b; color: #fbbf24;" title="Pause current recording session">
@@ -9299,27 +9396,27 @@ body.theme-light input[type="checkbox"]:checked {
       </div>
 
       <!-- MASTER TACTICAL ACTIONS BAR -->
-      <div style="display: flex; gap: 10px; margin-bottom: 18px; flex-wrap: wrap;">
-        <button id="vc-btn-join-stream" onclick="toggleVCConnection()" class="kage-btn" style="flex: 1; min-width: 190px; background: #059669; border-color: #10b981;" title="Connect directly to group call as ghost listener (muted)">
+      <div id="vc-tactical-actions-bar" style="display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap;">
+        <button id="vc-btn-join-stream" onclick="toggleVCConnection()" class="kage-btn kage-btn-emerald" style="flex: 1; min-width: 190px; background: #059669; border-color: #10b981;" title="Connect directly to group call as ghost listener (muted)">
           <i data-lucide="headphones" style="width: 13px; height: 13px;"></i> <span id="vc-join-btn-text">Connect (Ghost Listener)</span>
         </button>
-        <button id="btn-vc-ai-transcribe" onclick="transcribeAndSummarizeVC()" class="kage-btn" style="flex: 1; min-width: 190px; background: #4f46e5; border-color: #818cf8;" title="Plan A: Transcribe audio stream and dispatch 3-bullet tactical summary to Master Owner DM">
+        <button id="btn-vc-ai-transcribe" onclick="transcribeAndSummarizeVC()" class="kage-btn kage-btn-indigo" style="flex: 1; min-width: 190px; background: #4f46e5; border-color: #818cf8;" title="Plan A: Transcribe audio stream and dispatch 3-bullet tactical summary to Master Owner DM">
           <i data-lucide="brain" style="width: 13px; height: 13px;"></i> <span>AI Transcribe &amp; Summarize</span>
         </button>
         <button onclick="exportVCMembers()" class="kage-btn-secondary" style="flex: 1; min-width: 160px;" title="Export complete participant intelligence dossier to JSON">
-          <i data-lucide="download" style="width: 13px; height: 13px;"></i> Export Intel (JSON)
+          <i data-lucide="download" style="width: 13px; height: 13px;"></i> <span>Export Intel (JSON)</span>
         </button>
         <button onclick="silenceAllVC()" class="kage-btn" style="flex: 1; min-width: 150px; background: rgba(224,35,28,0.85);" title="Mutes all active participants and locks entrance">
-          <i data-lucide="volume-x" style="width: 13px; height: 13px;"></i> Nuclear Silence
+          <i data-lucide="volume-x" style="width: 13px; height: 13px;"></i> <span>Nuclear Silence</span>
         </button>
         <button onclick="copyVCInviteLink()" class="kage-btn-secondary" style="flex: 1; min-width: 130px;">
-          <i data-lucide="link" style="width: 13px; height: 13px;"></i> Direct Link
+          <i data-lucide="link" style="width: 13px; height: 13px;"></i> <span>Direct Link</span>
         </button>
         <button onclick="massInviteToVC()" class="kage-btn-secondary" style="flex: 1; min-width: 130px;">
-          <i data-lucide="user-plus" style="width: 13px; height: 13px;"></i> Pull Selected
+          <i data-lucide="user-plus" style="width: 13px; height: 13px;"></i> <span>Pull Selected</span>
         </button>
         <button onclick="terminateVoiceChat()" class="kage-btn-secondary" style="color: var(--ember); border-color: rgba(224,35,28,0.4);" title="Terminate group call for everyone">
-          <i data-lucide="phone-off" style="width: 13px; height: 13px;"></i> Kill VC
+          <i data-lucide="phone-off" style="width: 13px; height: 13px;"></i> <span>Kill VC</span>
         </button>
       </div>
 
@@ -13433,6 +13530,33 @@ body.theme-light input[type="checkbox"]:checked {
   let vcConnectionStage = 'Idle';
   let vcConnectionInProgress = false;
   let vcConnectionId = null;
+  let vcJoinPromise = null;
+  let vcStatusPollInFlight = false;
+  let vcAudioConnectingInProgress = false;
+
+  function getShortVCStageLabel(state, stage) {
+    switch ((state || '').toUpperCase()) {
+      case 'VALIDATING': return 'Validating...';
+      case 'RESOLVING_TARGET': return 'Resolving Group...';
+      case 'CHECKING_GROUP_CALL': return 'Locating Call...';
+      case 'JOINING': return 'Joining VC...';
+      case 'INITIALIZING_AUDIO': return 'Linking Carrier...';
+      case 'DISCONNECTING': return 'Disconnecting...';
+      case 'RECONNECTING': return 'Reconnecting...';
+      default: return 'Connecting...';
+    }
+  }
+
+  async function performVCFetch(url, options = {}, timeoutMs = 15000) {
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const tid = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const nextOpts = ctrl ? { ...options, signal: ctrl.signal } : options;
+      return await fetch(url, nextOpts);
+    } finally {
+      if (tid) clearTimeout(tid);
+    }
+  }
 
   // Active Tactical Audio Recording State & Dual-Layer Engine
   let vcIsRecording = false;
@@ -14000,11 +14124,13 @@ body.theme-light input[type="checkbox"]:checked {
   async function refreshVCStatus() {
     const gid = getActiveGroupId();
     if (!gid) return;
+    if (vcStatusPollInFlight) return;
+    vcStatusPollInFlight = true;
 
     try {
       const autoJoinChecked = document.getElementById('vc-auto-join-toggle')?.checked;
       const url = `/api/vc/status?group_id=${gid}${autoJoinChecked ? '&auto_join=true' : ''}`;
-      const res = await fetch(url);
+      const res = await performVCFetch(url, {}, 7000);
       if (!res.ok) return;
       const data = await res.json();
       vcCurrentCallInfo = data;
@@ -14016,6 +14142,9 @@ body.theme-light input[type="checkbox"]:checked {
       }
       if (data.connection_stage) {
         vcConnectionStage = data.connection_stage;
+      }
+      if (typeof data.connection_in_progress === 'boolean' && !data.connection_in_progress && !vcJoinPromise) {
+        vcConnectionInProgress = false;
       }
 
       const modalBadge = document.getElementById('vc-modal-status-badge');
@@ -14032,33 +14161,53 @@ body.theme-light input[type="checkbox"]:checked {
       if (connBadge) {
         if (vcIsConnected) {
           connBadge.className = 'badge badge-emerald';
-          connBadge.innerHTML = `<i data-lucide="headphones" style="width: 10px; height: 10px; display: inline;"></i> CONNECTED (GHOST LISTENER)`;
+          connBadge.title = vcConnectionStage || 'Connected as Ghost Listener';
+          connBadge.innerHTML = `<i data-lucide="headphones" style="width: 10px; height: 10px; display: inline; flex-shrink: 0;"></i> <span>CONNECTED (GHOST LISTENER)</span>`;
         } else if (vcConnectionInProgress) {
           connBadge.className = 'badge badge-amber';
-          connBadge.innerHTML = `<i data-lucide="loader" style="width: 10px; height: 10px; display: inline;" class="hud-blink-dot"></i> ${escapeHtml((vcConnectionStage || 'CONNECTING...').toUpperCase())}`;
+          connBadge.title = vcConnectionStage || 'Connecting...';
+          connBadge.innerHTML = `<i data-lucide="loader" style="width: 10px; height: 10px; display: inline; flex-shrink: 0;" class="hud-blink-dot"></i> <span>${escapeHtml((vcConnectionStage || 'CONNECTING...').toUpperCase())}</span>`;
+        } else if (vcConnectionState === 'FAILED' || vcConnectionState === 'PERMISSION_DENIED') {
+          connBadge.className = 'badge badge-vermilion';
+          connBadge.title = vcConnectionStage || vcConnectionState;
+          connBadge.innerHTML = `<i data-lucide="alert-triangle" style="width: 10px; height: 10px; display: inline; flex-shrink: 0;"></i> <span>${escapeHtml(vcConnectionState === 'PERMISSION_DENIED' ? 'ACCESS DENIED' : 'LINK FAILED')}</span>`;
         } else {
           connBadge.className = 'badge badge-muted';
-          connBadge.innerHTML = `<i data-lucide="radio" style="width: 10px; height: 10px; display: inline;"></i> REMOTE RADAR`;
+          connBadge.title = vcConnectionStage || 'Remote Radar';
+          connBadge.innerHTML = `<i data-lucide="radio" style="width: 10px; height: 10px; display: inline; flex-shrink: 0;"></i> <span>REMOTE RADAR</span>`;
         }
       }
       if (joinBtn && joinBtnText) {
         if (vcConnectionInProgress) {
           joinBtn.disabled = true;
-          joinBtn.style.opacity = '0.75';
-          joinBtnText.innerText = vcConnectionStage || "Connecting...";
+          joinBtn.style.opacity = '0.82';
+          joinBtn.classList.remove('kage-btn-emerald');
+          joinBtn.classList.add('kage-btn-amber');
+          joinBtn.style.background = '#d97706';
+          joinBtn.style.borderColor = '#f59e0b';
+          joinBtn.title = vcConnectionStage || 'Connecting...';
+          joinBtnText.innerText = getShortVCStageLabel(vcConnectionState, vcConnectionStage);
         } else {
           joinBtn.disabled = false;
           joinBtn.style.opacity = '1.0';
+          joinBtn.classList.remove('kage-btn-amber');
           if (vcIsConnected) {
             joinBtnText.innerText = "Disconnect Voice Stream";
+            joinBtn.classList.remove('kage-btn-emerald');
             joinBtn.style.background = "rgba(224,35,28,0.85)";
             joinBtn.style.borderColor = "var(--vermilion)";
+            joinBtn.title = "Disconnect sovereign ghost listener from voice chat";
           } else {
             joinBtnText.innerText = "Connect (Ghost Listener)";
+            joinBtn.classList.add('kage-btn-emerald');
             joinBtn.style.background = "#059669";
             joinBtn.style.borderColor = "#10b981";
+            joinBtn.title = "Connect directly to group call as ghost listener (muted)";
           }
         }
+      }
+      if (!vcIsAudioActive && !vcAudioConnectingInProgress) {
+        updateVCAudioUI(false, false);
       }
 
       // Update Live Recording Indicator & Elapsed Timer
@@ -14138,7 +14287,11 @@ body.theme-light input[type="checkbox"]:checked {
       refreshVCRecordingStatus();
       safeCreateIcons();
     } catch (e) {
-      console.error("Failed to refresh VC status:", e);
+      if (!e || e.name !== 'AbortError') {
+        console.error("Failed to refresh VC status:", e);
+      }
+    } finally {
+      vcStatusPollInFlight = false;
     }
   }
 
@@ -14324,15 +14477,34 @@ body.theme-light input[type="checkbox"]:checked {
     }
   }
 
-  function updateVCAudioUI(active) {
+  function updateVCAudioUI(active, connecting = false) {
     const btn = document.getElementById('btn-toggle-vc-audio');
     const btnText = document.getElementById('vc-audio-btn-text');
     const dot = document.getElementById('vc-audio-status-dot');
     const text = document.getElementById('vc-audio-status-text');
     const pill = document.getElementById('vc-audio-status-pill');
 
+    if (connecting) {
+      if (btn) {
+        btn.disabled = true;
+        btn.style.opacity = '0.85';
+        btn.classList.remove('kage-btn-emerald');
+        btn.classList.add('kage-btn-amber');
+        btn.style.background = '#d97706';
+        btn.style.borderColor = '#f59e0b';
+      }
+      if (btnText) btnText.innerText = 'Connecting Carrier...';
+      if (dot) dot.style.background = '#f59e0b';
+      if (text) text.innerText = 'LINKING CARRIER';
+      if (pill) pill.className = 'badge badge-amber';
+      return;
+    }
+
     if (active) {
       if (btn) {
+        btn.disabled = false;
+        btn.style.opacity = '1.0';
+        btn.classList.remove('kage-btn-emerald', 'kage-btn-amber');
         btn.style.background = 'rgba(224,35,28,0.85)';
         btn.style.borderColor = 'var(--vermilion)';
       }
@@ -14342,6 +14514,10 @@ body.theme-light input[type="checkbox"]:checked {
       if (pill) pill.className = 'badge badge-emerald';
     } else {
       if (btn) {
+        btn.disabled = false;
+        btn.style.opacity = '1.0';
+        btn.classList.remove('kage-btn-amber');
+        btn.classList.add('kage-btn-emerald');
         btn.style.background = '#059669';
         btn.style.borderColor = '#10b981';
       }
@@ -14366,34 +14542,118 @@ body.theme-light input[type="checkbox"]:checked {
     if (valEl) valEl.innerText = `${num}%`;
   }
 
-  async function startVCLiveAudio() {
-    const gid = getActiveGroupId();
-    if (!gid) return showToast("Select an active Telegram group first.", "warning");
+  async function executeVCJoinRequest(gid) {
+    if (vcJoinPromise) {
+      return await vcJoinPromise;
+    }
+    vcConnectionInProgress = true;
+    vcConnectionState = 'VALIDATING';
+    vcConnectionStage = 'Validating Session...';
 
-    playZenSound('clack');
-    showToast("Linking live audio carrier to Telegram Voice Chat...");
-    const btnText = document.getElementById('vc-audio-btn-text');
-    if (btnText) btnText.innerText = 'Connecting Carrier...';
+    const joinBtn = document.getElementById('vc-btn-join-stream');
+    const joinBtnText = document.getElementById('vc-join-btn-text');
+    const connBadge = document.getElementById('vc-connection-badge');
 
-    try {
-      // 1. Ensure Voice Chat is joined as ghost listener
-      if (!vcIsConnected) {
-        const res = await fetch('/api/vc/join', {
+    if (joinBtn) {
+      joinBtn.disabled = true;
+      joinBtn.style.opacity = '0.82';
+      joinBtn.classList.remove('kage-btn-emerald');
+      joinBtn.classList.add('kage-btn-amber');
+      joinBtn.style.background = '#d97706';
+      joinBtn.style.borderColor = '#f59e0b';
+      joinBtn.title = 'Connecting Ghost Listener to Telegram Voice Chat...';
+    }
+    if (joinBtnText) joinBtnText.innerText = getShortVCStageLabel(vcConnectionState, vcConnectionStage);
+    if (connBadge) {
+      connBadge.className = 'badge badge-amber';
+      connBadge.title = 'CONNECTING...';
+      connBadge.innerHTML = `<i data-lucide="loader" style="width: 10px; height: 10px; display: inline; flex-shrink: 0;" class="hud-blink-dot"></i> <span>CONNECTING...</span>`;
+    }
+    safeCreateIcons();
+
+    vcJoinPromise = (async () => {
+      try {
+        const res = await performVCFetch('/api/vc/join', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             group_id: parseInt(gid),
             muted: true
           })
-        });
+        }, 16000);
 
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          stopVCLiveAudio();
-          return showToast(`Voice Chat Join error: ${data.detail || 'Could not connect'}`);
+          vcIsConnected = false;
+          vcConnectionState = (res.status === 403) ? 'PERMISSION_DENIED' : ((res.status === 404) ? 'NO_ACTIVE_CALL' : 'FAILED');
+          vcConnectionStage = data.detail || 'Connection Failed';
+          return { ok: false, status: res.status, detail: data.detail || 'Could not connect to Voice Chat', data };
         }
+
         vcIsConnected = true;
         vcConnectionState = data.connection_state || 'CONNECTED';
+        vcConnectionStage = 'Connected (Ghost Listener Active)';
+        vcConnectionId = data.connection_id || vcConnectionId;
+        return { ok: true, status: res.status, data };
+      } catch (err) {
+        vcIsConnected = false;
+        vcConnectionState = 'FAILED';
+        const isTimeout = err && err.name === 'AbortError';
+        vcConnectionStage = isTimeout ? 'MTProto Query Timed Out' : (err?.message || 'Connection Error');
+        return {
+          ok: false,
+          status: isTimeout ? 504 : 0,
+          detail: isTimeout ? 'Timed out querying Telegram MTProto (16s). Check link and retry.' : (err?.message || 'Network error'),
+          error: err
+        };
+      } finally {
+        vcConnectionInProgress = false;
+        vcJoinPromise = null;
+        if (joinBtn) {
+          joinBtn.disabled = false;
+          joinBtn.style.opacity = '1.0';
+        }
+      }
+    })();
+
+    return await vcJoinPromise;
+  }
+
+  async function startVCLiveAudio() {
+    const gid = getActiveGroupId();
+    if (!gid) return showToast("Select an active Telegram group first.", "warning");
+    if (vcAudioConnectingInProgress) return;
+
+    playZenSound('clack');
+    showToast("Linking live audio carrier to Telegram Voice Chat...");
+    vcAudioConnectingInProgress = true;
+    updateVCAudioUI(false, true);
+
+    // Initialize / Resume AudioContext synchronously within the click gesture (required by Safari/iPadOS)
+    const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtxClass) {
+      try {
+        if (!window.vcAudioContext) {
+          window.vcAudioContext = new AudioCtxClass();
+        }
+        if (window.vcAudioContext.state === 'suspended') {
+          window.vcAudioContext.resume().catch(() => {});
+        }
+      } catch (ctxErr) {
+        console.warn("AudioContext init note:", ctxErr);
+      }
+    }
+
+    try {
+      // 1. Ensure Voice Chat is joined as ghost listener via shared serialized join helper
+      if (!vcIsConnected) {
+        const joinRes = await executeVCJoinRequest(gid);
+        if (!joinRes.ok) {
+          vcAudioConnectingInProgress = false;
+          stopVCLiveAudio();
+          refreshVCStatus();
+          return showToast(`Voice Chat Join error: ${joinRes.detail}`, 'warning');
+        }
       }
 
       // 2. Obtain HTML5 Audio element with low-latency streaming configuration
@@ -14423,7 +14683,7 @@ body.theme-light input[type="checkbox"]:checked {
           console.warn("VC stream hiccup, auto-relinking carrier...");
           setTimeout(() => {
             if (vcIsAudioActive && audioEl) {
-              const t = sessionStorage.getItem('owner_token') || '';
+              const t = (typeof getStoredOwnerToken === 'function' ? getStoredOwnerToken() : (sessionStorage.getItem('owner_token') || ''));
               audioEl.src = `/api/vc/audio_stream?group_id=${gid}&token=${encodeURIComponent(t)}&nocache=${Date.now()}`;
               audioEl.load();
               audioEl.play().catch(() => {});
@@ -14432,12 +14692,8 @@ body.theme-light input[type="checkbox"]:checked {
         }
       };
 
-      // 3. Initialize / Resume AudioContext on user gesture
-      const AudioCtxClass = window.AudioContext || window.webkitAudioContext;
-      if (AudioCtxClass) {
-        if (!window.vcAudioContext) {
-          window.vcAudioContext = new AudioCtxClass();
-        }
+      // 3. Ensure AudioContext is running
+      if (window.vcAudioContext) {
         if (window.vcAudioContext.state === 'suspended') {
           await window.vcAudioContext.resume();
         }
@@ -14482,7 +14738,7 @@ body.theme-light input[type="checkbox"]:checked {
       }
 
       // 5. Connect to live low-latency MP3 stream
-      const token = sessionStorage.getItem('owner_token') || '';
+      const token = (typeof getStoredOwnerToken === 'function' ? getStoredOwnerToken() : (sessionStorage.getItem('owner_token') || ''));
       const streamUrl = `/api/vc/audio_stream?group_id=${gid}&token=${encodeURIComponent(token)}&nocache=${Date.now()}`;
       audioEl.src = streamUrl;
       audioEl.muted = false;
@@ -14515,9 +14771,10 @@ body.theme-light input[type="checkbox"]:checked {
         }, 2500);
       }
 
+      vcAudioConnectingInProgress = false;
       vcIsAudioActive = true;
       vcIsConnected = true;
-      updateVCAudioUI(true);
+      updateVCAudioUI(true, false);
       startVCSpectrumVisualizer();
       startVCRecording();
 
@@ -14526,8 +14783,15 @@ body.theme-light input[type="checkbox"]:checked {
       refreshVCStatus();
     } catch (err) {
       console.error("Failed to start live VC audio:", err);
+      vcAudioConnectingInProgress = false;
       stopVCLiveAudio();
-      showToast(`Audio connection failed: ${err.message}`);
+      showToast(`Audio connection failed: ${err.message}`, 'warning');
+      refreshVCStatus();
+    } finally {
+      vcAudioConnectingInProgress = false;
+      if (!vcIsAudioActive) {
+        updateVCAudioUI(false, false);
+      }
     }
   }
 
@@ -14592,8 +14856,9 @@ body.theme-light input[type="checkbox"]:checked {
       audioEl.load();
     }
 
+    vcAudioConnectingInProgress = false;
     vcIsAudioActive = false;
-    updateVCAudioUI(false);
+    updateVCAudioUI(false, false);
     pauseVCRecording();
 
     // Render honest disconnected / dormant state
@@ -14899,70 +15164,20 @@ body.theme-light input[type="checkbox"]:checked {
     const gid = getActiveGroupId();
     if (!gid) return showToast("Select an active Telegram group first.", "warning");
 
-    if (vcConnectionInProgress) return;
-    vcConnectionInProgress = true;
-    vcConnectionState = 'VALIDATING';
-    vcConnectionStage = 'Validating Session...';
-
-    const joinBtn = document.getElementById('vc-btn-join-stream');
-    const joinBtnText = document.getElementById('vc-join-btn-text');
-    const connBadge = document.getElementById('vc-connection-badge');
-
-    if (joinBtn) {
-      joinBtn.disabled = true;
-      joinBtn.style.opacity = '0.75';
-    }
-    if (joinBtnText) joinBtnText.innerText = 'Connecting (Ghost Listener)...';
-    if (connBadge) {
-      connBadge.className = 'badge badge-amber';
-      connBadge.innerHTML = `<i data-lucide="loader" style="width: 10px; height: 10px; display: inline;" class="hud-blink-dot"></i> CONNECTING...`;
-    }
-    safeCreateIcons();
+    if (vcConnectionInProgress && !vcJoinPromise) return;
 
     playZenSound('clack');
     showToast("Connecting sovereign Ghost Listener to Telegram Voice Chat...");
 
-    try {
-      const res = await fetch('/api/vc/join', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          group_id: parseInt(gid),
-          muted: true
-        })
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        vcIsConnected = false;
-        vcConnectionState = (res.status === 403) ? 'PERMISSION_DENIED' : ((res.status === 404) ? 'NO_ACTIVE_CALL' : 'FAILED');
-        vcConnectionStage = data.detail || 'Connection Failed';
-        const msg = data.detail || 'Could not connect to Voice Chat';
-        showToast(`Voice Chat Connection: ${msg}`, 'warning');
-        return;
-      }
-
-      vcIsConnected = true;
-      vcConnectionState = data.connection_state || 'CONNECTED';
-      vcConnectionStage = 'Connected (Ghost Listener Active)';
-      vcConnectionId = data.connection_id;
+    const outcome = await executeVCJoinRequest(gid);
+    if (outcome.ok) {
       showToast("✓ Connected to Voice Chamber as sovereign ghost listener!", "success");
       playZenSound('gong');
-    } catch (err) {
-      console.error("Failed to connect to voice chat:", err);
-      vcIsConnected = false;
-      vcConnectionState = 'FAILED';
-      vcConnectionStage = err.message || 'Connection Error';
-      showToast(`Connection error: ${err.message}`, 'warning');
-    } finally {
-      vcConnectionInProgress = false;
-      if (joinBtn) {
-        joinBtn.disabled = false;
-        joinBtn.style.opacity = '1.0';
-      }
-      refreshVCStatus();
-      safeCreateIcons();
+    } else {
+      showToast(`Voice Chat Connection: ${outcome.detail || 'Could not connect'}`, 'warning');
     }
+    refreshVCStatus();
+    safeCreateIcons();
   }
 
   async function leaveVoiceChat() {
@@ -14988,15 +15203,15 @@ body.theme-light input[type="checkbox"]:checked {
     if (joinBtnText) joinBtnText.innerText = 'Disconnecting...';
 
     try {
-      const res = await fetch('/api/vc/leave', {
+      const res = await performVCFetch('/api/vc/leave', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({ 
           group_id: parseInt(gid),
           auto_send_saved: !!autoSend
         })
-      });
-      const data = await res.json();
+      }, 12000);
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         vcIsConnected = false;
         vcConnectionState = 'DISCONNECTED';
@@ -15011,7 +15226,8 @@ body.theme-light input[type="checkbox"]:checked {
         showToast(`Leave notice: ${data.detail || 'Error leaving VC'}`);
       }
     } catch (e) {
-      showToast(`Leave error: ${e.message}`);
+      const msg = (e && e.name === 'AbortError') ? 'Timed out disconnecting (12s)' : e.message;
+      showToast(`Leave error: ${msg}`);
     } finally {
       vcConnectionInProgress = false;
       if (joinBtn) {
@@ -19865,7 +20081,7 @@ body.theme-light input[type="checkbox"]:checked {
           <div style="flex: 1; height: 6px; background: rgba(255,255,255,0.06); border-radius: var(--radius-pill); overflow: hidden;">
             <div style="width: ${pct}%; height: 100%; background: #10b981; border-radius: var(--radius-control);"></div>
           </div>
-          <span style="width: 50px; text-align: right; color: #34d399; font-weight: bold; font-size: 10px;">${t.total_spoke_sec}s</span>
+          <span style="width: 50px; text-align: right; color: #34d399; font-weight: bold; font-size: 10px;">${t.total_spoke_sec ?? t.total_seconds ?? 0}s</span>
           <span style="width: 42px; text-align: right; color: var(--muted); font-size: 9px;">(${t.share_pct}%)</span>
         </div>
       `;

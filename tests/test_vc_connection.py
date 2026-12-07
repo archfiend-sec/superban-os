@@ -225,5 +225,99 @@ class TestVCAPIRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data["success"])
 
 
+class TestVCStabilityAndUIRegressions(unittest.IsolatedAsyncioTestCase):
+
+    async def asyncSetUp(self):
+        self.mock_client = MagicMock()
+        self.mock_client.is_connected.return_value = True
+        self.mock_client.is_user_authorized = AsyncMock(return_value=True)
+        self.mock_client.get_me = AsyncMock(return_value=MagicMock(id=12345))
+        self.mock_db = MagicMock()
+        self.mock_db.record_vc_speaker_activity = AsyncMock()
+        self.mock_db.get_vc_talker_leaderboard = AsyncMock(return_value=[])
+        self.engine = SuperBanEngine(client=self.mock_client, db=self.mock_db)
+
+    async def test_join_voice_call_timeout_releases_lock_and_sets_failed_state(self):
+        """Hung MTProto group-call query must time out cleanly instead of sticking on Querying MTProto."""
+        mock_entity = MagicMock(id=88888)
+
+        async def hung_rpc(*args, **kwargs):
+            await asyncio.sleep(5)
+
+        self.mock_client.side_effect = hung_rpc
+
+        real_wait_for = asyncio.wait_for
+
+        async def fast_wait_for(coro, timeout=None):
+            return await real_wait_for(coro, timeout=0.05 if timeout and timeout >= 1.0 else timeout)
+
+        with patch("core.engine.asyncio.wait_for", side_effect=fast_wait_for):
+            with self.assertRaises(TimeoutError):
+                await self.engine.join_voice_call(mock_entity)
+
+        self.assertFalse(self.engine.vc_connection_lock.locked())
+        self.assertEqual(self.engine.vc_connection_state, VCConnectionState.FAILED)
+        self.assertIn("Timed Out", self.engine.vc_connection_stage)
+
+    async def test_stale_transient_state_recovers_in_get_group_call_info(self):
+        """Unlocked transient CHECKING_GROUP_CALL state must self-heal during /api/vc/status."""
+        mock_entity = MagicMock(id=88889)
+        mock_full = MagicMock()
+        mock_full.full_chat.call = None
+        self.mock_client.side_effect = AsyncMock(return_value=mock_full)
+
+        self.engine.vc_connection_state = VCConnectionState.CHECKING_GROUP_CALL
+        self.engine.vc_connection_stage = "Querying MTProto for Active Group Call"
+
+        info = await self.engine.get_group_call_info(mock_entity, auto_join=False)
+        self.assertFalse(info["has_call"])
+        self.assertFalse(info["connection_in_progress"])
+        self.assertEqual(self.engine.vc_connection_state, VCConnectionState.IDLE)
+        self.assertEqual(self.engine.vc_connection_stage, "Idle")
+
+    async def test_api_vc_join_timeout_returns_504(self):
+        """POST /api/vc/join must surface backend TimeoutError as HTTP 504."""
+        mock_engine = MagicMock(spec=SuperBanEngine)
+        mock_engine.db = None
+        mock_engine.is_in_voice_call = MagicMock(return_value=False)
+        mock_engine.active_vc_session = None
+        mock_engine.state = "RUNNING"
+        mock_engine.active_group = None
+        mock_engine.sentinel = MagicMock()
+        mock_engine.sentinel.register_callback = MagicMock()
+        mock_engine.get_group_entity = AsyncMock(return_value=MagicMock(id=12345))
+        mock_engine.join_voice_call = AsyncMock(side_effect=TimeoutError("Timed out querying Telegram MTProto"))
+        mock_engine.register_listener = MagicMock()
+        mock_engine.add_event_listener = MagicMock()
+
+        app = create_app(mock_engine)
+        client = InProcessAsgiClient(app)
+        from web.app import OPERATOR_SESSIONS
+        session_token = "kage_test_vc_timeout_token"
+        OPERATOR_SESSIONS[session_token] = {"username": "owner", "role": "owner", "expires": time.time() + 3600}
+        headers = {"Cookie": f"kage_session={session_token}", "x-owner-token": session_token}
+
+        resp = await client.request("POST", "/api/vc/join", json_data={"group_id": 12345, "muted": True}, headers=headers)
+        self.assertEqual(resp.status, 504)
+        self.assertIn("Timed out", resp.json()["detail"])
+
+    def test_frontend_vc_buttons_overflow_colors_and_coordination(self):
+        """Verify frontend VC button overflow guards, semantic colors, and carrier coordination."""
+        html_path = PROJECT_ROOT / "web" / "static" / "index.html"
+        html = html_path.read_text(encoding="utf-8")
+
+        self.assertIn("overflow: hidden !important;", html)
+        self.assertIn("text-overflow: ellipsis !important;", html)
+        self.assertIn(".kage-btn.kage-btn-emerald", html)
+        self.assertIn(".kage-btn.kage-btn-indigo", html)
+        self.assertIn(".kage-btn.kage-btn-amber", html)
+        self.assertIn('id="vc-tactical-actions-bar"', html)
+        self.assertIn("getShortVCStageLabel", html)
+        self.assertIn("executeVCJoinRequest", html)
+        self.assertIn("performVCFetch", html)
+        self.assertIn("joinBtnText.innerText = getShortVCStageLabel(vcConnectionState, vcConnectionStage);", html)
+        self.assertNotIn("joinBtnText.innerText = vcConnectionStage ||", html)
+
+
 if __name__ == "__main__":
     unittest.main()

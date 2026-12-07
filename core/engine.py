@@ -2537,7 +2537,7 @@ class SuperBanEngine:
     #   TACTICAL VOICE CHAT // GROUP CALL APEX
     # ═══════════════════════════════════════════════════════
     async def _get_group_call_input(self, group_entity, force: bool = False) -> Optional[InputGroupCall]:
-        """Helper to resolve active InputGroupCall with short TTL caching to prevent MTProto flood wait."""
+        """Helper to resolve active InputGroupCall with short TTL caching and strict timeouts."""
         gid = getattr(group_entity, 'id', str(group_entity))
         if not hasattr(self, '_call_input_cache'):
             self._call_input_cache = {}
@@ -2546,25 +2546,39 @@ class SuperBanEngine:
             if time.time() - entry['time'] < 10:
                 return entry['input']
 
-        # Ensure client is connected
+        # Ensure client is connected before issuing MTProto RPCs
         if hasattr(self, 'ensure_connected'):
             await self.ensure_connected()
+        if not self.client or (hasattr(self.client, 'is_connected') and self.client.is_connected() is False):
+            raise ConnectionError("Telegram MTProto client is disconnected.")
 
         call = None
         try:
-            full = await self.client(GetFullChannelRequest(group_entity))
+            full = await asyncio.wait_for(self.client(GetFullChannelRequest(group_entity)), timeout=8.0)
             call = getattr(full.full_chat, 'call', None)
         except (ChannelPrivateError, ChatAdminRequiredError, UserBannedInChannelError, UserPrivacyRestrictedError) as pe:
             logger.warning(f"Permission denied resolving voice chat in group {gid}: {pe}")
             raise PermissionError(f"Permission denied to access voice chat in group: {pe}")
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning(f"MTProto GetFullChannelRequest timed out resolving VC in group {gid}")
+            if force:
+                raise TimeoutError("Timed out querying Telegram MTProto for active Group Call.")
+            cached = self._call_input_cache.get(gid)
+            return cached['input'] if cached else None
         except Exception:
             try:
                 chat_id = group_entity.id if hasattr(group_entity, 'id') else group_entity
-                full = await self.client(GetFullChatRequest(chat_id))
+                full = await asyncio.wait_for(self.client(GetFullChatRequest(chat_id)), timeout=8.0)
                 call = getattr(full.full_chat, 'call', None)
             except (ChannelPrivateError, ChatAdminRequiredError, UserBannedInChannelError, UserPrivacyRestrictedError) as pe:
                 logger.warning(f"Permission denied resolving voice chat in full chat {gid}: {pe}")
                 raise PermissionError(f"Permission denied to access voice chat in group: {pe}")
+            except (asyncio.TimeoutError, TimeoutError):
+                logger.warning(f"MTProto GetFullChatRequest timed out resolving VC in group {gid}")
+                if force:
+                    raise TimeoutError("Timed out querying Telegram MTProto for active Group Call.")
+                cached = self._call_input_cache.get(gid)
+                return cached['input'] if cached else None
             except Exception as e:
                 logger.debug(f"Error resolving full chat call: {e}")
                 call = None
@@ -2593,11 +2607,13 @@ class SuperBanEngine:
         """Return complete forensic telemetry of the voice chat connection."""
         is_conn = self.is_in_voice_call()
         has_audio = self.has_audio_stream()
+        in_progress = bool(getattr(self, 'vc_connection_lock', None) and self.vc_connection_lock.locked())
         return {
             "connection_state": self.vc_connection_state,
             "connection_stage": self.vc_connection_stage,
             "connection_id": self.vc_connection_id,
             "connection_error": self.vc_connection_error,
+            "connection_in_progress": in_progress,
             "active_group_id": self.vc_target_group_id or (self.active_vc_session.get('group_id') if self.active_vc_session else None),
             "is_connected": is_conn,
             "connected_at": self.vc_last_connected_at,
@@ -2615,7 +2631,7 @@ class SuperBanEngine:
             self.call_py = PyTgCalls(self.client)
         if not self._call_py_started:
             try:
-                await self.call_py.start()
+                await asyncio.wait_for(self.call_py.start(), timeout=8.0)
                 self._call_py_started = True
                 logger.info("🎙️ PyTgCalls native WebRTC engine initialized.")
             except Exception as e:
@@ -2682,12 +2698,17 @@ class SuperBanEngine:
                 self.vc_connection_state = VCConnectionState.CHECKING_GROUP_CALL
                 self.vc_connection_stage = "Querying MTProto for Active Group Call"
                 try:
-                    call_input = await self._get_group_call_input(group_entity, force=True)
+                    call_input = await asyncio.wait_for(self._get_group_call_input(group_entity, force=True), timeout=10.0)
                 except PermissionError as pe:
                     self.vc_connection_state = VCConnectionState.PERMISSION_DENIED
                     self.vc_connection_stage = "Access Denied by Telegram Server"
                     self.vc_connection_error = str(pe)
                     raise
+                except (asyncio.TimeoutError, TimeoutError) as te:
+                    self.vc_connection_state = VCConnectionState.FAILED
+                    self.vc_connection_stage = "MTProto Query Timed Out"
+                    self.vc_connection_error = str(te) or "Timed out querying Telegram MTProto for active Group Call."
+                    raise TimeoutError(self.vc_connection_error)
 
                 if not call_input:
                     self.vc_connection_state = VCConnectionState.NO_ACTIVE_CALL
@@ -2718,7 +2739,10 @@ class SuperBanEngine:
                 # If connected to a different group voice chat, disconnect cleanly first
                 if self.active_vc_session and not self.is_in_voice_call(group_id):
                     logger.info("Switching voice chat: leaving prior group voice call first...")
-                    await self._leave_voice_call_internal()
+                    try:
+                        await asyncio.wait_for(self._leave_voice_call_internal(), timeout=6.0)
+                    except Exception as leave_err:
+                        logger.debug(f"Prior VC leave note during switch: {leave_err}")
 
                 # 4. State: JOINING
                 self.vc_connection_state = VCConnectionState.JOINING
@@ -2737,7 +2761,10 @@ class SuperBanEngine:
                 # Resolve exact authorized join_as peer
                 join_as_peer = InputPeerSelf()
                 try:
-                    join_as_res = await self.client(phone.GetGroupCallJoinAsRequest(peer=group_entity))
+                    join_as_res = await asyncio.wait_for(
+                        self.client(phone.GetGroupCallJoinAsRequest(peer=group_entity)),
+                        timeout=6.0
+                    )
                     if join_as_res and join_as_res.peers:
                         user_peers = [p for p in join_as_res.peers if isinstance(p, types.InputPeerUser)]
                         if user_peers:
@@ -2762,7 +2789,7 @@ class SuperBanEngine:
                     # Browser is requesting direct WebRTC live audio pipe
                     if self.call_py and self._call_py_started:
                         try:
-                            await self.call_py.leave_call(chat_id)
+                            await asyncio.wait_for(self.call_py.leave_call(chat_id), timeout=4.0)
                         except Exception:
                             pass
 
@@ -2783,12 +2810,12 @@ class SuperBanEngine:
                     }
 
                     params = DataJSON(data=json.dumps(payload))
-                    res = await self.client(phone.JoinGroupCallRequest(
+                    res = await asyncio.wait_for(self.client(phone.JoinGroupCallRequest(
                         call=call_input,
                         join_as=join_as_peer,
                         params=params,
                         muted=muted
-                    ))
+                    )), timeout=8.0)
 
                     if hasattr(res, 'updates'):
                         for u in res.updates:
@@ -2808,7 +2835,10 @@ class SuperBanEngine:
                             await asyncio.sleep(0.1)
 
                     try:
-                        await self.client(phone.CheckGroupCallRequest(call=call_input, sources=[ssrc]))
+                        await asyncio.wait_for(
+                            self.client(phone.CheckGroupCallRequest(call=call_input, sources=[ssrc])),
+                            timeout=5.0
+                        )
                     except Exception as e:
                         logger.debug(f"Initial CheckGroupCall ping: {e}")
 
@@ -2824,28 +2854,33 @@ class SuperBanEngine:
                         except Exception:
                             pass
 
-                    # If our Telegram account is currently registered as joined in the call from a stale/prior session,
-                    # clear it on Telegram's SFU so PyTgCalls can establish its own fresh WebRTC transport cleanly.
+                    # Clear any stale self session quickly via lightweight GetGroupCallRequest(limit=50)
                     try:
-                        call_info = await self.get_group_call_info(group_entity)
-                        for p in call_info.get('participants', []):
-                            if p.get('is_self') and p.get('source'):
-                                logger.info(f"Clearing stale self session (source={p['source']}) on Telegram before PyTgCalls connect...")
-                                await self.client(phone.LeaveGroupCallRequest(call=call_input, source=p['source']))
-                                await asyncio.sleep(0.5)
+                        gc_check = await asyncio.wait_for(
+                            self.client(phone.GetGroupCallRequest(call=call_input, limit=50)),
+                            timeout=5.0
+                        )
+                        for p in getattr(gc_check, 'participants', []) or []:
+                            if getattr(p, 'is_self', False) and getattr(p, 'source', 0):
+                                logger.info(f"Clearing stale self session (source={p.source}) on Telegram before PyTgCalls connect...")
+                                await asyncio.wait_for(
+                                    self.client(phone.LeaveGroupCallRequest(call=call_input, source=p.source)),
+                                    timeout=5.0
+                                )
+                                await asyncio.sleep(0.3)
                                 break
                     except Exception as e:
                         logger.debug(f"Note clearing stale self participant: {e}")
 
-                    pycalls = await self._ensure_pytgcalls()
+                    pycalls = await asyncio.wait_for(self._ensure_pytgcalls(), timeout=9.0)
                     if pycalls:
                         try:
                             rs = RecordStream(audio=audio_stream_path)
-                            await pycalls.record(chat_id, stream=rs)
+                            await asyncio.wait_for(pycalls.record(chat_id, stream=rs), timeout=8.0)
                             joined_via_pytgcalls = True
                             if muted:
                                 try:
-                                    await pycalls.mute(chat_id)
+                                    await asyncio.wait_for(pycalls.mute(chat_id), timeout=4.0)
                                 except Exception:
                                     pass
                             logger.info(f"🎙️ Connected to Group Voice Chat in group {chat_id} via PyTgCalls (Live Audio Buffer: {audio_stream_path})")
@@ -2853,7 +2888,7 @@ class SuperBanEngine:
                             logger.warning(f"PyTgCalls record note (falling back to play): {e}")
                             try:
                                 ms = MediaStream('', audio_flags=MediaStream.Flags.IGNORE, video_flags=MediaStream.Flags.IGNORE)
-                                await pycalls.play(chat_id, stream=ms)
+                                await asyncio.wait_for(pycalls.play(chat_id, stream=ms), timeout=8.0)
                                 joined_via_pytgcalls = True
                             except Exception as e2:
                                 logger.warning(f"PyTgCalls play fallback note: {e2}")
@@ -2884,12 +2919,12 @@ class SuperBanEngine:
                         }
 
                         params = DataJSON(data=json.dumps(payload))
-                        res = await self.client(phone.JoinGroupCallRequest(
+                        res = await asyncio.wait_for(self.client(phone.JoinGroupCallRequest(
                             call=call_input,
                             join_as=join_as_peer,
                             params=params,
                             muted=muted
-                        ))
+                        )), timeout=8.0)
 
                         if hasattr(res, 'updates'):
                             for u in res.updates:
@@ -2902,7 +2937,10 @@ class SuperBanEngine:
                                     break
 
                         try:
-                            await self.client(phone.CheckGroupCallRequest(call=call_input, sources=[ssrc]))
+                            await asyncio.wait_for(
+                                self.client(phone.CheckGroupCallRequest(call=call_input, sources=[ssrc])),
+                                timeout=5.0
+                            )
                         except Exception as e:
                             logger.debug(f"Initial CheckGroupCall ping: {e}")
 
@@ -2940,6 +2978,12 @@ class SuperBanEngine:
 
             except (PermissionError, ValueError):
                 raise
+            except (asyncio.TimeoutError, TimeoutError) as te:
+                self.vc_connection_state = VCConnectionState.FAILED
+                self.vc_connection_stage = "MTProto Query Timed Out"
+                self.vc_connection_error = str(te) or "Timed out communicating with Telegram Voice Chat servers."
+                logger.error(f"Timed out joining voice call in group: {self.vc_connection_error}")
+                raise TimeoutError(self.vc_connection_error)
             except Exception as e:
                 self.vc_connection_state = VCConnectionState.FAILED
                 self.vc_connection_stage = f"Connection Failed: {e}"
@@ -2961,7 +3005,7 @@ class SuperBanEngine:
         gid = self.active_vc_session.get('group_id')
         if chat_id and self.call_py and self._call_py_started:
             try:
-                await self.call_py.leave_call(chat_id)
+                await asyncio.wait_for(self.call_py.leave_call(chat_id), timeout=5.0)
                 logger.info(f"👋 Disconnected from Group Voice Chat {chat_id} via PyTgCalls.")
             except Exception as e:
                 logger.debug(f"PyTgCalls leave_call note: {e}")
@@ -3012,7 +3056,7 @@ class SuperBanEngine:
         ssrc = self.active_vc_session.get('ssrc')
         try:
             if call_input and ssrc:
-                await self.client(phone.LeaveGroupCallRequest(call=call_input, source=ssrc))
+                await asyncio.wait_for(self.client(phone.LeaveGroupCallRequest(call=call_input, source=ssrc)), timeout=5.0)
         except Exception as e:
             logger.debug(f"Leave group call exception (safe to ignore): {e}")
 
@@ -3033,10 +3077,25 @@ class SuperBanEngine:
     async def get_group_call_info(self, group_entity, auto_join: bool = False) -> Dict[str, Any]:
         """Fetch active voice chat status, configuration, and complete participant profiles with pagination."""
         try:
-            call_input = await self._get_group_call_input(group_entity)
+            call_input = await asyncio.wait_for(self._get_group_call_input(group_entity), timeout=8.5)
             group_id = group_entity.id if hasattr(group_entity, 'id') else group_entity
             is_connected_to_group = self.is_in_voice_call(group_id)
             has_audio = self.has_audio_stream(group_id)
+            in_progress = bool(getattr(self, 'vc_connection_lock', None) and self.vc_connection_lock.locked())
+
+            if not in_progress and self.vc_connection_state in (
+                VCConnectionState.VALIDATING,
+                VCConnectionState.RESOLVING_TARGET,
+                VCConnectionState.CHECKING_GROUP_CALL,
+                VCConnectionState.JOINING,
+                VCConnectionState.INITIALIZING_AUDIO,
+            ):
+                if is_connected_to_group:
+                    self.vc_connection_state = VCConnectionState.CONNECTED
+                    self.vc_connection_stage = "Connected (Ghost Listener Active)"
+                else:
+                    self.vc_connection_state = VCConnectionState.IDLE
+                    self.vc_connection_stage = "Idle"
 
             if not call_input:
                 return {
@@ -3047,6 +3106,7 @@ class SuperBanEngine:
                     "connection_stage": self.vc_connection_stage,
                     "connection_id": self.vc_connection_id,
                     "connection_error": self.vc_connection_error,
+                    "connection_in_progress": in_progress,
                     "active_group_id": self.vc_target_group_id,
                     "is_connected_to_this_group": is_connected_to_group,
                     "audio_stream_available": has_audio,
@@ -3056,23 +3116,32 @@ class SuperBanEngine:
 
             is_connected = is_connected_to_group
 
-            # Auto-join if requested and not currently connected
+            # Auto-join if requested and not currently connected (with lock & cooldown guard)
             if auto_join and not is_connected:
-                try:
-                    await self.join_voice_call(group_entity, muted=True)
-                    is_connected = True
-                except Exception as e:
-                    logger.warning(f"Auto-join to voice call failed: {e}")
+                if not in_progress and (time.time() - getattr(self, '_vc_last_auto_join_attempt', 0)) > 10.0:
+                    self._vc_last_auto_join_attempt = time.time()
+                    try:
+                        await self.join_voice_call(group_entity, muted=True)
+                        is_connected = True
+                    except Exception as e:
+                        logger.warning(f"Auto-join to voice call failed: {e}")
 
-            # Discover protected group admins and creators with authoritative role mapping
-            roles_map = await self.get_group_roles_map(group_entity)
+            # Discover protected group admins and creators with bounded timeout & cache fallback
+            roles_map: Dict[int, Dict[str, Any]] = {}
+            try:
+                roles_map = await asyncio.wait_for(self.get_group_roles_map(group_entity), timeout=6.0)
+            except Exception as role_err:
+                logger.debug(f"Role map lookup note in VC info: {role_err}")
+                cached_entry = getattr(self, '_group_roles_cache', {}).get(getattr(group_entity, 'id', str(group_entity)))
+                if cached_entry:
+                    roles_map = cached_entry.get('roles', {})
             admin_set = set(roles_map.keys())
 
             # Discover current user ID for reliable self-detection
             me_id = None
             try:
                 if not hasattr(self, '_me_id') or not self._me_id:
-                    me = await self.client.get_me()
+                    me = await asyncio.wait_for(self.client.get_me(), timeout=4.0)
                     if me:
                         self._me_id = me.id
                 me_id = getattr(self, '_me_id', None)
@@ -3080,7 +3149,7 @@ class SuperBanEngine:
                 pass
 
             # Retrieve call details
-            res = await self.client(phone.GetGroupCallRequest(call=call_input, limit=100))
+            res = await asyncio.wait_for(self.client(phone.GetGroupCallRequest(call=call_input, limit=100)), timeout=6.0)
             call = res.call
 
             if isinstance(call, GroupCallDiscarded) or not isinstance(call, GroupCall):
@@ -3092,6 +3161,7 @@ class SuperBanEngine:
                     "connection_stage": self.vc_connection_stage,
                     "connection_id": self.vc_connection_id,
                     "connection_error": self.vc_connection_error,
+                    "connection_in_progress": bool(getattr(self, 'vc_connection_lock', None) and self.vc_connection_lock.locked()),
                     "active_group_id": self.vc_target_group_id,
                     "is_connected_to_this_group": False,
                     "audio_stream_available": False,
@@ -3111,9 +3181,9 @@ class SuperBanEngine:
             while offset and len(all_participants) < (call.participants_count or 1000) and pages < max_pages:
                 pages += 1
                 try:
-                    p_res = await self.client(phone.GetGroupParticipantsRequest(
+                    p_res = await asyncio.wait_for(self.client(phone.GetGroupParticipantsRequest(
                         call=call_input, ids=[], sources=[], offset=offset, limit=100
-                    ))
+                    )), timeout=4.0)
                     for u in p_res.users:
                         user_dict[u.id] = u
                     for c in getattr(p_res, 'chats', []):
@@ -3249,6 +3319,7 @@ class SuperBanEngine:
 
             is_connected_to_group = self.is_in_voice_call(group_id)
             has_audio = self.has_audio_stream(group_id)
+            in_progress = bool(getattr(self, 'vc_connection_lock', None) and self.vc_connection_lock.locked())
 
             return {
                 "has_call": True,
@@ -3258,6 +3329,7 @@ class SuperBanEngine:
                 "connection_stage": self.vc_connection_stage,
                 "connection_id": self.vc_connection_id,
                 "connection_error": self.vc_connection_error,
+                "connection_in_progress": in_progress,
                 "active_group_id": self.vc_target_group_id,
                 "is_connected_to_this_group": is_connected_to_group,
                 "audio_stream_available": has_audio,
@@ -3285,6 +3357,7 @@ class SuperBanEngine:
                 "connection_stage": self.vc_connection_stage,
                 "connection_id": self.vc_connection_id,
                 "connection_error": str(e),
+                "connection_in_progress": bool(getattr(self, 'vc_connection_lock', None) and self.vc_connection_lock.locked()),
                 "active_group_id": self.vc_target_group_id,
                 "is_connected_to_this_group": False,
                 "audio_stream_available": False,
