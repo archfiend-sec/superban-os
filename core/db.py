@@ -737,7 +737,7 @@ class DatabaseManager:
                     error_info = 'Server restarted during processing (Resume available from cursor)',
                     completed_at = ?,
                     updated_at = ?
-                WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED', 'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')
+                WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED', 'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'WAITING_FOR_TELEGRAM', 'RETRYING_CONNECTION', 'DATABASE_RETRY', 'RECOVERING_JOB', 'STOPPING')
             ''', (now_iso, now_iso))
             self.cursor.execute('''
                 UPDATE recon_schedule_executions
@@ -1475,15 +1475,28 @@ class DatabaseManager:
                     await self._ensure_ready()
                     inserted_count = await self.pg.bulk_insert_intercepted_messages(val_tuples)
                 else:
-                    inserted_count = await self._db_executemany(
-                        '''INSERT OR IGNORE INTO intercepted_messages
-                        (group_id, group_title, message_id, user_id, full_name, username, text, media_type,
-                         media_path, file_name, file_size, file_hash, date_sent, event_type, ingestion_timestamp,
-                         processing_status, processing_result, reply_to_msg_id, raw_metadata)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                        val_tuples,
-                        commit=False,
-                    )
+                    last_sqlite_err: Optional[Exception] = None
+                    for attempt in range(5):
+                        try:
+                            inserted_count = await self._db_executemany(
+                                '''INSERT OR IGNORE INTO intercepted_messages
+                                (group_id, group_title, message_id, user_id, full_name, username, text, media_type,
+                                 media_path, file_name, file_size, file_hash, date_sent, event_type, ingestion_timestamp,
+                                 processing_status, processing_result, reply_to_msg_id, raw_metadata)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                                val_tuples,
+                                commit=False,
+                            )
+                            last_sqlite_err = None
+                            break
+                        except sqlite3.OperationalError as op_err:
+                            last_sqlite_err = op_err
+                            if ("locked" in str(op_err).lower() or "busy" in str(op_err).lower()) and attempt < 4:
+                                await asyncio.sleep(0.05 * (2 ** attempt))
+                                continue
+                            raise
+                    if last_sqlite_err is not None:
+                        raise last_sqlite_err
 
                 # Update checkpoints per group using actual persisted count when single-group batch
                 single_gid = len(group_stats) == 1
@@ -1518,8 +1531,14 @@ class DatabaseManager:
                 if self.backend == "sqlite" and self.conn is not None:
                     self.conn.commit()
             except Exception as e:
+                if self.backend == "sqlite" and self.conn is not None:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
                 self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
                 logger.error(f"batch_save_intercepted_messages error: {e}")
+                raise
         return inserted_count
 
     async def resolve_coverage_gap(self, group_id: int, start_id: int, end_id: int):
@@ -4001,7 +4020,11 @@ class DatabaseManager:
             if status in ("COMPLETED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED"):
                 fields.append("completed_at = ?")
                 params.append(now_iso)
-            elif status in ("VALIDATING", "QUEUED", "CONNECTING", "PROCESSING", "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"):
+            elif status in (
+                "VALIDATING", "QUEUED", "CONNECTING", "PROCESSING", "STARTING", "RUNNING",
+                "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING",
+                "WAITING_FOR_TELEGRAM", "RETRYING_CONNECTION", "DATABASE_RETRY", "RECOVERING_JOB"
+            ):
                 fields.append("completed_at = NULL")
         if phase is not None:
             fields.append("phase = ?")
@@ -4109,7 +4132,9 @@ class DatabaseManager:
                     FROM scan_jobs
                     WHERE target_id IN (?, ?)
                       AND status IN ('VALIDATING', 'QUEUED', 'CONNECTING', 'PROCESSING',
-                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')
+                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING',
+                                     'RETRYING', 'WAITING_FOR_TELEGRAM', 'RETRYING_CONNECTION',
+                                     'DATABASE_RETRY', 'RECOVERING_JOB', 'STOPPING')
                     ORDER BY updated_at DESC LIMIT 1''',
                     (norm_gid, abs_gid),
                 )
@@ -4208,7 +4233,9 @@ class DatabaseManager:
                         completed_at = ?,
                         updated_at = ?
                     WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED',
-                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')''',
+                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING',
+                                     'RETRYING', 'WAITING_FOR_TELEGRAM', 'RETRYING_CONNECTION',
+                                     'DATABASE_RETRY', 'RECOVERING_JOB', 'STOPPING')''',
                     (now_iso, now_iso),
                 )
                 if recovered > 0:
@@ -4232,7 +4259,9 @@ class DatabaseManager:
                         completed_at = ?,
                         updated_at = ?
                     WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED',
-                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')''',
+                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING',
+                                     'RETRYING', 'WAITING_FOR_TELEGRAM', 'RETRYING_CONNECTION',
+                                     'DATABASE_RETRY', 'RECOVERING_JOB', 'STOPPING')''',
                     (now_iso, now_iso),
                 )
                 await self._db_execute(
@@ -4648,6 +4677,86 @@ class DatabaseManager:
             except Exception as e:
                 logger.debug(f"get_reply_sender_map_for_ids note: {e}")
         return out
+
+    async def get_committed_group_msg_bounds(
+        self,
+        group_id: int,
+        min_msg_id: int = 0,
+        max_msg_id: int = 0,
+    ) -> Tuple[int, int, int]:
+        """Return (row_count, min_message_id, max_message_id) actually committed for a group."""
+        async with self.lock:
+            try:
+                active_vars = await self._resolve_active_group_variants(group_id)
+                if not active_vars:
+                    return (0, 0, 0)
+                total_cnt = 0
+                global_min = 0
+                global_max = 0
+                for v in active_vars:
+                    conds = ["group_id = ?"]
+                    params: List[Any] = [v]
+                    if min_msg_id and int(min_msg_id) > 0:
+                        conds.append("message_id >= ?")
+                        params.append(int(min_msg_id))
+                    if max_msg_id and int(max_msg_id) > 0:
+                        conds.append("message_id <= ?")
+                        params.append(int(max_msg_id))
+                    row = await self._db_fetchone(
+                        f"SELECT COUNT(*), MIN(message_id), MAX(message_id) FROM intercepted_messages WHERE {' AND '.join(conds)}",
+                        tuple(params),
+                    )
+                    if row:
+                        cnt = int(row[0] or 0)
+                        mn = int(row[1] or 0)
+                        mx = int(row[2] or 0)
+                        total_cnt += cnt
+                        if mn > 0:
+                            global_min = mn if global_min == 0 else min(global_min, mn)
+                        if mx > global_max:
+                            global_max = mx
+                return (total_cnt, global_min, global_max)
+            except Exception as e:
+                logger.debug(f"get_committed_group_msg_bounds note: {e}")
+                return (0, 0, 0)
+
+    async def get_interrupted_resumable_jobs(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """Find interrupted auto-resumable scan jobs after a process restart so backend can recover them safely."""
+        clamped = max(1, min(int(limit), 50))
+        async with self.lock:
+            try:
+                rows = await self._db_fetchall(
+                    f'''SELECT {self._SCAN_JOB_SELECT_COLS}
+                        FROM scan_jobs
+                        WHERE (
+                            (
+                                status = 'FAILED'
+                                AND COALESCE(phase, '') != 'PERMISSION_DENIED'
+                                AND COALESCE(error_info, '') NOT LIKE '%authentication/session invalid%'
+                                AND (
+                                      error_info LIKE 'Server restarted during processing%'
+                                   OR error_info LIKE 'Worker stopped%'
+                                   OR error_info LIKE 'Scan worker%'
+                                )
+                            )
+                            OR (
+                                status = 'PAUSED'
+                                AND (
+                                      error_info LIKE 'Paused during server shutdown%'
+                                   OR cancellation_status LIKE 'Paused during server shutdown%'
+                                )
+                            )
+                          )
+                          AND recovery_info LIKE '%"auto_resume": true%'
+                          AND (COALESCE(cursor_offset_id, 0) > 0 OR COALESCE(persisted_count, 0) > 0)
+                        ORDER BY updated_at DESC
+                        LIMIT ?''',
+                    (clamped,),
+                )
+                return [self._row_to_scan_job(r) for r in rows]
+            except Exception as e:
+                logger.debug(f"get_interrupted_resumable_jobs note: {e}")
+                return []
 
     async def get_sentinel_db_counts(self) -> Tuple[int, int, int]:
         """Return (total_intercepted, total_ghosts, active_operator_count) across SQLite & PostgreSQL."""

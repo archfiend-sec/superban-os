@@ -219,12 +219,20 @@ class ReconScheduler:
             is_scan_active = True
         elif hasattr(self.engine, "active_deep_scans"):
             scan_obj = self.engine.active_deep_scans.get(norm_gid) or self.engine.active_deep_scans.get(abs_gid)
-            if scan_obj and scan_obj.get("status") in ("VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"):
+            if scan_obj and scan_obj.get("status") in (
+                "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING",
+                "ANALYSING", "VERIFYING", "RETRYING",
+                "WAITING_FOR_TELEGRAM", "RETRYING_CONNECTION", "DATABASE_RETRY", "RECOVERING_JOB",
+            ):
                 is_scan_active = True
 
         if not is_scan_active and self.db and hasattr(self.db, "get_active_scan_job_for_target"):
             db_active = await self.db.get_active_scan_job_for_target(group_id)
-            if db_active and db_active.get("status") in ("VALIDATING", "QUEUED", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"):
+            if db_active and db_active.get("status") in (
+                "VALIDATING", "QUEUED", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING",
+                "ANALYSING", "VERIFYING", "RETRYING",
+                "WAITING_FOR_TELEGRAM", "RETRYING_CONNECTION", "DATABASE_RETRY", "RECOVERING_JOB",
+            ):
                 is_scan_active = True
 
         if is_scan_active:
@@ -376,23 +384,26 @@ class ReconScheduler:
         completion_time_iso = end_time_dt.isoformat()
 
         scanned = (
-            summary.get("scanned")
+            summary.get("persisted_count")
+            or summary.get("scanned")
             or summary.get("messages_scanned")
             or summary.get("total_scanned")
             or summary.get("processed_count")
             or 0
         )
+        retrieved = summary.get("retrieved_count") or scanned
         unique_members = summary.get("unique_members") or 0
+        raw_sum_status = str(summary.get("status") or "").upper()
 
-        # Determine final status
+        # Determine truthful final status from execution & summary
         if error_msg and scanned == 0:
             final_status = "FAILED"
+        elif raw_sum_status in ("FAILED", "PAUSED", "PARTIALLY_COMPLETED", "CANCELLED"):
+            final_status = raw_sum_status
         elif error_msg and scanned > 0:
             final_status = "PARTIALLY_COMPLETED"
         elif scanned > 0 and scanned < target_limit and summary.get("error"):
             final_status = "PARTIALLY_COMPLETED"
-        elif summary.get("status") == "CANCELLED":
-            final_status = "CANCELLED"
         else:
             final_status = "COMPLETED"
 
@@ -401,10 +412,10 @@ class ReconScheduler:
             await self.db.update_recon_schedule_execution(
                 execution_id=execution_id,
                 final_status=final_status,
-                messages_fetched=scanned,
+                messages_fetched=retrieved,
                 messages_processed=scanned,
                 unique_members_profiled=unique_members,
-                failed_messages=1 if error_msg else 0,
+                failed_messages=int(summary.get("failed_count") or (1 if error_msg else 0)),
                 execution_duration_sec=duration_sec,
                 error_details=error_msg or summary.get("error"),
                 job_id=job_id,

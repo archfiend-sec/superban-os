@@ -8182,14 +8182,19 @@ body.theme-light input[type="checkbox"]:checked {
             <span id="deep-scan-members-label" style="color: var(--op-green);">0 unique members profiled</span>
           </div>
           <div id="deep-scan-stage-metrics" style="display: flex; gap: 12px; flex-wrap: wrap; margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.06); font-size: 9.5px; font-family: var(--font-mono); color: var(--muted);">
+            <span>Group: <b id="ds-m-group" style="color: var(--bone);">—</b></span>
+            <span>Batch: <b id="ds-m-batch" style="color: var(--bone);">#0</b></span>
             <span>Retrieved: <b id="ds-m-retrieved" style="color: var(--bone);">0</b></span>
             <span>Persisted: <b id="ds-m-persisted" style="color: #34d399;">0</b></span>
             <span>Analysed: <b id="ds-m-analysed" style="color: #38bdf8;">0</b></span>
             <span>Pending: <b id="ds-m-pending" style="color: #fbbf24;">0</b></span>
             <span>Failed/Skip: <b id="ds-m-failed" style="color: #f87171;">0</b></span>
             <span>Cursor: <b id="ds-m-cursor" style="color: var(--bone);">#0</b></span>
+            <span>Last Checkpoint: <b id="ds-m-checkpoint" style="color: #34d399;">None</b></span>
+            <span>Last Processed: <b id="ds-m-lasttime" style="color: var(--bone);">—</b></span>
             <span>History Target: <b id="ds-m-avail" style="color: var(--bone);">Unknown</b></span>
           </div>
+          <div id="deep-scan-retry-banner" style="display: none; margin-top: 7px; padding: 6px 10px; border-radius: var(--radius-control, 10px); background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fbbf24; font-size: 10px; font-family: var(--font-mono); word-break: break-word;"></div>
         </div>
 
         <!-- AUTOMATED RECONNAISSANCE: DAILY 100K REPUTATION SCANNER -->
@@ -18396,15 +18401,24 @@ body.theme-light input[type="checkbox"]:checked {
   let currentScanState = 'IDLE';
   let currentScanActiveJobId = null;
   let currentScanActiveTargetLimit = 100000;
+  let currentScanResumable = false;
   let scanCompletedResetTimer = null;
   let deepScanPollInterval = null;
   let isDeepScanStarting = false;
+
+  function isActiveScanState(unifiedState) {
+    return ['STARTING', 'RUNNING', 'WAITING_FOR_TELEGRAM', 'RETRYING_CONNECTION', 'DATABASE_RETRY', 'RECOVERING_JOB'].includes(unifiedState);
+  }
 
   function mapBackendStatusToUnifiedScanState(status) {
     if (!status) return 'IDLE';
     const s = String(status).toUpperCase();
     if (['STARTING', 'INITIALIZING'].includes(s)) return 'STARTING';
-    if (['RUNNING', 'PROCESSING', 'CONNECTING', 'VALIDATING', 'QUEUED', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING'].includes(s)) return 'RUNNING';
+    if (s === 'WAITING_FOR_TELEGRAM') return 'WAITING_FOR_TELEGRAM';
+    if (['RETRYING_CONNECTION', 'RETRYING'].includes(s)) return 'RETRYING_CONNECTION';
+    if (s === 'DATABASE_RETRY') return 'DATABASE_RETRY';
+    if (s === 'RECOVERING_JOB') return 'RECOVERING_JOB';
+    if (['RUNNING', 'PROCESSING', 'CONNECTING', 'VALIDATING', 'QUEUED', 'RETRIEVING', 'ANALYSING', 'VERIFYING'].includes(s)) return 'RUNNING';
     if (['PAUSED', 'PAUSE'].includes(s)) return 'PAUSED';
     if (['PARTIALLY_COMPLETED'].includes(s)) return 'PARTIAL';
     if (['STOPPING', 'CANCELING', 'ABORTING'].includes(s)) return 'STOPPING';
@@ -18432,6 +18446,7 @@ body.theme-light input[type="checkbox"]:checked {
     const panel = document.getElementById('deep-scan-progress-panel');
     const titleEl = document.getElementById('deep-scan-status-title');
     const phaseBadge = document.getElementById('deep-scan-phase-badge');
+    const retryBanner = document.getElementById('deep-scan-retry-banner');
     const spinner = document.getElementById('deep-scan-spinner');
     const pauseBtn = document.getElementById('btn-pause-deep-scan');
     const resumeBtn = document.getElementById('btn-resume-deep-scan');
@@ -18445,22 +18460,58 @@ body.theme-light input[type="checkbox"]:checked {
       (total > 0 ? Math.round((scanned / total) * 1000) / 10 : 0);
     const clampedPct = Math.min(100, Math.max(0, pct));
     const formattedPct = clampedPct.toFixed(clampedPct % 1 === 0 ? 0 : 1);
-    const isResumable = Boolean(data.resumable || (Number(data.cursor_offset_id || 0) > 0 && ['PAUSED', 'PARTIAL', 'FAILED'].includes(unifiedState)));
-    if (phaseBadge && (data.phase || data.status)) {
-      phaseBadge.innerText = String(data.phase || data.status).toUpperCase();
+    const isResumable = Boolean(
+      data.resumable ||
+      ((Number(data.cursor_offset_id || 0) > 0 || Number(data.persisted_count || 0) > 0) && ['PAUSED', 'PARTIAL', 'FAILED'].includes(unifiedState))
+    );
+    currentScanResumable = isResumable;
+    const activeLike = isActiveScanState(unifiedState);
+    if (phaseBadge) {
+      const badgeLabelMap = {
+        WAITING_FOR_TELEGRAM: 'WAITING FOR TELEGRAM',
+        RETRYING_CONNECTION: 'RETRYING CONNECTION',
+        DATABASE_RETRY: 'DATABASE RETRY',
+        RECOVERING_JOB: 'RECOVERING JOB',
+      };
+      const rawPhase = badgeLabelMap[unifiedState] || String(data.phase || data.status || unifiedState).replace(/_/g, ' ').toUpperCase();
+      phaseBadge.innerText = rawPhase;
+      if (['WAITING_FOR_TELEGRAM', 'RETRYING_CONNECTION', 'DATABASE_RETRY'].includes(unifiedState)) {
+        phaseBadge.style.background = 'rgba(245, 158, 11, 0.16)';
+        phaseBadge.style.color = '#fbbf24';
+        phaseBadge.style.borderColor = 'rgba(245, 158, 11, 0.4)';
+      } else if (unifiedState === 'FAILED') {
+        phaseBadge.style.background = 'rgba(239, 68, 68, 0.16)';
+        phaseBadge.style.color = '#f87171';
+        phaseBadge.style.borderColor = 'rgba(239, 68, 68, 0.4)';
+      } else {
+        phaseBadge.style.background = 'rgba(56, 189, 248, 0.14)';
+        phaseBadge.style.color = '#38bdf8';
+        phaseBadge.style.borderColor = 'rgba(56, 189, 248, 0.35)';
+      }
+    }
+    if (retryBanner) {
+      const errText = data.error ? String(data.error).trim() : '';
+      const showReason = Boolean(errText && ['WAITING_FOR_TELEGRAM', 'RETRYING_CONNECTION', 'DATABASE_RETRY', 'RECOVERING_JOB', 'FAILED', 'PARTIAL', 'PAUSED'].includes(unifiedState));
+      retryBanner.style.display = showReason ? 'block' : 'none';
+      if (showReason) {
+        retryBanner.innerText = (unifiedState === 'FAILED' ? '⚠️ Failure Reason: ' : 'ℹ️ Recovery / Retry Status: ') + errText;
+        retryBanner.style.color = unifiedState === 'FAILED' ? '#fca5a5' : '#fbbf24';
+        retryBanner.style.background = unifiedState === 'FAILED' ? 'rgba(239, 68, 68, 0.12)' : 'rgba(245, 158, 11, 0.12)';
+        retryBanner.style.borderColor = unifiedState === 'FAILED' ? 'rgba(239, 68, 68, 0.35)' : 'rgba(245, 158, 11, 0.35)';
+      }
     }
     if (spinner) {
-      spinner.style.display = (unifiedState === 'STARTING' || unifiedState === 'RUNNING') ? 'inline-block' : 'none';
+      spinner.style.display = activeLike ? 'inline-block' : 'none';
     }
     if (pauseBtn) {
-      pauseBtn.style.display = unifiedState === 'RUNNING' ? 'inline-flex' : 'none';
-      pauseBtn.disabled = unifiedState !== 'RUNNING';
+      pauseBtn.style.display = (activeLike && unifiedState !== 'STARTING') ? 'inline-flex' : 'none';
+      pauseBtn.disabled = !activeLike || unifiedState === 'STARTING';
     }
     if (resumeBtn) {
-      resumeBtn.style.display = (isResumable && unifiedState !== 'RUNNING' && unifiedState !== 'STARTING') ? 'inline-flex' : 'none';
+      resumeBtn.style.display = (isResumable && !activeLike) ? 'inline-flex' : 'none';
     }
     if (scopeSel) {
-      scopeSel.disabled = (unifiedState === 'STARTING' || unifiedState === 'RUNNING' || unifiedState === 'STOPPING');
+      scopeSel.disabled = (activeLike || unifiedState === 'STOPPING');
     }
 
     switch (unifiedState) {
@@ -18516,16 +18567,38 @@ body.theme-light input[type="checkbox"]:checked {
         if (abortBtn) abortBtn.disabled = false;
         break;
 
-      case 'RUNNING':
+      case 'WAITING_FOR_TELEGRAM':
+      case 'RETRYING_CONNECTION':
+      case 'DATABASE_RETRY':
+      case 'RECOVERING_JOB':
+      case 'RUNNING': {
+        const stateTitleMap = {
+          WAITING_FOR_TELEGRAM: 'WAITING FOR TELEGRAM (RATE LIMIT / DC)',
+          RETRYING_CONNECTION: 'RETRYING TELEGRAM CONNECTION...',
+          DATABASE_RETRY: 'DATABASE RETRY IN PROGRESS...',
+          RECOVERING_JOB: 'RECOVERING JOB FROM CHECKPOINT...',
+          RUNNING: 'DEEP REPUTATION SCAN IN PROGRESS',
+        };
+        const btnTextMap = {
+          WAITING_FOR_TELEGRAM: `⏳ WAITING TG (${formattedPct}%)`,
+          RETRYING_CONNECTION: `🔄 RETRYING TG (${formattedPct}%)`,
+          DATABASE_RETRY: `🗄️ DB RETRY (${formattedPct}%)`,
+          RECOVERING_JOB: `♻️ RECOVERING (${formattedPct}%)`,
+          RUNNING: `SCAN IN PROGRESS (${formattedPct}%)`,
+        };
         if (btn100k) {
           btn100k.disabled = true;
           btn100k.setAttribute('aria-busy', 'true');
           btn100k.classList.add('btn-locked-busy');
-          btn100k.innerHTML = `<span class="loading-spin" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:6px;"></span> SCAN IN PROGRESS (${formattedPct}%)`;
-          btn100k.style.background = 'linear-gradient(135deg, #0284c7, #0ea5e9)';
-          btn100k.style.borderColor = '#38bdf8';
-          btn100k.style.boxShadow = '0 0 16px rgba(14, 165, 233, 0.45)';
-          btn100k.title = `Deep scan active: ${scanned.toLocaleString()} / ${total.toLocaleString()} (${formattedPct}%)`;
+          btn100k.innerHTML = `<span class="loading-spin" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:6px;"></span> ${btnTextMap[unifiedState]}`;
+          btn100k.style.background = unifiedState === 'RUNNING'
+            ? 'linear-gradient(135deg, #0284c7, #0ea5e9)'
+            : 'linear-gradient(135deg, #b45309, #d97706)';
+          btn100k.style.borderColor = unifiedState === 'RUNNING' ? '#38bdf8' : '#fbbf24';
+          btn100k.style.boxShadow = unifiedState === 'RUNNING'
+            ? '0 0 16px rgba(14, 165, 233, 0.45)'
+            : '0 0 14px rgba(245, 158, 11, 0.35)';
+          btn100k.title = `${stateTitleMap[unifiedState]}: ${scanned.toLocaleString()} / ${total.toLocaleString()} (${formattedPct}%)`;
         }
         if (btn10k) {
           btn10k.disabled = true;
@@ -18535,12 +18608,13 @@ body.theme-light input[type="checkbox"]:checked {
         }
         placeholders.forEach(p => {
           p.disabled = true;
-          p.innerHTML = `<span class="loading-spin" style="width:11px;height:11px;display:inline-block;vertical-align:middle;margin-right:5px;"></span> Scan In Progress (${formattedPct}%)`;
+          p.innerHTML = `<span class="loading-spin" style="width:11px;height:11px;display:inline-block;vertical-align:middle;margin-right:5px;"></span> ${btnTextMap[unifiedState]}`;
         });
         if (panel) panel.style.display = 'block';
-        if (titleEl) titleEl.innerText = 'DEEP REPUTATION SCAN IN PROGRESS';
+        if (titleEl) titleEl.innerText = stateTitleMap[unifiedState];
         if (abortBtn) abortBtn.disabled = false;
         break;
+      }
 
       case 'PAUSED':
         if (btn100k) {
@@ -18631,11 +18705,13 @@ body.theme-light input[type="checkbox"]:checked {
           btn100k.disabled = false;
           btn100k.removeAttribute('aria-busy');
           btn100k.classList.remove('btn-locked-busy');
-          btn100k.innerHTML = '⚠️ RETRY SCAN';
+          btn100k.innerHTML = isResumable ? '▶️ RESUME INTERRUPTED SCAN' : '⚠️ RETRY SCAN';
           btn100k.style.background = 'linear-gradient(135deg, #b91c1c, #ef4444)';
           btn100k.style.borderColor = '#f87171';
           btn100k.style.boxShadow = '0 0 14px rgba(239, 68, 68, 0.4)';
-          btn100k.title = 'Scan encountered an error. Click to retry.';
+          btn100k.title = isResumable
+            ? 'Worker interrupted — click to resume safely from last verified checkpoint without duplicates.'
+            : 'Scan encountered an error. Click to retry.';
         }
         if (btn10k) {
           btn10k.disabled = false;
@@ -18645,10 +18721,12 @@ body.theme-light input[type="checkbox"]:checked {
         }
         placeholders.forEach(p => {
           p.disabled = false;
-          p.innerHTML = '⚠️ Retry Scan';
+          p.innerHTML = isResumable ? '▶️ Resume Scan' : '⚠️ Retry Scan';
         });
         if (panel) panel.style.display = 'block';
-        if (titleEl) titleEl.innerText = 'SCAN FAILED';
+        if (titleEl) titleEl.innerText = data.worker_alive === false
+          ? 'SCAN INTERRUPTED — WORKER STOPPED (RESUME READY)'
+          : 'SCAN FAILED';
         break;
     }
 
@@ -18668,7 +18746,7 @@ body.theme-light input[type="checkbox"]:checked {
       if (!data) return;
 
       const unified = mapBackendStatusToUnifiedScanState(data.status);
-      if (unified === 'RUNNING') {
+      if (isActiveScanState(unified)) {
         handleDeepScanProgress(data);
         startDeepScanPolling(gid);
       } else if (unified === 'PAUSED' || unified === 'PARTIAL') {
@@ -18676,18 +18754,18 @@ body.theme-light input[type="checkbox"]:checked {
       } else if (unified === 'STOPPING') {
         updateScanButtonsState('STOPPING', data);
         startDeepScanPolling(gid);
-      } else if (unified === 'COMPLETED' && currentScanState === 'RUNNING') {
+      } else if (unified === 'COMPLETED' && (isActiveScanState(currentScanState) || currentScanState === 'STOPPING')) {
         handleDeepScanComplete(data);
       } else if (unified === 'FAILED') {
-        if (currentScanState === 'RUNNING') {
+        if (isActiveScanState(currentScanState)) {
           handleDeepScanError(data);
-        } else if (data.resumable) {
+        } else if (data.resumable || Number(data.cursor_offset_id || 0) > 0 || Number(data.persisted_count || 0) > 0) {
           handleDeepScanProgress(data);
           updateScanButtonsState('FAILED', data);
         } else if (currentScanState !== 'STARTING') {
           updateScanButtonsState('IDLE', { hide_panel: true });
         }
-      } else if (currentScanState !== 'STARTING' && currentScanState !== 'RUNNING') {
+      } else if (!isActiveScanState(currentScanState)) {
         updateScanButtonsState('IDLE', { hide_panel: true });
       }
     } catch (e) {
@@ -18708,7 +18786,7 @@ body.theme-light input[type="checkbox"]:checked {
         if (!res.ok) return;
         const data = await res.json();
         const unified = mapBackendStatusToUnifiedScanState(data.status);
-        if (unified === 'RUNNING') {
+        if (isActiveScanState(unified)) {
           handleDeepScanProgress(data);
         } else if (unified === 'PAUSED' || unified === 'PARTIAL') {
           clearInterval(deepScanPollInterval);
@@ -18723,6 +18801,7 @@ body.theme-light input[type="checkbox"]:checked {
         } else if (unified === 'FAILED') {
           clearInterval(deepScanPollInterval);
           deepScanPollInterval = null;
+          handleDeepScanProgress(data);
           handleDeepScanError(data);
         } else if (data.status === 'CANCELLED' || data.status === 'IDLE') {
           clearInterval(deepScanPollInterval);
@@ -18741,14 +18820,14 @@ body.theme-light input[type="checkbox"]:checked {
       deepScanPollInterval = null;
     }
     updateScanButtonsState('FAILED', data);
-    showToast("⚠️ Deep scan error: " + (data && data.error ? data.error : "Failed to complete scan"), "error");
+    showToast("⚠️ Deep scan error: " + (data && data.error ? data.error : "Worker stopped or failed to complete scan"), "error");
   }
 
   async function start100kScan(explicitLimit = null) {
-    if (currentScanState === 'PAUSED' && explicitLimit === null) {
+    if (['PAUSED', 'PARTIAL', 'FAILED'].includes(currentScanState) && currentScanResumable && (explicitLimit === null || explicitLimit === undefined)) {
       return resumeDeepScan();
     }
-    if (isDeepScanStarting || currentScanState === 'RUNNING' || currentScanState === 'STARTING' || currentScanState === 'STOPPING') {
+    if (isDeepScanStarting || isActiveScanState(currentScanState) || currentScanState === 'STOPPING') {
       showToast("A deep reputation scan is already active.", "info");
       return;
     }
@@ -18831,7 +18910,7 @@ body.theme-light input[type="checkbox"]:checked {
   }
 
   async function resumeDeepScan() {
-    if (isDeepScanStarting || currentScanState === 'RUNNING' || currentScanState === 'STARTING') return;
+    if (isDeepScanStarting || isActiveScanState(currentScanState)) return;
     const gid = getActiveGroupId();
     if (!gid) {
       showToast("Select a target group first", "error");
@@ -18852,6 +18931,12 @@ body.theme-light input[type="checkbox"]:checked {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Resume failed");
+      if (data.status === 'already_running') {
+        showToast("Scan is already running — synced telemetry.", "info");
+        updateScanButtonsState('RUNNING', data);
+        startDeepScanPolling(gid);
+        return;
+      }
       if (data.job_id) currentScanActiveJobId = data.job_id;
       showToast(`▶️ Resuming scan from cursor #${Number(data.cursor_offset_id || 0).toLocaleString()}...`, "success");
       updateScanButtonsState('RUNNING', data);
@@ -18983,11 +19068,24 @@ body.theme-light input[type="checkbox"]:checked {
 
     const countLbl = document.getElementById('deep-scan-counts-label');
     if (countLbl) {
+      const statusUpper = String(data.status || '').toUpperCase();
       const phaseUpper = String(data.phase || data.status || '').toUpperCase();
-      if (data.status === 'VALIDATING') {
+      if (statusUpper === 'VALIDATING') {
         countLbl.innerText = 'Validating channel permissions & MTProto entity...';
-      } else if (data.status === 'CONNECTING') {
+      } else if (statusUpper === 'CONNECTING') {
         countLbl.innerText = 'Connecting to Telegram cluster & probing total history...';
+      } else if (statusUpper === 'WAITING_FOR_TELEGRAM') {
+        countLbl.innerText = `Waiting for Telegram FloodWait (${data.sleep ? data.sleep + 's' : 'rate limit'}) — cursor #${Number(data.cursor_offset_id || 0).toLocaleString()} preserved`;
+      } else if (statusUpper === 'RETRYING_CONNECTION') {
+        countLbl.innerText = `Reconnecting Telegram MTProto session — checkpoint cursor #${Number(data.cursor_offset_id || 0).toLocaleString()} safe`;
+      } else if (statusUpper === 'DATABASE_RETRY') {
+        countLbl.innerText = `Database retry — holding uncommitted batch safely in memory (cursor #${Number(data.cursor_offset_id || 0).toLocaleString()})`;
+      } else if (statusUpper === 'RECOVERING_JOB') {
+        countLbl.innerText = `Recovering interrupted scan from verified DB checkpoint #${Number(data.cursor_offset_id || 0).toLocaleString()}...`;
+      } else if (statusUpper === 'PAUSED') {
+        countLbl.innerText = `Paused cleanly at committed cursor #${Number(data.cursor_offset_id || 0).toLocaleString()} (${Number(data.persisted_count ?? scanned).toLocaleString()} persisted)`;
+      } else if (statusUpper === 'FAILED') {
+        countLbl.innerText = `Scan interrupted at cursor #${Number(data.cursor_offset_id || 0).toLocaleString()} (${Number(data.persisted_count ?? scanned).toLocaleString()} messages safely persisted)`;
       } else if (phaseUpper === 'ANALYSING' || phaseUpper === 'AGGREGATING') {
         const ana = Number(data.analysed_count || 0);
         const per = Number(data.persisted_count || scanned || 0);
@@ -19002,19 +19100,45 @@ body.theme-light input[type="checkbox"]:checked {
       }
     }
 
+    const gEl = document.getElementById('ds-m-group');
+    const bEl = document.getElementById('ds-m-batch');
     const rEl = document.getElementById('ds-m-retrieved');
     const pEl = document.getElementById('ds-m-persisted');
     const aEl = document.getElementById('ds-m-analysed');
     const pendEl = document.getElementById('ds-m-pending');
     const fEl = document.getElementById('ds-m-failed');
     const cEl = document.getElementById('ds-m-cursor');
+    const ckEl = document.getElementById('ds-m-checkpoint');
+    const ltEl = document.getElementById('ds-m-lasttime');
     const avEl = document.getElementById('ds-m-avail');
+    if (gEl) gEl.innerText = data.group_title || (data.group_id ? `Group ${data.group_id}` : '—');
+    if (bEl) bEl.innerText = `#${Number(data.last_committed_batch || 0).toLocaleString()}`;
     if (rEl) rEl.innerText = Number(data.retrieved_count ?? scanned).toLocaleString();
     if (pEl) pEl.innerText = Number(data.persisted_count ?? scanned).toLocaleString();
     if (aEl) aEl.innerText = Number(data.analysed_count ?? 0).toLocaleString();
     if (pendEl) pendEl.innerText = Number(data.pending_analysis_count ?? 0).toLocaleString();
     if (fEl) fEl.innerText = `${Number(data.failed_count || 0).toLocaleString()} / ${Number(data.skipped_count || 0).toLocaleString()}`;
     if (cEl) cEl.innerText = `#${Number(data.cursor_offset_id || 0).toLocaleString()}`;
+    if (ckEl) {
+      if (data.last_checkpoint_at) {
+        const ckRaw = data.last_checkpoint_at;
+        const d = typeof ckRaw === 'number' || /^\d+(\.\d+)?$/.test(String(ckRaw))
+          ? new Date(Number(ckRaw) * 1000)
+          : new Date(ckRaw);
+        ckEl.innerText = isNaN(d.getTime()) ? String(ckRaw) : `${d.toLocaleTimeString()} (#${Number(data.last_committed_batch || 0)})`;
+      } else {
+        ckEl.innerText = Number(data.cursor_offset_id || 0) > 0 ? `Cursor #${Number(data.cursor_offset_id).toLocaleString()}` : 'Pending';
+      }
+    }
+    if (ltEl) {
+      const ts = data.last_activity || data.last_checkpoint_at;
+      if (ts) {
+        const d2 = typeof ts === 'number' ? new Date(ts * 1000) : new Date(ts);
+        ltEl.innerText = isNaN(d2.getTime()) ? String(ts) : d2.toLocaleTimeString();
+      } else {
+        ltEl.innerText = '—';
+      }
+    }
     if (avEl) {
       const av = Number(data.total_available || 0);
       avEl.innerText = (data.target_known && av > 0) ? av.toLocaleString() : 'Unknown (live total unconfirmed)';
@@ -19028,11 +19152,18 @@ body.theme-light input[type="checkbox"]:checked {
 
     const spdLbl = document.getElementById('deep-scan-speed-label');
     if (spdLbl) {
-      if (data.status === 'VALIDATING') spdLbl.innerText = 'Validating...';
-      else if (data.status === 'CONNECTING') spdLbl.innerText = 'Connecting...';
+      const stUp = String(data.status || '').toUpperCase();
+      if (stUp === 'VALIDATING') spdLbl.innerText = 'Validating...';
+      else if (stUp === 'CONNECTING') spdLbl.innerText = 'Connecting...';
+      else if (stUp === 'WAITING_FOR_TELEGRAM') spdLbl.innerText = 'Waiting for Telegram';
+      else if (stUp === 'RETRYING_CONNECTION') spdLbl.innerText = 'Retrying connection';
+      else if (stUp === 'DATABASE_RETRY') spdLbl.innerText = 'Database retry';
+      else if (stUp === 'RECOVERING_JOB') spdLbl.innerText = 'Recovering job';
+      else if (stUp === 'PAUSED') spdLbl.innerText = 'Paused';
+      else if (stUp === 'FAILED') spdLbl.innerText = data.worker_alive === false ? 'Worker stopped' : 'Failed';
       else {
         const spd = Number(data.speed || 0);
-        spdLbl.innerText = spd > 0 ? `${spd.toFixed(1)} msgs/sec` : `Streaming...`;
+        spdLbl.innerText = spd > 0 ? `${spd.toFixed(1)} msgs/sec` : 'Streaming...';
       }
     }
 

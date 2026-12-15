@@ -828,17 +828,81 @@ def parse_pg_command_rowcount(status_tag: Any) -> int:
     return 0
 
 
-class PostgresPoolWrapper:
-    """Async PostgreSQL connection pool manager with bounded retries and schema bootstrapping."""
+_PG_TRANSIENT_MARKERS = (
+    "connection was closed",
+    "connection does not exist",
+    "connection timed out",
+    "terminating connection",
+    "too many clients",
+    "pool is closed",
+    "deadlock detected",
+    "could not serialize access",
+    "connection reset",
+    "broken pipe",
+    "timeout",
+    "cannot acquire",
+)
 
-    def __init__(self, database_url: str, min_size: int = 2, max_size: int = 10):
+
+def is_transient_pg_error(exc: Exception) -> bool:
+    """Classify retryable PostgreSQL connection/pool/lock/timeout errors vs permanent SQL errors."""
+    name = type(exc).__name__.lower()
+    if any(k in name for k in (
+        "connection", "interface", "timeout", "deadlock", "serialization",
+        "toomanyconnections", "cannotconnect", "oserror", "brokenpipe",
+    )):
+        return True
+    msg = str(exc or "").lower()
+    return any(m in msg for m in _PG_TRANSIENT_MARKERS)
+
+
+class PostgresPoolWrapper:
+    """Async PostgreSQL connection pool manager with bounded retries, pool healing, and schema bootstrapping."""
+
+    def __init__(self, database_url: str, min_size: int = 1, max_size: Optional[int] = None):
         self.raw_url = database_url
         self.dsn, self.ssl_opt = parse_pg_dsn_and_ssl(database_url)
         self.min_size = min_size
-        self.max_size = max_size
+        try:
+            env_max = int(os.environ.get("PG_POOL_MAX_SIZE", "6"))
+        except Exception:
+            env_max = 6
+        self.max_size = max_size if max_size is not None else max(2, min(env_max, 20))
         self.pool: Any = None
         self._init_lock = asyncio.Lock()
         self._schema_initialized = False
+
+    async def _reset_broken_pool(self):
+        old_pool = self.pool
+        self.pool = None
+        if old_pool is not None:
+            try:
+                await asyncio.wait_for(old_pool.close(), timeout=3.0)
+            except Exception:
+                pass
+
+    async def _run_with_pg_retry(self, op_name: str, fn):
+        """Execute a pooled PostgreSQL operation with bounded exponential backoff & broken-pool recovery."""
+        last_err: Optional[Exception] = None
+        for attempt in range(4):
+            try:
+                pool = await self.ensure_pool()
+                return await fn(pool)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                if not is_transient_pg_error(exc) or attempt >= 3:
+                    raise
+                ename = type(exc).__name__.lower()
+                emsg = str(exc or "").lower()
+                if any(k in ename or k in emsg for k in ("connection", "interface", "pool is closed", "terminating connection")):
+                    await self._reset_broken_pool()
+                delay = min(4.0, 0.25 * (2 ** attempt))
+                logger.warning(f"Transient PostgreSQL error during {op_name} (attempt {attempt + 1}/4): {exc}; retrying in {delay:.2f}s")
+                await asyncio.sleep(delay)
+        if last_err:
+            raise last_err
 
     async def ensure_pool(self):
         if self.pool is not None:
@@ -922,69 +986,73 @@ class PostgresPoolWrapper:
         return None, arg_list
 
     async def execute(self, pg_sql: str, params: Sequence[Any] = ()) -> int:
-        pool = await self.ensure_pool()
-        async with pool.acquire() as conn:
-            stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
-            if stmt is not None:
-                await stmt.fetch(*coerced)
-                status = stmt.get_statusmsg() if hasattr(stmt, "get_statusmsg") else ""
+        async def _op(pool):
+            async with pool.acquire() as conn:
+                stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
+                if stmt is not None:
+                    await stmt.fetch(*coerced)
+                    status = stmt.get_statusmsg() if hasattr(stmt, "get_statusmsg") else ""
+                    return parse_pg_command_rowcount(status)
+                status = await conn.execute(pg_sql, *coerced)
                 return parse_pg_command_rowcount(status)
-            status = await conn.execute(pg_sql, *coerced)
-            return parse_pg_command_rowcount(status)
+        return await self._run_with_pg_retry("execute", _op)
 
     async def executemany(self, pg_sql: str, seq_of_params: List[Tuple[Any, ...]]) -> int:
         if not seq_of_params:
             return 0
-        pool = await self.ensure_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                stmt = await conn.prepare(pg_sql) if hasattr(conn, "prepare") else None
-                pg_types = [getattr(pt, "name", "") for pt in (stmt.get_parameters() or [])] if stmt else []
-                if pg_types and len(pg_types) == len(seq_of_params[0]):
-                    coerced_rows = [
-                        tuple(coerce_pg_param_by_type(v, t) for v, t in zip(row, pg_types))
-                        for row in seq_of_params
-                    ]
-                else:
-                    coerced_rows = list(seq_of_params)
-                await conn.executemany(pg_sql, coerced_rows)
-                return len(coerced_rows)
+        async def _op(pool):
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    stmt = await conn.prepare(pg_sql) if hasattr(conn, "prepare") else None
+                    pg_types = [getattr(pt, "name", "") for pt in (stmt.get_parameters() or [])] if stmt else []
+                    if pg_types and len(pg_types) == len(seq_of_params[0]):
+                        coerced_rows = [
+                            tuple(coerce_pg_param_by_type(v, t) for v, t in zip(row, pg_types))
+                            for row in seq_of_params
+                        ]
+                    else:
+                        coerced_rows = list(seq_of_params)
+                    await conn.executemany(pg_sql, coerced_rows)
+                    return len(coerced_rows)
+        return await self._run_with_pg_retry("executemany", _op)
 
     async def insert_returning_id(self, pg_sql: str, params: Sequence[Any] = ()) -> int:
-        pool = await self.ensure_pool()
-        async with pool.acquire() as conn:
-            stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
-            if stmt is not None:
-                val = await stmt.fetchval(*coerced)
-            else:
-                val = await conn.fetchval(pg_sql, *coerced)
-            return int(val or 0)
+        async def _op(pool):
+            async with pool.acquire() as conn:
+                stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
+                if stmt is not None:
+                    val = await stmt.fetchval(*coerced)
+                else:
+                    val = await conn.fetchval(pg_sql, *coerced)
+                return int(val or 0)
+        return await self._run_with_pg_retry("insert_returning_id", _op)
 
     async def fetchone(self, pg_sql: str, params: Sequence[Any] = ()) -> Optional[Tuple[Any, ...]]:
-        pool = await self.ensure_pool()
-        async with pool.acquire() as conn:
-            stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
-            if stmt is not None:
-                rec = await stmt.fetchrow(*coerced)
-            else:
-                rec = await conn.fetchrow(pg_sql, *coerced)
-            return tuple(rec) if rec is not None else None
+        async def _op(pool):
+            async with pool.acquire() as conn:
+                stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
+                if stmt is not None:
+                    rec = await stmt.fetchrow(*coerced)
+                else:
+                    rec = await conn.fetchrow(pg_sql, *coerced)
+                return tuple(rec) if rec is not None else None
+        return await self._run_with_pg_retry("fetchone", _op)
 
     async def fetchall(self, pg_sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
-        pool = await self.ensure_pool()
-        async with pool.acquire() as conn:
-            stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
-            if stmt is not None:
-                recs = await stmt.fetch(*coerced)
-            else:
-                recs = await conn.fetch(pg_sql, *coerced)
-            return [tuple(r) for r in recs]
+        async def _op(pool):
+            async with pool.acquire() as conn:
+                stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
+                if stmt is not None:
+                    recs = await stmt.fetch(*coerced)
+                else:
+                    recs = await conn.fetch(pg_sql, *coerced)
+                return [tuple(r) for r in recs]
+        return await self._run_with_pg_retry("fetchall", _op)
 
     async def bulk_insert_intercepted_messages(self, val_tuples: List[Tuple[Any, ...]]) -> int:
-        """High-throughput PostgreSQL UNNEST batch insert returning exact newly persisted row count."""
+        """High-throughput PostgreSQL UNNEST batch insert returning exact newly persisted row count with transient retry."""
         if not val_tuples:
             return 0
-        pool = await self.ensure_pool()
         cols = list(zip(*val_tuples))
         sql = """
             WITH inserted AS (
@@ -1005,31 +1073,33 @@ class PostgresPoolWrapper:
             )
             SELECT COUNT(*) FROM inserted
         """
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                cnt = await conn.fetchval(
-                    sql,
-                    [int(x) for x in cols[0]],
-                    [str(x or "") for x in cols[1]],
-                    [int(x) for x in cols[2]],
-                    [int(x or 0) for x in cols[3]],
-                    [str(x or "Anonymous") for x in cols[4]],
-                    [str(x or "") for x in cols[5]],
-                    [str(x or "") for x in cols[6]],
-                    [str(x or "") for x in cols[7]],
-                    [str(x or "") for x in cols[8]],
-                    [str(x or "") for x in cols[9]],
-                    [int(x or 0) for x in cols[10]],
-                    [str(x or "") for x in cols[11]],
-                    [_parse_iso_to_naive_dt(x) for x in cols[12]],
-                    [str(x or "historical") for x in cols[13]],
-                    [_parse_iso_to_naive_dt(x) for x in cols[14]],
-                    [str(x or "completed") for x in cols[15]],
-                    [str(x or "ok") for x in cols[16]],
-                    [int(x) if x is not None else None for x in cols[17]],
-                    [str(x or "{}") for x in cols[18]],
-                )
-                return int(cnt or 0)
+        async def _op(pool):
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    cnt = await conn.fetchval(
+                        sql,
+                        [int(x) for x in cols[0]],
+                        [str(x or "") for x in cols[1]],
+                        [int(x) for x in cols[2]],
+                        [int(x or 0) for x in cols[3]],
+                        [str(x or "Anonymous") for x in cols[4]],
+                        [str(x or "") for x in cols[5]],
+                        [str(x or "") for x in cols[6]],
+                        [str(x or "") for x in cols[7]],
+                        [str(x or "") for x in cols[8]],
+                        [str(x or "") for x in cols[9]],
+                        [int(x or 0) for x in cols[10]],
+                        [str(x or "") for x in cols[11]],
+                        [_parse_iso_to_naive_dt(x) for x in cols[12]],
+                        [str(x or "historical") for x in cols[13]],
+                        [_parse_iso_to_naive_dt(x) for x in cols[14]],
+                        [str(x or "completed") for x in cols[15]],
+                        [str(x or "ok") for x in cols[16]],
+                        [int(x) if x is not None else None for x in cols[17]],
+                        [str(x or "{}") for x in cols[18]],
+                    )
+                    return int(cnt or 0)
+        return await self._run_with_pg_retry("bulk_insert_intercepted_messages", _op)
 
     async def get_health(self) -> Dict[str, Any]:
         import time

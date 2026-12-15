@@ -206,6 +206,11 @@ async def main():
                     await asyncio.wait_for(real_client.get_input_entity(owner_id), timeout=6.0)
                 except Exception:
                     pass
+                if hasattr(engine, "recover_and_resume_interrupted_scans"):
+                    if hasattr(engine, "_track_bg_task"):
+                        engine._track_bg_task(engine.recover_and_resume_interrupted_scans())
+                    else:
+                        asyncio.create_task(engine.recover_and_resume_interrupted_scans())
         except asyncio.CancelledError:
             _cancelled = True
             raise

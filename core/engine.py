@@ -7,20 +7,22 @@ import uuid
 import random
 import json
 import re
+import sqlite3
 from collections import defaultdict, Counter
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional, Callable, Set, Tuple
 from telethon import TelegramClient, events, types, utils as tl_utils
 from telethon.tl.functions.channels import EditBannedRequest, GetFullChannelRequest
-from telethon.tl.functions.messages import GetFullChatRequest
+from telethon.tl.functions.messages import GetFullChatRequest, GetHistoryRequest
 from telethon.tl.functions import phone
 from telethon.tl.types import (
-    Channel, Chat, User,
+    Channel, Chat, User, MessageEmpty,
     ChatBannedRights, ChannelParticipantsAdmins,
     InputGroupCall, GroupCall, GroupCallDiscarded,
     DataJSON, InputPeerSelf, UpdateGroupCallConnection,
     DocumentAttributeAudio, DocumentAttributeFilename
 )
+from core.pg_adapter import is_transient_pg_error
 from telethon.errors import (
     FloodWaitError, ChatAdminRequiredError, 
     UserNotParticipantError, UserPrivacyRestrictedError, RPCError,
@@ -163,9 +165,12 @@ class SuperBanEngine:
 
         # Multi-Million Message Deep Scan & Reputation Engine State
         self.active_deep_scans: Dict[int, Dict[str, Any]] = {}
+        self.active_deep_scan_tasks: Dict[int, asyncio.Task] = {}
         self._active_deep_scans_in_flight: Set[int] = set()
         self._cancel_deep_scans: Set[int] = set()
         self._pause_deep_scans: Set[int] = set()
+        self._bg_tasks: Set[asyncio.Task] = set()
+        self._deep_scan_launch_lock = asyncio.Lock()
 
         # Native PyTgCalls WebRTC Engine
         self.call_py: Optional[Any] = None
@@ -222,7 +227,7 @@ class SuperBanEngine:
                 "wiretap_messages_deleted",
                 "message_media_ready",
             ):
-                asyncio.create_task(self.emit_telemetry(evt["type"], evt.get("data", {})))
+                self._track_bg_task(self.emit_telemetry(evt["type"], evt.get("data", {})))
         self.sentinel.register_callback(_forward_sentinel_telemetry)
         self._vc_bound_client_ids: Set[int] = set()
         self._attach_vc_event_listeners()
@@ -337,7 +342,7 @@ class SuperBanEngine:
                 is_conn = bool(hasattr(self.client, "is_connected") and self.client.is_connected())
                 if is_conn:
                     try:
-                        is_auth = await asyncio.wait_for(self.client.is_user_authorized(), timeout=6.0)
+                        is_auth = await asyncio.wait_for(self.client.is_user_authorized(), timeout=8.0)
                         self.sync_metrics["telegram_connected"] = True
                         self.sync_metrics["telegram_authorized"] = bool(is_auth)
                         if is_auth:
@@ -350,7 +355,7 @@ class SuperBanEngine:
                                 self.sentinel.attach_client(self.client)
                             if not was_connected:
                                 was_connected = True
-                                if hasattr(self.client, "catch_up"):
+                                if hasattr(self.client, "catch_up") and not getattr(self, "_active_deep_scans_in_flight", None):
                                     try:
                                         await asyncio.wait_for(self.client.catch_up(), timeout=10.0)
                                         self.sync_metrics["last_catch_up_at"] = time.time()
@@ -364,6 +369,9 @@ class SuperBanEngine:
                                 })
                         continue
                     except Exception as check_err:
+                        # Do not tear down or reconnect an active socket on transient timeout while heavy scan RPCs are running
+                        if getattr(self, "_active_deep_scans_in_flight", None) and self.client.is_connected():
+                            continue
                         err_msg = f"{type(check_err).__name__}: {check_err}"
                         self.sync_metrics["telegram_error"] = err_msg
                         is_conn = False
@@ -731,6 +739,85 @@ class SuperBanEngine:
         except ValueError:
             return 0
 
+    def _track_bg_task(self, coro) -> asyncio.Task:
+        """Launch a background asyncio.Task with strong reference retention so GC never destroys it mid-flight."""
+        if not hasattr(self, "_bg_tasks"):
+            self._bg_tasks = set()
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _on_done(t: asyncio.Task):
+            self._bg_tasks.discard(t)
+            try:
+                exc = t.exception()
+                if exc and not isinstance(exc, asyncio.CancelledError):
+                    logger.debug(f"Background task exception: {exc}")
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        task.add_done_callback(_on_done)
+        return task
+
+    @staticmethod
+    def _classify_scan_exception(err: Exception) -> Tuple[str, str, int]:
+        """Classify scan failures into (category, user_state, suggested_wait_seconds)."""
+        if isinstance(err, FloodWaitError):
+            wait_sec = max(1, int(getattr(err, "seconds", 30) or 30) + 1)
+            return ("FLOOD_WAIT", "WAITING_FOR_TELEGRAM", wait_sec)
+
+        ename = type(err).__name__
+        emsg = str(err or "")
+        emsg_low = emsg.lower()
+
+        if ename in (
+            "AuthKeyNotFound", "AuthKeyDuplicatedError", "AuthKeyUnregisteredError",
+            "SessionRevokedError", "UserDeactivatedError", "UserDeactivatedBanError",
+            "UnauthorizedError",
+        ) or any(m in emsg_low for m in ("authkey", "session revoked", "session expired", "not registered")):
+            return ("AUTH_FAILED", "FAILED", 0)
+
+        if isinstance(err, (ChannelPrivateError, ChatAdminRequiredError, UserBannedInChannelError)) or ename in (
+            "ChannelInvalidError", "ChatWriteForbiddenError", "ChatRestrictedError", "ChannelPublicGroupNaError",
+        ):
+            return ("PERMISSION_DENIED", "PERMISSION_DENIED", 0)
+
+        mod_low = str(getattr(type(err), "__module__", "") or "").lower()
+        is_db_exc_origin = (
+            isinstance(err, sqlite3.OperationalError)
+            or "asyncpg" in mod_low
+            or "psycopg" in mod_low
+            or "sqlite" in mod_low
+            or any(
+                m in emsg_low
+                for m in (
+                    "database is locked",
+                    "database table is locked",
+                    "sqlite",
+                    "asyncpg",
+                    "postgres",
+                    "too many clients",
+                    "pool is closed",
+                    "terminating connection",
+                    "deadlock detected",
+                    "could not serialize access",
+                )
+            )
+        )
+        if isinstance(err, sqlite3.OperationalError) or (is_db_exc_origin and is_transient_pg_error(err)):
+            return ("DB_TRANSIENT", "DATABASE_RETRY", 3)
+
+        if (
+            isinstance(err, (ConnectionError, TimeoutError, asyncio.TimeoutError, asyncio.IncompleteReadError, OSError, RPCError))
+            or ename in (
+                "TimedOutError", "ServerError", "InvalidBufferError", "SecurityError",
+                "BadMsgNotification", "ReadCancelledError", "TypeNotFoundError",
+            )
+            or any(m in emsg_low for m in ("disconnected", "timed out", "timeout", "connection", "broken pipe", "incomplete read", "eof", "server error"))
+        ):
+            return ("NETWORK_TRANSIENT", "RETRYING_CONNECTION", 2)
+
+        return ("UNKNOWN_TRANSIENT", "RETRYING_CONNECTION", 3)
+
     # ═══════════════════════════════════════════════════════
     #   10M HISTORICAL MESSAGE COLLECTION & REPUTATION ENGINE
     # ═══════════════════════════════════════════════════════
@@ -775,6 +862,165 @@ class SuperBanEngine:
             pass
         return kwargs
 
+    async def launch_deep_scan_task(
+        self,
+        group_entity,
+        limit: int = 100000,
+        job_id: Optional[str] = None,
+        job_type: Optional[str] = None,
+        resume: bool = False,
+        resume_job_id: Optional[str] = None,
+        offset_id: int = 0,
+        batch_size: int = 1000,
+        auto_resume: bool = True,
+    ) -> Dict[str, Any]:
+        """Authoritative single-flight launcher retaining strong asyncio.Task reference until completion."""
+        raw_gid = getattr(group_entity, "id", 0) or 0
+        norm_gid = self.normalize_gid(raw_gid)
+        abs_gid = abs(int(raw_gid)) if str(raw_gid).lstrip("-").isdigit() else norm_gid
+        target_limit = max(100, min(int(limit), self.MAX_HISTORICAL_SCAN_LIMIT))
+
+        if not hasattr(self, "active_deep_scan_tasks"):
+            self.active_deep_scan_tasks = {}
+        if not hasattr(self, "_active_deep_scans_in_flight"):
+            self._active_deep_scans_in_flight = set()
+        if not hasattr(self, "_deep_scan_launch_lock"):
+            self._deep_scan_launch_lock = asyncio.Lock()
+
+        async with self._deep_scan_launch_lock:
+            existing_task = self.active_deep_scan_tasks.get(norm_gid) or self.active_deep_scan_tasks.get(abs_gid)
+            if (existing_task and not existing_task.done()) or (norm_gid in self._active_deep_scans_in_flight):
+                active_info = self.active_deep_scans.get(norm_gid) or self.active_deep_scans.get(abs_gid) or {}
+                if not active_info and self.db and hasattr(self.db, "get_active_scan_job_for_target"):
+                    active_info = await self.db.get_active_scan_job_for_target(raw_gid) or {}
+                return {
+                    "status": "already_running",
+                    "group_id": raw_gid,
+                    "job_id": active_info.get("job_id"),
+                    "scanned": active_info.get("scanned") or active_info.get("processed_count", 0),
+                    "target_limit": active_info.get("target_limit") or active_info.get("requested_limit", target_limit),
+                    "message": "Scan is already actively running for this target. Duplicate start prevented.",
+                }
+
+            chosen_job_id = job_id or f"scan_{uuid.uuid4().hex[:12]}"
+
+            async def _runner():
+                await self.deep_scan_group_messages(
+                    group_entity,
+                    limit=target_limit,
+                    job_id=chosen_job_id,
+                    job_type=job_type,
+                    resume=resume,
+                    resume_job_id=resume_job_id or (chosen_job_id if resume else None),
+                    offset_id=offset_id,
+                    batch_size=batch_size,
+                    auto_resume=auto_resume,
+                )
+
+            task = asyncio.create_task(_runner(), name=f"kage_scan_{norm_gid}_{chosen_job_id}")
+            self.active_deep_scan_tasks[norm_gid] = task
+            self.active_deep_scan_tasks[abs_gid] = task
+
+            def _cleanup(done_task: asyncio.Task):
+                if self.active_deep_scan_tasks.get(norm_gid) is done_task:
+                    self.active_deep_scan_tasks.pop(norm_gid, None)
+                if self.active_deep_scan_tasks.get(abs_gid) is done_task:
+                    self.active_deep_scan_tasks.pop(abs_gid, None)
+                self._active_deep_scans_in_flight.discard(norm_gid)
+                crashed = False
+                err_txt = None
+                try:
+                    if done_task.cancelled():
+                        crashed = True
+                        err_txt = "Scan task cancelled before completion (resumable from verified checkpoint)"
+                    else:
+                        exc = done_task.exception()
+                        if exc is not None:
+                            crashed = True
+                            err_txt = f"Scan worker exited abnormally ({type(exc).__name__}): {exc}"
+                            logger.error(f"Unhandled exception in deep scan task {chosen_job_id}: {exc}", exc_info=exc)
+                except (asyncio.CancelledError, Exception):
+                    crashed = True
+                if crashed:
+                    for key in (norm_gid, abs_gid):
+                        m = self.active_deep_scans.get(key)
+                        if isinstance(m, dict) and m.get("job_id") == chosen_job_id and m.get("status") not in ("COMPLETED", "PAUSED", "CANCELLED"):
+                            m["worker_crashed"] = True
+                            m["status"] = "FAILED"
+                            m["phase"] = "FAILED"
+                            if err_txt and not m.get("error"):
+                                m["error"] = err_txt
+
+            task.add_done_callback(_cleanup)
+            return {
+                "status": "started",
+                "job_id": chosen_job_id,
+                "group_id": raw_gid,
+                "target_limit": target_limit,
+                "resumed": bool(resume),
+            }
+
+    async def recover_and_resume_interrupted_scans(self) -> int:
+        """Detect interrupted auto-resumable historical jobs after server/Render restart and resume cleanly."""
+        if getattr(self, "_shutting_down", False) or not self.db or not hasattr(self.db, "get_interrupted_resumable_jobs"):
+            return 0
+        if not self.client or not self.client.is_connected():
+            return 0
+        try:
+            if not await asyncio.wait_for(self.client.is_user_authorized(), timeout=6.0):
+                return 0
+        except Exception:
+            return 0
+
+        resumed_count = 0
+        interrupted = await self.db.get_interrupted_resumable_jobs(limit=5)
+        for job in interrupted:
+            jid = job.get("job_id")
+            gid = job.get("target_id")
+            if not jid or not gid:
+                continue
+            norm_gid = self.normalize_gid(gid)
+            if norm_gid in self._active_deep_scans_in_flight:
+                continue
+            try:
+                entity = await asyncio.wait_for(self.get_group_entity(gid), timeout=12.0)
+                if not entity:
+                    continue
+                storage_gid = self._canonical_storage_gid(entity, gid)
+                saved_cursor = int(job.get("cursor_offset_id") or 0)
+                # Verify actual committed DB bounds so cursor never skips messages
+                if hasattr(self.db, "get_committed_group_msg_bounds") and saved_cursor > 0:
+                    _, db_min, _ = await self.db.get_committed_group_msg_bounds(
+                        storage_gid,
+                        min_msg_id=int(job.get("min_msg_id") or 0),
+                        max_msg_id=int(job.get("max_msg_id") or 0),
+                    )
+                    if db_min > 0 and db_min != saved_cursor:
+                        saved_cursor = db_min
+                await self.db.update_scan_job_progress(
+                    jid,
+                    status="RECOVERING_JOB",
+                    phase="RECOVERING_JOB",
+                    cursor_offset_id=saved_cursor,
+                    error_info=f"Auto-recovering scan after restart from verified cursor #{saved_cursor}",
+                )
+                await self.launch_deep_scan_task(
+                    entity,
+                    limit=int(job.get("requested_limit") or 100000),
+                    job_id=jid,
+                    job_type=job.get("job_type"),
+                    resume=True,
+                    resume_job_id=jid,
+                    offset_id=saved_cursor,
+                    batch_size=int(job.get("batch_size") or 1000),
+                    auto_resume=True,
+                )
+                resumed_count += 1
+                logger.info(f"🔄 Auto-resumed interrupted historical scan {jid} for group {gid} from cursor #{saved_cursor}")
+            except Exception as rec_err:
+                logger.warning(f"Unable to auto-resume scan job {jid}: {rec_err}")
+        return resumed_count
+
     async def deep_scan_group_messages(
         self,
         group_entity,
@@ -785,6 +1031,7 @@ class SuperBanEngine:
         resume_job_id: Optional[str] = None,
         offset_id: int = 0,
         batch_size: int = 1000,
+        auto_resume: bool = True,
     ) -> Dict[str, Any]:
         """Bounded-memory, crash-resumable multi-million message collector & behavioral reputation pipeline."""
         raw_gid = getattr(group_entity, 'id', 0)
@@ -798,6 +1045,8 @@ class SuperBanEngine:
 
         if not hasattr(self, "_active_deep_scans_in_flight"):
             self._active_deep_scans_in_flight = set()
+        if not hasattr(self, "active_deep_scan_tasks"):
+            self.active_deep_scan_tasks = {}
         if not hasattr(self, "_pause_deep_scans"):
             self._pause_deep_scans = set()
 
@@ -819,7 +1068,7 @@ class SuperBanEngine:
         self._pause_deep_scans.discard(norm_gid)
         self._pause_deep_scans.discard(abs_gid)
 
-        # Resume recovery: load prior persistent job or cursor state
+        # Resume recovery: load prior persistent job or cursor state & verify committed DB bounds
         current_offset_id = int(offset_id or 0)
         retrieved_total = 0
         persisted_total = 0
@@ -833,6 +1082,7 @@ class SuperBanEngine:
         retry_count = 0
         actual_available = 0
         target_known = False
+        accessible_history_exhausted = False
 
         if resume and self.db:
             prior_job = None
@@ -844,8 +1094,8 @@ class SuperBanEngine:
                 job_id = job_id or prior_job.get("job_id")
                 target_limit = max(target_limit, int(prior_job.get("requested_limit") or target_limit))
                 current_offset_id = int(prior_job.get("cursor_offset_id") or current_offset_id or 0)
-                retrieved_total = int(prior_job.get("retrieved_count") or prior_job.get("processed_count") or 0)
                 persisted_total = int(prior_job.get("persisted_count") or prior_job.get("processed_count") or 0)
+                retrieved_total = persisted_total
                 failed_total = int(prior_job.get("failed_count") or 0)
                 skipped_total = int(prior_job.get("skipped_count") or 0)
                 min_msg_seen = int(prior_job.get("min_msg_id") or 0)
@@ -854,6 +1104,18 @@ class SuperBanEngine:
                 retry_count = int(prior_job.get("retry_count") or 0)
                 actual_available = int(prior_job.get("total_available") or 0)
                 target_known = bool(prior_job.get("target_known"))
+                if current_offset_id == 0 and min_msg_seen > 0:
+                    current_offset_id = min_msg_seen
+                # Reconcile persisted count against committed window bounds when present
+                if min_msg_seen > 0 and max_msg_seen >= min_msg_seen and hasattr(self.db, "get_committed_group_msg_bounds"):
+                    db_cnt, db_min, _ = await self.db.get_committed_group_msg_bounds(
+                        storage_gid, min_msg_id=min_msg_seen, max_msg_id=max_msg_seen
+                    )
+                    if db_cnt > 0:
+                        persisted_total = max(persisted_total, db_cnt)
+                        retrieved_total = persisted_total
+                    if db_min > 0 and (current_offset_id == 0 or db_min != current_offset_id):
+                        current_offset_id = db_min
             elif current_offset_id == 0 and hasattr(self.db, "get_historical_group_cursor"):
                 grp_cur = await self.db.get_historical_group_cursor(norm_gid)
                 if grp_cur and int(grp_cur.get("cursor_offset_id") or 0) > 0:
@@ -888,6 +1150,7 @@ class SuperBanEngine:
             "min_msg_id": min_msg_seen,
             "max_msg_id": max_msg_seen,
             "last_committed_batch": batch_seq,
+            "last_checkpoint_at": None,
             "retry_count": retry_count,
             "unique_members": 0,
             "status": "VALIDATING",
@@ -898,6 +1161,7 @@ class SuperBanEngine:
             "percent": 0.0,
             "error": None,
             "resumed": bool(resume and current_offset_id > 0),
+            "auto_resume": bool(auto_resume),
         }
         self.active_deep_scans[norm_gid] = scan_info
         self.active_deep_scans[abs_gid] = scan_info
@@ -914,9 +1178,13 @@ class SuperBanEngine:
                     batch_size=commit_batch_size,
                     speed_mode="turbo",
                     cursor_offset_id=current_offset_id,
-                    phase="VALIDATING",
-                    status="VALIDATING",
-                    recovery_info={"resumed": bool(resume), "storage_gid": storage_gid},
+                    phase="RECOVERING_JOB" if resume else "VALIDATING",
+                    status="RECOVERING_JOB" if resume else "VALIDATING",
+                    recovery_info={
+                        "resumed": bool(resume),
+                        "storage_gid": storage_gid,
+                        "auto_resume": bool(auto_resume),
+                    },
                 )
             except Exception as e:
                 logger.error(f"Error persisting scan job init: {e}")
@@ -930,25 +1198,67 @@ class SuperBanEngine:
         fallback_records: List[Dict[str, Any]] = []
         supports_keyset = bool(self.db and hasattr(self.db, "get_historical_messages_keyset"))
         last_emit_t = 0.0
+        fetch_offset_id = current_offset_id
 
-        async def _commit_batch(batch_rows: List[Dict[str, Any]], ret_cnt: int) -> bool:
-            nonlocal persisted_total, newly_inserted_total, current_offset_id, min_msg_seen, max_msg_seen, batch_seq, failed_total
+        async def _safe_update_status(st: str, ph: str, err_txt: Optional[str] = None):
+            scan_info["status"] = st
+            scan_info["phase"] = ph
+            if err_txt is not None:
+                scan_info["error"] = err_txt
+            if self.db and hasattr(self.db, "update_scan_job_progress"):
+                try:
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        status=st,
+                        phase=ph,
+                        cursor_offset_id=current_offset_id,
+                        retry_count=retry_count,
+                        error_info=err_txt if err_txt is not None else scan_info.get("error"),
+                        last_committed_batch=batch_seq,
+                    )
+                except Exception:
+                    pass
+            await self.emit_telemetry("deep_scan_progress", {
+                "job_id": job_id,
+                "group_id": raw_gid,
+                "norm_group_id": norm_gid,
+                "group_title": group_title,
+                "scanned": retrieved_total,
+                "retrieved_count": retrieved_total,
+                "persisted_count": persisted_total,
+                "newly_inserted_count": newly_inserted_total,
+                "analysed_count": analysed_total,
+                "pending_analysis_count": max(0, persisted_total - analysed_total),
+                "failed_count": failed_total,
+                "skipped_count": skipped_total,
+                "last_committed_batch": batch_seq,
+                "last_checkpoint_at": scan_info.get("last_checkpoint_at"),
+                "cursor_offset_id": current_offset_id,
+                "retry_count": retry_count,
+                "total": min(target_limit, actual_available) if (target_known and actual_available > 0) else target_limit,
+                "target_limit": target_limit,
+                "total_available": actual_available,
+                "target_known": target_known,
+                "percent": scan_info.get("percent", 0.0),
+                "speed": scan_info.get("speed", 0.0),
+                "eta_seconds": scan_info.get("eta_seconds"),
+                "unique_members": scan_info.get("unique_members", 0),
+                "status": st,
+                "phase": ph,
+                "error": err_txt if err_txt is not None else scan_info.get("error"),
+            })
+
+        async def _commit_batch(batch_rows: List[Dict[str, Any]], ret_cnt: int) -> None:
+            nonlocal persisted_total, newly_inserted_total, current_offset_id, min_msg_seen, max_msg_seen, batch_seq
             if not batch_rows:
-                return True
+                return
             b_mids = [int(x["message_id"]) for x in batch_rows if int(x.get("message_id") or 0) > 0]
             b_min = min(b_mids) if b_mids else 0
             b_max = max(b_mids) if b_mids else 0
             inserted_now = len(batch_rows)
             if self.db and hasattr(self.db, "batch_save_intercepted_messages"):
-                try:
-                    inserted_now = int(await self.db.batch_save_intercepted_messages(batch_rows) or 0)
-                except Exception as db_err:
-                    failed_total += len(batch_rows)
-                    scan_info["failed_count"] = failed_total
-                    if hasattr(self.db, "log_scan_failure"):
-                        await self.db.log_scan_failure(job_id, norm_gid, b_min or 0, "persistence", str(db_err), retry_count)
-                    logger.error(f"Stage C persistence error on batch for job {job_id}: {db_err}")
-                    return False
+                # Raises on persistence failure so caller preserves batch & never advances checkpoint prematurely
+                inserted_now = int(await self.db.batch_save_intercepted_messages(batch_rows) or 0)
 
             persisted_total += len(batch_rows)
             newly_inserted_total += max(0, inserted_now)
@@ -959,6 +1269,7 @@ class SuperBanEngine:
             if b_max > 0:
                 max_msg_seen = max(max_msg_seen, b_max)
 
+            now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
             scan_info["persisted_count"] = persisted_total
             scan_info["newly_inserted_count"] = newly_inserted_total
             scan_info["pending_analysis_count"] = max(0, persisted_total - analysed_total)
@@ -966,6 +1277,8 @@ class SuperBanEngine:
             scan_info["min_msg_id"] = min_msg_seen
             scan_info["max_msg_id"] = max_msg_seen
             scan_info["last_committed_batch"] = batch_seq
+            scan_info["last_checkpoint_at"] = now_iso
+            scan_info["error"] = None
 
             elapsed = max(0.05, time.time() - start_t)
             denom = min(target_limit, actual_available) if (target_known and actual_available > 0) else target_limit
@@ -976,9 +1289,8 @@ class SuperBanEngine:
             scan_info["eta_seconds"] = eta_val
             scan_info["percent"] = pct
 
-            now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
             if self.db and hasattr(self.db, "update_scan_job_progress"):
-                await self.db.update_scan_job_progress(
+                ok = await self.db.update_scan_job_progress(
                     job_id,
                     status="PROCESSING",
                     phase="RETRIEVING",
@@ -1001,8 +1313,15 @@ class SuperBanEngine:
                     speed=spd,
                     eta_seconds=eta_val if eta_val is not None else 0,
                     unique_members=scan_info.get("unique_members", 0),
-                    recovery_info={"storage_gid": storage_gid, "newly_inserted": newly_inserted_total},
+                    error_info="",
+                    recovery_info={
+                        "storage_gid": storage_gid,
+                        "newly_inserted": newly_inserted_total,
+                        "auto_resume": bool(auto_resume),
+                    },
                 )
+                if not ok:
+                    raise RuntimeError("Failed to persist checkpoint update to scan_jobs")
             if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
                 await self.db.upsert_historical_group_cursor(
                     norm_gid,
@@ -1016,41 +1335,212 @@ class SuperBanEngine:
                     failed_delta=0,
                     scan_status="RUNNING",
                 )
-            return True
+
+        async def _persist_with_db_retry(batch_rows: List[Dict[str, Any]], allow_during_halt: bool = False) -> bool:
+            """Retry DB persistence with exponential backoff while preserving uncommitted batch rows in memory."""
+            nonlocal retry_count, failed_total, halted_status
+            if not batch_rows:
+                return True
+            last_err: Optional[Exception] = None
+            max_attempts = 2 if allow_during_halt else 6
+            for db_attempt in range(max_attempts):
+                if not allow_during_halt:
+                    if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                        halted_status = "CANCELLED"
+                        return False
+                    if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                        halted_status = "PAUSED"
+                        return False
+                try:
+                    await _commit_batch(batch_rows, len(batch_rows))
+                    return True
+                except Exception as db_err:
+                    last_err = db_err
+                    retry_count += 1
+                    scan_info["retry_count"] = retry_count
+                    backoff = 1 if allow_during_halt else min(30, 2 ** min(db_attempt + 1, 5))
+                    err_msg = f"Database retry #{db_attempt + 1}/{max_attempts} ({type(db_err).__name__}): {db_err}"
+                    logger.warning(f"Scan {job_id} DB persistence retry in {backoff}s: {err_msg}")
+                    if self.db and hasattr(self.db, "_ensure_ready"):
+                        try:
+                            await self.db._ensure_ready()
+                        except Exception:
+                            pass
+                    if not allow_during_halt:
+                        await _safe_update_status("DATABASE_RETRY", "DATABASE_RETRY", err_msg)
+                        for _ in range(backoff):
+                            if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                                halted_status = "CANCELLED"
+                                return False
+                            if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                                halted_status = "PAUSED"
+                                return False
+                            await asyncio.sleep(1)
+                    else:
+                        await asyncio.sleep(0.2)
+
+            failed_total += len(batch_rows)
+            scan_info["failed_count"] = failed_total
+            scan_info["error"] = f"Database persistence failed after retries (last committed cursor #{current_offset_id}): {last_err}"
+            if self.db and hasattr(self.db, "log_scan_failure"):
+                try:
+                    await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "persistence", scan_info["error"], retry_count)
+                except Exception:
+                    pass
+            return False
+
+        async def _sleep_interruptible(seconds: int) -> Optional[str]:
+            for _ in range(max(1, int(seconds))):
+                if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                    return "CANCELLED"
+                if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                    return "PAUSED"
+                await asyncio.sleep(1)
+            return None
+
+        def _append_validated_message(msg, fallback_raw_text: str = "") -> Optional[int]:
+            nonlocal retrieved_total, skipped_total
+            if msg is None or getattr(msg, 'id', None) is None or isinstance(msg, MessageEmpty):
+                skipped_total += 1
+                scan_info["skipped_count"] = skipped_total
+                return None
+
+            msg_id = int(msg.id)
+            if current_offset_id > 0 and msg_id >= current_offset_id and resume:
+                skipped_total += 1
+                return None
+
+            retrieved_total += 1
+            scan_info["scanned"] = retrieved_total
+            scan_info["retrieved_count"] = retrieved_total
+
+            sender = getattr(msg, 'sender', None)
+            sender_id = int(getattr(msg, 'sender_id', 0) or getattr(sender, 'id', 0) or 0)
+            raw_content_scan = getattr(msg, 'raw_text', '') or getattr(msg, 'message', '') or getattr(msg, 'text', '') or fallback_raw_text or ''
+            if not isinstance(raw_content_scan, str):
+                raw_content_scan = str(raw_content_scan or '')
+            reply_hdr_scan = getattr(msg, 'reply_to', None)
+            r_mid_scan = getattr(reply_hdr_scan, 'reply_to_msg_id', None) if reply_hdr_scan else None
+            fn_scan = (getattr(sender, 'first_name', '') or '') if sender else ''
+            ln_scan = (getattr(sender, 'last_name', '') or '') if sender else ''
+            title_scan = (getattr(sender, 'title', '') or '') if sender else ''
+            full_name_scan = (f"{fn_scan} {ln_scan}".strip() or title_scan or "User")
+            username_scan = (getattr(sender, 'username', '') or '') if sender else ''
+
+            rx_total = 0
+            if getattr(msg, 'reactions', None) and getattr(msg.reactions, 'results', None):
+                rx_total = sum(int(getattr(r, 'count', 0) or 0) for r in msg.reactions.results)
+            sender_flags: Dict[str, int] = {}
+            if sender is not None:
+                if getattr(sender, 'bot', None) is True:
+                    sender_flags["b"] = 1
+                if getattr(sender, 'verified', None) is True:
+                    sender_flags["v"] = 1
+                if getattr(sender, 'premium', None) is True:
+                    sender_flags["p"] = 1
+                if not bool(getattr(sender, 'photo', None)):
+                    sender_flags["np"] = 1
+                if getattr(sender, 'deleted', None) is True:
+                    sender_flags["d"] = 1
+                if getattr(sender, 'scam', None) is True:
+                    sender_flags["s"] = 1
+                if getattr(sender, 'fake', None) is True:
+                    sender_flags["f"] = 1
+            mentions_meta: List[Any] = []
+            ents = getattr(msg, 'entities', None)
+            if ents:
+                raw_txt_e = getattr(msg, 'message', '') or raw_content_scan
+                for ent in ents[:10]:
+                    tu = getattr(ent, 'user_id', None)
+                    if tu and tu != sender_id:
+                        mentions_meta.append(int(tu))
+                    elif hasattr(ent, 'offset') and hasattr(ent, 'length') and raw_txt_e:
+                        tag = raw_txt_e[ent.offset:ent.offset + ent.length].lstrip('@').lower()
+                        if tag and len(tag) <= 64:
+                            mentions_meta.append(tag)
+            meta_payload: Dict[str, Any] = {"origin": "TELEGRAM_HISTORICAL"}
+            if rx_total:
+                meta_payload["rx"] = rx_total
+            if sender_flags:
+                meta_payload["sf"] = sender_flags
+            if mentions_meta:
+                meta_payload["mn"] = mentions_meta
+            if getattr(msg, 'out', None) is True:
+                meta_payload["out"] = 1
+
+            rec_dict = {
+                "group_id": storage_gid,
+                "group_title": group_title,
+                "message_id": msg_id,
+                "user_id": sender_id,
+                "full_name": full_name_scan,
+                "username": username_scan,
+                "text": raw_content_scan,
+                "media_type": "media" if getattr(msg, 'media', None) else "text",
+                "date_sent": getattr(msg, 'date', None),
+                "event_type": "historical",
+                "processing_status": "completed",
+                "processing_result": "ok",
+                "reply_to_msg_id": r_mid_scan,
+                "raw_metadata": meta_payload,
+            }
+            history_batch.append(rec_dict)
+            if not supports_keyset and len(fallback_records) < 50000:
+                fallback_records.append(rec_dict)
+
+            is_bot_self = sender_id and (
+                getattr(msg, 'out', None) is True
+                or (isinstance(getattr(self, '_me_id', None), int) and sender_id == self._me_id)
+            )
+            if sender_id and not is_bot_self and len(preview_members) < 2500:
+                pm = preview_members.get(sender_id)
+                if pm is None:
+                    preview_members[sender_id] = {
+                        "user_id": sender_id,
+                        "username": username_scan,
+                        "full_name": full_name_scan,
+                        "message_count": 1,
+                        "media_count": 1 if getattr(msg, 'media', None) else 0,
+                        "reactions_received": rx_total,
+                        "replies_received": 1 if r_mid_scan else 0,
+                        "char_count": len(raw_content_scan),
+                        "first_seen": getattr(msg, 'date', None),
+                        "last_seen": getattr(msg, 'date', None),
+                        "is_bot": bool(sender_flags.get("b")),
+                        "is_verified": bool(sender_flags.get("v")),
+                        "is_premium": bool(sender_flags.get("p")),
+                        "has_photo": not bool(sender_flags.get("np")),
+                        "is_deleted": bool(sender_flags.get("d")),
+                        "is_scam": bool(sender_flags.get("s")),
+                        "is_fake": bool(sender_flags.get("f")),
+                        "hourly_activity": [0] * 24,
+                        "replied_to_counts": {},
+                    }
+                else:
+                    pm["message_count"] += 1
+                    pm["char_count"] += len(raw_content_scan)
+                    pm["reactions_received"] += rx_total
+                scan_info["unique_members"] = max(scan_info.get("unique_members", 0), len(preview_members))
+            return msg_id
+
+        history_batch: List[Dict[str, Any]] = []
+        preview_members: Dict[int, Dict[str, Any]] = {}
+        prev_flood_threshold = getattr(self.client, "flood_sleep_threshold", None) if self.client else None
 
         try:
-            # Stage 1: Resolve Target & Connect
-            scan_info["status"] = "CONNECTING"
-            scan_info["phase"] = "RESOLVING_TARGET"
-            if self.db and hasattr(self.db, "update_scan_job_progress"):
-                await self.db.update_scan_job_progress(job_id, status="CONNECTING", phase="RESOLVING_TARGET")
-            await self.emit_telemetry("deep_scan_progress", {
-                "job_id": job_id,
-                "group_id": raw_gid,
-                "norm_group_id": norm_gid,
-                "group_title": group_title,
-                "scanned": retrieved_total,
-                "retrieved_count": retrieved_total,
-                "persisted_count": persisted_total,
-                "analysed_count": analysed_total,
-                "total": target_limit,
-                "total_available": actual_available,
-                "target_known": target_known,
-                "percent": 0.0,
-                "unique_members": 0,
-                "speed": 0.0,
-                "eta_seconds": None,
-                "status": "CONNECTING",
-                "phase": "RESOLVING_TARGET",
-                "cursor_offset_id": current_offset_id,
-            })
-
+            # Stage 1: Resolve Target & Verify Authenticated MTProto Session
+            await _safe_update_status("CONNECTING", "RESOLVING_TARGET")
             await self.ensure_connected()
+            if isinstance(self.client, TelegramClient) and prev_flood_threshold is not None:
+                # Surface FloodWaits >= 5s directly to scanner so heartbeat & Pause/Cancel remain responsive
+                try:
+                    self.client.flood_sleep_threshold = min(int(prev_flood_threshold), 5)
+                except Exception:
+                    pass
 
-            # Lightweight real message count probe (GetHistoryRequest limit=0) when supported
             if not target_known and hasattr(self.client, "get_messages"):
                 try:
-                    probe = await asyncio.wait_for(self.client.get_messages(group_entity, limit=0), timeout=4.0)
+                    probe = await asyncio.wait_for(self.client.get_messages(group_entity, limit=0), timeout=6.0)
                     probe_tot = int(getattr(probe, "total", 0) or 0)
                     if probe_tot > 0:
                         actual_available = probe_tot
@@ -1060,23 +1550,26 @@ class SuperBanEngine:
                 except Exception:
                     pass
 
-            scan_info["status"] = "PROCESSING"
-            scan_info["phase"] = "RETRIEVING"
+            await _safe_update_status("PROCESSING", "RETRIEVING")
             if self.db and hasattr(self.db, "update_scan_job_progress"):
                 await self.db.update_scan_job_progress(
                     job_id,
-                    status="PROCESSING",
-                    phase="RETRIEVING",
                     total_available=actual_available,
                     target_known=target_known,
                 )
 
-            # Stage A -> B -> C: Resumable Chunked Retrieval, Validation & Atomic Persistence
-            history_batch: List[Dict[str, Any]] = []
-            max_retries = 12
-            preview_members: Dict[int, Dict[str, Any]] = {}
+            # Stage A -> B -> C: Classified-Retry Chunked Retrieval, Validation & Durable Persistence
+            consec_net_errors = 0
+            consec_floods = 0
+            max_consec_net = 15
+            max_consec_floods = 12
+            max_lifetime_retries = 300
+            use_raw_history = isinstance(self.client, TelegramClient) and callable(self.client)
+            input_peer = None
+            if use_raw_history:
+                input_peer = await asyncio.wait_for(self.client.get_input_entity(group_entity), timeout=15.0)
 
-            while retrieved_total < target_limit:
+            while retrieved_total < target_limit and halted_status is None:
                 if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
                     halted_status = "CANCELLED"
                     break
@@ -1084,164 +1577,112 @@ class SuperBanEngine:
                     halted_status = "PAUSED"
                     break
 
+                # Note: if previous DB commit failed before clear(), retry committing existing batch FIRST
+                if history_batch and len(history_batch) >= commit_batch_size:
+                    if not await _persist_with_db_retry(history_batch):
+                        if halted_status is None:
+                            halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                        break
+                    history_batch.clear()
+                    consec_net_errors = 0
+
                 remaining = target_limit - retrieved_total
-                iter_kwargs = self._build_iter_messages_kwargs(
-                    limit_val=remaining,
-                    offset_id=current_offset_id,
-                    wait_time=0,
-                )
                 try:
-                    msg_stream = self.client.iter_messages(group_entity, **iter_kwargs)
-                except TypeError:
-                    msg_stream = self.client.iter_messages(group_entity, limit=remaining)
-
-                attempt_yielded = 0
-                iter_completed_cleanly = False
-                try:
-                    async for msg in msg_stream:
-                        if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
-                            halted_status = "CANCELLED"
-                            break
-                        if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
-                            halted_status = "PAUSED"
-                            break
-
-                        # Stage B: Validate message
-                        if msg is None or getattr(msg, 'id', None) is None:
-                            skipped_total += 1
-                            scan_info["skipped_count"] = skipped_total
-                            continue
-
-                        msg_id = int(msg.id)
-                        # Guard if a test mock doesn't implement offset_id cursor filtering
-                        if current_offset_id > 0 and msg_id >= current_offset_id and resume:
-                            skipped_total += 1
-                            continue
-
-                        attempt_yielded += 1
-                        retrieved_total += 1
-                        scan_info["scanned"] = retrieved_total
-                        scan_info["retrieved_count"] = retrieved_total
-
-                        sender = getattr(msg, 'sender', None)
-                        sender_id = int(getattr(msg, 'sender_id', 0) or getattr(sender, 'id', 0) or 0)
-                        raw_content_scan = getattr(msg, 'raw_text', '') or getattr(msg, 'message', '') or getattr(msg, 'text', '') or ''
-                        if not isinstance(raw_content_scan, str):
-                            raw_content_scan = str(raw_content_scan or '')
-                        reply_hdr_scan = getattr(msg, 'reply_to', None)
-                        r_mid_scan = getattr(reply_hdr_scan, 'reply_to_msg_id', None) if reply_hdr_scan else None
-                        fn_scan = (getattr(sender, 'first_name', '') or '') if sender else ''
-                        ln_scan = (getattr(sender, 'last_name', '') or '') if sender else ''
-                        full_name_scan = f"{fn_scan} {ln_scan}".strip() or "User"
-                        username_scan = (getattr(sender, 'username', '') or '') if sender else ''
-
-                        rx_total = 0
-                        if getattr(msg, 'reactions', None) and getattr(msg.reactions, 'results', None):
-                            rx_total = sum(int(getattr(r, 'count', 0) or 0) for r in msg.reactions.results)
-                        sender_flags: Dict[str, int] = {}
-                        if sender is not None:
-                            if getattr(sender, 'bot', None) is True:
-                                sender_flags["b"] = 1
-                            if getattr(sender, 'verified', None) is True:
-                                sender_flags["v"] = 1
-                            if getattr(sender, 'premium', None) is True:
-                                sender_flags["p"] = 1
-                            if not bool(getattr(sender, 'photo', None)):
-                                sender_flags["np"] = 1
-                            if getattr(sender, 'deleted', None) is True:
-                                sender_flags["d"] = 1
-                            if getattr(sender, 'scam', None) is True:
-                                sender_flags["s"] = 1
-                            if getattr(sender, 'fake', None) is True:
-                                sender_flags["f"] = 1
-                        mentions_meta: List[Any] = []
-                        ents = getattr(msg, 'entities', None)
-                        if ents:
-                            raw_txt_e = getattr(msg, 'message', '') or raw_content_scan
-                            for ent in ents[:10]:
-                                tu = getattr(ent, 'user_id', None)
-                                if tu and tu != sender_id:
-                                    mentions_meta.append(int(tu))
-                                elif hasattr(ent, 'offset') and hasattr(ent, 'length') and raw_txt_e:
-                                    tag = raw_txt_e[ent.offset:ent.offset + ent.length].lstrip('@').lower()
-                                    if tag and len(tag) <= 64:
-                                        mentions_meta.append(tag)
-                        meta_payload: Dict[str, Any] = {"origin": "TELEGRAM_HISTORICAL"}
-                        if rx_total:
-                            meta_payload["rx"] = rx_total
-                        if sender_flags:
-                            meta_payload["sf"] = sender_flags
-                        if mentions_meta:
-                            meta_payload["mn"] = mentions_meta
-                        if getattr(msg, 'out', None) is True:
-                            meta_payload["out"] = 1
-
-                        rec_dict = {
-                            "group_id": storage_gid,
-                            "group_title": group_title,
-                            "message_id": msg_id,
-                            "user_id": sender_id,
-                            "full_name": full_name_scan,
-                            "username": username_scan,
-                            "text": raw_content_scan,
-                            "media_type": "media" if getattr(msg, 'media', None) else "text",
-                            "date_sent": getattr(msg, 'date', None),
-                            "event_type": "historical",
-                            "processing_status": "completed",
-                            "processing_result": "ok",
-                            "reply_to_msg_id": r_mid_scan,
-                            "raw_metadata": meta_payload,
-                        }
-                        history_batch.append(rec_dict)
-                        if not supports_keyset and len(fallback_records) < 50000:
-                            fallback_records.append(rec_dict)
-
-                        # Keep lightweight early preview counter (< 2,500 members max) for responsive UI on small scans
-                        is_bot_self = sender_id and (
-                            getattr(msg, 'out', None) is True
-                            or (isinstance(getattr(self, '_me_id', None), int) and sender_id == self._me_id)
+                    if use_raw_history:
+                        # Explicit GetHistoryRequest page loop for real MTProto clients:
+                        # sees MessageEmpty holes cleanly, enforces 25s RPC timeout, & verifies empty pages!
+                        page_limit = min(100, max(1, remaining))
+                        resp = await asyncio.wait_for(
+                            self.client(GetHistoryRequest(
+                                peer=input_peer,
+                                offset_id=fetch_offset_id,
+                                offset_date=None,
+                                add_offset=0,
+                                limit=page_limit,
+                                max_id=0,
+                                min_id=0,
+                                hash=0,
+                            )),
+                            timeout=25.0,
                         )
-                        if sender_id and not is_bot_self and len(preview_members) < 2500:
-                            pm = preview_members.get(sender_id)
-                            if pm is None:
-                                preview_members[sender_id] = {
-                                    "user_id": sender_id,
-                                    "username": username_scan,
-                                    "full_name": full_name_scan,
-                                    "message_count": 1,
-                                    "media_count": 1 if getattr(msg, 'media', None) else 0,
-                                    "reactions_received": rx_total,
-                                    "replies_received": 1 if r_mid_scan else 0,
-                                    "char_count": len(raw_content_scan),
-                                    "first_seen": getattr(msg, 'date', None),
-                                    "last_seen": getattr(msg, 'date', None),
-                                    "is_bot": bool(sender_flags.get("b")),
-                                    "is_verified": bool(sender_flags.get("v")),
-                                    "is_premium": bool(sender_flags.get("p")),
-                                    "has_photo": not bool(sender_flags.get("np")),
-                                    "is_deleted": bool(sender_flags.get("d")),
-                                    "is_scam": bool(sender_flags.get("s")),
-                                    "is_fake": bool(sender_flags.get("f")),
-                                    "hourly_activity": [0] * 24,
-                                    "replied_to_counts": {},
-                                }
-                            else:
-                                pm["message_count"] += 1
-                                pm["char_count"] += len(raw_content_scan)
-                                pm["reactions_received"] += rx_total
-                            scan_info["unique_members"] = max(scan_info.get("unique_members", 0), len(preview_members))
+                        raw_msgs = list(getattr(resp, "messages", []) or [])
+                        resp_cnt = int(getattr(resp, "count", 0) or 0)
+                        if resp_cnt > actual_available:
+                            actual_available = resp_cnt
+                            target_known = True
+                            scan_info["total_available"] = actual_available
+                            scan_info["target_known"] = True
 
-                        # Stage C: Commit bounded batch + persist checkpoint
-                        if len(history_batch) >= commit_batch_size:
-                            b_len = len(history_batch)
-                            await _commit_batch(history_batch, b_len)
-                            history_batch.clear()
-                            if retrieved_total % 5000 == 0:
-                                gc.collect(0)
-                            # Yield to live Sentinel ingestion & HTTP loop (non-blocking)
-                            await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
+                        if not raw_msgs:
+                            # Verify once after short pause before concluding history is exhausted
+                            await asyncio.sleep(0.5)
+                            await self.ensure_connected()
+                            verify_resp = await asyncio.wait_for(
+                                self.client(GetHistoryRequest(
+                                    peer=input_peer,
+                                    offset_id=fetch_offset_id,
+                                    offset_date=None,
+                                    add_offset=0,
+                                    limit=page_limit,
+                                    max_id=0,
+                                    min_id=0,
+                                    hash=0,
+                                )),
+                                timeout=25.0,
+                            )
+                            raw_msgs = list(getattr(verify_resp, "messages", []) or [])
+                            if not raw_msgs:
+                                accessible_history_exhausted = True
+                                if history_batch:
+                                    if not await _persist_with_db_retry(history_batch):
+                                        if halted_status is None:
+                                            halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                                        break
+                                    history_batch.clear()
+                                break
 
-                        # Progress telemetry throttling
+                        entities_map = {}
+                        for ent_obj in list(getattr(resp, "users", []) or []) + list(getattr(resp, "chats", []) or []):
+                            try:
+                                entities_map[tl_utils.get_peer_id(ent_obj)] = ent_obj
+                            except Exception:
+                                pass
+
+                        raw_ids: List[int] = []
+                        for msg in raw_msgs:
+                            mid_val = getattr(msg, "id", None)
+                            if mid_val is not None:
+                                raw_ids.append(int(mid_val))
+                            if hasattr(msg, "_finish_init"):
+                                try:
+                                    msg._finish_init(self.client, entities_map, input_peer)
+                                except Exception:
+                                    pass
+                            _append_validated_message(msg)
+                            if len(history_batch) >= commit_batch_size:
+                                if not await _persist_with_db_retry(history_batch):
+                                    if halted_status is None:
+                                        halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                                    break
+                                history_batch.clear()
+                                if retrieved_total % 5000 == 0:
+                                    gc.collect(0)
+                                await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
+
+                        if halted_status:
+                            break
+
+                        raw_min_id = min(raw_ids) if raw_ids else 0
+                        if fetch_offset_id > 0 and raw_min_id >= fetch_offset_id:
+                            # Prevent duplicate-page loop on boundary
+                            accessible_history_exhausted = True
+                            break
+                        if raw_min_id > 0:
+                            fetch_offset_id = raw_min_id
+
+                        consec_net_errors = 0
+                        consec_floods = 0
+
                         now_t = time.time()
                         if (
                             retrieved_total in (1, 10, 25, 50, 100, 250, 500)
@@ -1257,156 +1698,229 @@ class SuperBanEngine:
                             scan_info["speed"] = spd
                             scan_info["eta_seconds"] = eta_val
                             scan_info["percent"] = pct
-
-                            # Early preview flush to Recon table at 500 & 2500 msgs
                             if retrieved_total in (500, 2500) and preview_members and self.db and hasattr(self.db, "batch_upsert_member_reputation"):
                                 pv_payload = self._build_member_reputation_payload(norm_gid, preview_members)
-                                asyncio.create_task(self.db.batch_upsert_member_reputation(norm_gid, pv_payload))
+                                self._track_bg_task(self.db.batch_upsert_member_reputation(norm_gid, pv_payload))
+                            await _safe_update_status("PROCESSING", "RETRIEVING")
 
-                            await self.emit_telemetry("deep_scan_progress", {
-                                "job_id": job_id,
-                                "group_id": raw_gid,
-                                "norm_group_id": norm_gid,
-                                "group_title": group_title,
-                                "scanned": retrieved_total,
-                                "retrieved_count": retrieved_total,
-                                "persisted_count": persisted_total,
-                                "newly_inserted_count": newly_inserted_total,
-                                "analysed_count": analysed_total,
-                                "pending_analysis_count": max(0, persisted_total - analysed_total),
-                                "failed_count": failed_total,
-                                "skipped_count": skipped_total,
-                                "total": denom if target_known else target_limit,
-                                "target_limit": target_limit,
-                                "total_available": actual_available,
-                                "target_known": target_known,
-                                "percent": pct,
-                                "unique_members": scan_info.get("unique_members", 0),
-                                "speed": spd,
-                                "eta_seconds": eta_val,
-                                "status": "PROCESSING",
-                                "phase": "RETRIEVING",
-                                "cursor_offset_id": current_offset_id,
-                                "retry_count": retry_count,
-                            })
-                            await asyncio.sleep(0)
+                        if isinstance(resp, types.messages.Messages) or (raw_min_id > 0 and raw_min_id <= 1) or retrieved_total >= target_limit:
+                            if history_batch:
+                                if not await _persist_with_db_retry(history_batch):
+                                    if halted_status is None:
+                                        halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                                    break
+                                history_batch.clear()
+                            accessible_history_exhausted = True
+                            break
+
+                        # Gentle adaptive RPC delay on large historical crawls so FloodWaits & socket drops are minimized
+                        await asyncio.sleep(0.08 if target_limit > 3000 else 0.01)
                     else:
-                        iter_completed_cleanly = True
+                        # Mock / iter_messages compatible stream path
+                        iter_kwargs = self._build_iter_messages_kwargs(
+                            limit_val=remaining,
+                            offset_id=fetch_offset_id,
+                            wait_time=0,
+                        )
+                        try:
+                            msg_stream = self.client.iter_messages(group_entity, **iter_kwargs)
+                        except TypeError:
+                            msg_stream = self.client.iter_messages(group_entity, limit=remaining)
 
-                except FloodWaitError as fwe:
-                    # Flush whatever was already retrieved before FloodWait so zero messages are lost
-                    if history_batch:
-                        b_len = len(history_batch)
-                        await _commit_batch(history_batch, b_len)
-                        history_batch.clear()
+                        attempt_yielded = 0
+                        iter_completed_cleanly = False
+                        async for msg in msg_stream:
+                            if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                                halted_status = "CANCELLED"
+                                break
+                            if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                                halted_status = "PAUSED"
+                                break
+
+                            added_mid = _append_validated_message(msg)
+                            if added_mid is not None:
+                                attempt_yielded += 1
+                                fetch_offset_id = added_mid if fetch_offset_id == 0 else min(fetch_offset_id, added_mid)
+                                consec_net_errors = 0
+                                consec_floods = 0
+
+                            if len(history_batch) >= commit_batch_size:
+                                if not await _persist_with_db_retry(history_batch):
+                                    if halted_status is None:
+                                        halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                                    break
+                                history_batch.clear()
+                                if retrieved_total % 5000 == 0:
+                                    gc.collect(0)
+                                await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
+
+                            now_t = time.time()
+                            if (
+                                retrieved_total in (1, 10, 25, 50, 100, 250, 500)
+                                or (retrieved_total % 500 == 0)
+                                or (now_t - last_emit_t >= 0.4)
+                            ):
+                                last_emit_t = now_t
+                                elapsed = max(0.05, now_t - start_t)
+                                denom = min(target_limit, actual_available) if (target_known and actual_available > 0) else target_limit
+                                pct = min(99.9, round((retrieved_total / max(1, denom)) * 100.0, 1))
+                                spd = round(retrieved_total / elapsed, 1)
+                                eta_val = max(0, int((denom - retrieved_total) / spd)) if (spd > 0 and denom > retrieved_total) else None
+                                scan_info["speed"] = spd
+                                scan_info["eta_seconds"] = eta_val
+                                scan_info["percent"] = pct
+                                if retrieved_total in (500, 2500) and preview_members and self.db and hasattr(self.db, "batch_upsert_member_reputation"):
+                                    pv_payload = self._build_member_reputation_payload(norm_gid, preview_members)
+                                    self._track_bg_task(self.db.batch_upsert_member_reputation(norm_gid, pv_payload))
+                                await _safe_update_status("PROCESSING", "RETRIEVING")
+                                await asyncio.sleep(0)
+                        else:
+                            iter_completed_cleanly = True
+
+                        if halted_status:
+                            if halted_status in ("CANCELLED", "PAUSED") and history_batch:
+                                # Commit whatever clean messages were already fetched before pause/cancel
+                                if await _persist_with_db_retry(history_batch, allow_during_halt=True):
+                                    history_batch.clear()
+                                else:
+                                    retrieved_total = persisted_total
+                                    scan_info["retrieved_count"] = persisted_total
+                                    scan_info["scanned"] = persisted_total
+                                    history_batch.clear()
+                            break
+
+                        if history_batch:
+                            if not await _persist_with_db_retry(history_batch):
+                                if halted_status in ("CANCELLED", "PAUSED") and history_batch:
+                                    if await _persist_with_db_retry(history_batch, allow_during_halt=True):
+                                        history_batch.clear()
+                                        break
+                                if halted_status is None:
+                                    halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                                retrieved_total = persisted_total
+                                scan_info["retrieved_count"] = persisted_total
+                                scan_info["scanned"] = persisted_total
+                                break
+                            history_batch.clear()
+
+                        if iter_completed_cleanly and (attempt_yielded < remaining or attempt_yielded == 0 or retrieved_total >= target_limit):
+                            accessible_history_exhausted = (attempt_yielded < remaining or attempt_yielded == 0)
+                            break
+
+                except Exception as exc:
+                    cat, ui_state, suggested_wait = self._classify_scan_exception(exc)
+
+                    # Persist any already-fetched clean batch first ONLY if failure is not DB;
+                    # rewind fetch_offset_id & retrieved_total back to last committed offset if uncommitted rows couldn't persist!
+                    if cat != "DB_TRANSIENT" and history_batch:
+                        if await _persist_with_db_retry(history_batch):
+                            history_batch.clear()
+                        else:
+                            # Reset fetch cursor to last verified DB cursor so uncommitted items are re-fetched cleanly
+                            fetch_offset_id = current_offset_id
+                            retrieved_total = persisted_total
+                            scan_info["retrieved_count"] = persisted_total
+                            scan_info["scanned"] = persisted_total
+                            history_batch.clear()
+                    elif cat == "DB_TRANSIENT":
+                        # Do NOT discard history_batch; retry DB commit cleanly!
+                        if await _persist_with_db_retry(history_batch):
+                            history_batch.clear()
+                            consec_net_errors = 0
+                            continue
+                        halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                        break
 
                     retry_count += 1
                     scan_info["retry_count"] = retry_count
-                    wait_sec = min(int(getattr(fwe, "seconds", 30) or 30) + 1, 900)
-                    if retry_count > max_retries:
+
+                    if cat == "AUTH_FAILED":
+                        scan_info["error"] = f"Telegram authentication/session invalid ({type(exc).__name__}): {exc}"
+                        failed_total += 1
                         halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
-                        scan_info["error"] = f"Telegram FloodWait limit exceeded after {retry_count} retries ({wait_sec}s)"
+                        if self.db and hasattr(self.db, "log_scan_failure"):
+                            await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "auth", scan_info["error"], retry_count)
+                        break
+
+                    if cat == "PERMISSION_DENIED":
+                        scan_info["error"] = f"Telegram permission restriction: {exc}"
+                        failed_total += 1
+                        halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "PERMISSION_DENIED"
                         if self.db and hasattr(self.db, "log_scan_failure"):
                             await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "retrieval", scan_info["error"], retry_count)
                         break
 
-                    logger.warning(f"FloodWait during deep scan {job_id}: sleeping {wait_sec}s and resuming from cursor #{current_offset_id}")
-                    scan_info["status"] = "RETRYING"
-                    scan_info["phase"] = "RETRYING"
-                    if self.db and hasattr(self.db, "update_scan_job_progress"):
-                        await self.db.update_scan_job_progress(
-                            job_id,
-                            status="RETRYING",
-                            phase="RETRYING",
-                            cursor_offset_id=current_offset_id,
-                            retry_count=retry_count,
-                            error_info=f"FloodWait ({wait_sec}s) — resuming automatically from cursor #{current_offset_id}",
-                        )
-                    await self.emit_telemetry("deep_scan_progress", {
-                        "job_id": job_id,
-                        "group_id": raw_gid,
-                        "norm_group_id": norm_gid,
-                        "status": "RETRYING",
-                        "phase": "RETRYING",
-                        "sleep": wait_sec,
-                        "cursor_offset_id": current_offset_id,
-                        "retry_count": retry_count,
-                        "scanned": retrieved_total,
-                        "persisted_count": persisted_total,
-                    })
-                    for _ in range(wait_sec):
-                        if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
-                            halted_status = "CANCELLED"
+                    if cat == "FLOOD_WAIT":
+                        consec_floods += 1
+                        wait_sec = suggested_wait
+                        if retry_count > max_lifetime_retries or consec_floods > max_consec_floods:
+                            halted_status = "PAUSED" if persisted_total > 0 else "FAILED"
+                            scan_info["error"] = f"Telegram FloodWait limit reached ({wait_sec}s requested after {consec_floods} waits — cursor #{current_offset_id} preserved)"
+                            if self.db and hasattr(self.db, "log_scan_failure"):
+                                await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "flood_wait", scan_info["error"], retry_count)
                             break
-                        if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                        if wait_sec > 3600:
+                            # Honor extreme waits by pausing cleanly rather than sitting in HTTP worker for >1 hour
                             halted_status = "PAUSED"
+                            scan_info["error"] = f"Telegram requested {wait_sec}s FloodWait — paused safely at cursor #{current_offset_id} for resume"
                             break
-                        await asyncio.sleep(1)
-                    if halted_status:
-                        break
-                    scan_info["status"] = "PROCESSING"
-                    scan_info["phase"] = "RETRIEVING"
-                    continue
+                        logger.warning(f"FloodWait during deep scan {job_id}: sleeping {wait_sec}s and resuming from cursor #{current_offset_id}")
+                        msg_fw = f"Waiting for Telegram rate limit ({wait_sec}s) — resuming automatically from cursor #{current_offset_id}"
+                        await _safe_update_status("WAITING_FOR_TELEGRAM", "WAITING_FOR_TELEGRAM", msg_fw)
+                        halt_wait = await _sleep_interruptible(wait_sec)
+                        if halt_wait:
+                            halted_status = halt_wait
+                            break
+                        # Rewind fetch_offset_id strictly to last committed cursor so nothing is ever skipped
+                        fetch_offset_id = current_offset_id
+                        await _safe_update_status("PROCESSING", "RETRIEVING", "")
+                        continue
 
-                except (ChannelPrivateError, ChatAdminRequiredError, UserBannedInChannelError) as perm_err:
-                    if history_batch:
-                        b_len = len(history_batch)
-                        await _commit_batch(history_batch, b_len)
-                        history_batch.clear()
-                    scan_info["error"] = f"Telegram permission restriction: {perm_err}"
-                    failed_total += 1
-                    halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "PERMISSION_DENIED"
+                    # NETWORK_TRANSIENT or UNKNOWN_TRANSIENT
+                    consec_net_errors += 1
                     if self.db and hasattr(self.db, "log_scan_failure"):
-                        await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "retrieval", scan_info["error"], retry_count)
-                    break
-
-                except (ConnectionError, TimeoutError, OSError, RPCError) as net_err:
-                    if history_batch:
-                        b_len = len(history_batch)
-                        await _commit_batch(history_batch, b_len)
-                        history_batch.clear()
-                    retry_count += 1
-                    scan_info["retry_count"] = retry_count
-                    if self.db and hasattr(self.db, "log_scan_failure"):
-                        await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "retrieval", str(net_err), retry_count)
-                    if retry_count <= 5 and attempt_yielded > 0:
-                        backoff = min(30, 2 ** retry_count)
-                        scan_info["status"] = "RETRYING"
-                        if self.db and hasattr(self.db, "update_scan_job_progress"):
-                            await self.db.update_scan_job_progress(
-                                job_id,
-                                status="RETRYING",
-                                phase="RETRYING",
-                                retry_count=retry_count,
-                                cursor_offset_id=current_offset_id,
-                                error_info=f"Transient RPC/network error ({net_err}) — retrying in {backoff}s",
-                            )
-                        await asyncio.sleep(backoff)
                         try:
-                            await self.ensure_connected()
+                            await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "retrieval", f"{type(exc).__name__}: {exc}", retry_count)
                         except Exception:
                             pass
-                        scan_info["status"] = "PROCESSING"
+                    if retry_count <= max_lifetime_retries and consec_net_errors <= max_consec_net:
+                        backoff = min(60, 2 ** min(consec_net_errors, 6))
+                        err_net = f"Transient connection/RPC issue ({type(exc).__name__}) — retrying in {backoff}s (attempt {consec_net_errors}/{max_consec_net})"
+                        logger.warning(f"Scan {job_id} transient error: {err_net} | {exc}")
+                        await _safe_update_status("RETRYING_CONNECTION", "RETRYING_CONNECTION", err_net)
+                        halt_wait = await _sleep_interruptible(backoff)
+                        if halt_wait:
+                            halted_status = halt_wait
+                            break
+                        try:
+                            await self.ensure_connected()
+                            if use_raw_history and group_entity:
+                                input_peer = await asyncio.wait_for(self.client.get_input_entity(group_entity), timeout=15.0)
+                        except Exception:
+                            pass
+                        fetch_offset_id = current_offset_id
+                        await _safe_update_status("PROCESSING", "RETRIEVING", "")
                         continue
-                    scan_info["error"] = str(net_err)
+
+                    scan_info["error"] = f"Exhausted {consec_net_errors} consecutive retrieval retries ({type(exc).__name__}): {exc}"
                     failed_total += 1
                     halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
                     break
 
-                # Commit trailing batch after stream pass completes or halts
-                if history_batch:
-                    b_len = len(history_batch)
-                    await _commit_batch(history_batch, b_len)
+            # Flush any trailing validated batch cleanly on exit
+            if history_batch and halted_status not in ("FAILED", "PERMISSION_DENIED"):
+                flush_on_halt = halted_status in ("CANCELLED", "PAUSED")
+                if await _persist_with_db_retry(history_batch, allow_during_halt=flush_on_halt):
                     history_batch.clear()
+                else:
+                    retrieved_total = persisted_total
+                    scan_info["retrieved_count"] = persisted_total
+                    scan_info["scanned"] = persisted_total
+                    history_batch.clear()
+                    if halted_status is None:
+                        halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
 
-                if halted_status:
-                    break
-
-                # Exit cleanly once stream yields fewer messages than requested (history exhausted) or completes
-                if iter_completed_cleanly and (attempt_yielded < remaining or attempt_yielded == 0 or retrieved_total >= target_limit):
-                    break
-
-            # Handle explicit Cancel or Pause before running full Stage D analysis
+            # Handle explicit Cancel, Pause, or Permission failure before Stage D analysis
             if halted_status == "CANCELLED":
                 scan_info["status"] = "CANCELLED"
                 scan_info["phase"] = "CANCELLED"
@@ -1422,6 +1936,7 @@ class SuperBanEngine:
                         cursor_offset_id=current_offset_id,
                         min_msg_id=min_msg_seen,
                         max_msg_id=max_msg_seen,
+                        last_committed_batch=batch_seq,
                         percent=scan_info.get("percent", 0.0),
                         unique_members=scan_info.get("unique_members", 0),
                     )
@@ -1435,15 +1950,17 @@ class SuperBanEngine:
                         job_id,
                         status="PAUSED",
                         phase="PAUSED",
-                        cancellation_status="User paused scan (Resume ready from committed cursor)",
+                        cancellation_status=scan_info.get("error") or "Scan paused with verified checkpoint cursor",
                         processed_count=retrieved_total,
                         retrieved_count=retrieved_total,
                         persisted_count=persisted_total,
                         cursor_offset_id=current_offset_id,
                         min_msg_id=min_msg_seen,
                         max_msg_id=max_msg_seen,
+                        last_committed_batch=batch_seq,
                         percent=scan_info.get("percent", 0.0),
                         unique_members=scan_info.get("unique_members", 0),
+                        error_info=scan_info.get("error"),
                     )
                 if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
                     await self.db.upsert_historical_group_cursor(norm_gid, cursor_offset_id=current_offset_id, scan_status="PAUSED")
@@ -1459,6 +1976,8 @@ class SuperBanEngine:
                         processed_count=retrieved_total,
                         retrieved_count=retrieved_total,
                         persisted_count=persisted_total,
+                        cursor_offset_id=current_offset_id,
+                        last_committed_batch=batch_seq,
                     )
             else:
                 # ═══════════════════════════════════════════════════════
@@ -1485,6 +2004,8 @@ class SuperBanEngine:
                     "persisted_count": persisted_total,
                     "analysed_count": analysed_total,
                     "pending_analysis_count": persisted_total,
+                    "last_committed_batch": batch_seq,
+                    "last_checkpoint_at": scan_info.get("last_checkpoint_at"),
                     "total": min(target_limit, actual_available) if target_known else target_limit,
                     "status": "PROCESSING",
                     "phase": "ANALYSING",
@@ -1672,7 +2193,6 @@ class SuperBanEngine:
                         rows.clear()
                         reply_lookup.clear()
 
-                        # Keep social_edges memory strictly bounded by flushing incrementally at 25,000 edges
                         if len(social_edges) >= 25000 and hasattr(self.db, "batch_record_social_interactions"):
                             edge_tuples = [
                                 (
@@ -1685,7 +2205,6 @@ class SuperBanEngine:
                             await self.db.batch_record_social_interactions(edge_tuples)
                             social_edges.clear()
 
-                        # Memory ceiling guard if unique senders ever exceed 65,000
                         if len(member_aggregates) > MAX_INMEM_MEMBERS:
                             one_timers = [uid for uid, mv in member_aggregates.items() if mv["message_count"] <= 1]
                             if one_timers:
@@ -1718,6 +2237,8 @@ class SuperBanEngine:
                             "persisted_count": persisted_total,
                             "analysed_count": analysed_total,
                             "pending_analysis_count": max(0, persisted_total - analysed_total),
+                            "last_committed_batch": batch_seq,
+                            "last_checkpoint_at": scan_info.get("last_checkpoint_at"),
                             "total": min(target_limit, actual_available) if target_known else target_limit,
                             "percent": 99.0 if persisted_total and analysed_total >= persisted_total else scan_info.get("percent", 50.0),
                             "unique_members": len(member_aggregates),
@@ -1727,7 +2248,6 @@ class SuperBanEngine:
                         })
                         await asyncio.sleep(0)
                 elif fallback_records:
-                    # Fallback path only for unit test mocks lacking keyset DB queries
                     local_reply_map = {int(rec["message_id"]): int(rec.get("user_id") or 0) for rec in fallback_records if rec.get("user_id")}
                     for rec in fallback_records:
                         _ingest_row_into_aggregates(
@@ -1745,21 +2265,35 @@ class SuperBanEngine:
                     fallback_records.clear()
 
         except asyncio.CancelledError:
-            halted_status = "CANCELLED"
-            scan_info["status"] = "CANCELLED"
-            scan_info["phase"] = "CANCELLED"
+            # Flush clean validated messages if possible before exit; otherwise preserve last committed cursor
+            if history_batch:
+                try:
+                    await _commit_batch(history_batch, len(history_batch))
+                    history_batch.clear()
+                except Exception:
+                    pass
+            halted_status = "PAUSED" if getattr(self, "_shutting_down", False) else "CANCELLED"
+            scan_info["status"] = halted_status
+            scan_info["phase"] = halted_status
             if self.db and hasattr(self.db, "update_scan_job_progress"):
                 try:
                     await self.db.update_scan_job_progress(
                         job_id,
-                        status="CANCELLED",
-                        phase="CANCELLED",
-                        error_info="Scan task cancelled during shutdown/abort",
+                        status="FAILED" if getattr(self, "_shutting_down", False) else "CANCELLED",
+                        phase=halted_status,
+                        error_info=(
+                            "Server restarted during processing (Resume available from cursor)"
+                            if getattr(self, "_shutting_down", False)
+                            else "Scan task cancelled during shutdown/abort"
+                        ),
                         processed_count=retrieved_total,
                         retrieved_count=retrieved_total,
                         persisted_count=persisted_total,
                         analysed_count=analysed_total,
                         cursor_offset_id=current_offset_id,
+                        min_msg_id=min_msg_seen,
+                        max_msg_id=max_msg_seen,
+                        last_committed_batch=batch_seq,
                     )
                 except Exception:
                     pass
@@ -1769,23 +2303,27 @@ class SuperBanEngine:
             self._active_deep_scans_in_flight.discard(norm_gid)
             raise
         except Exception as e:
-            logger.error(f"Error in deep scan pipeline for group {raw_gid}: {e}", exc_info=True)
+            logger.error(f"Unexpected error in deep scan pipeline for group {raw_gid}: {e}", exc_info=True)
             scan_info["error"] = str(e)
             halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
             scan_info["status"] = halted_status
             scan_info["phase"] = "FAILED"
             if self.db and hasattr(self.db, "update_scan_job_progress"):
-                await self.db.update_scan_job_progress(
-                    job_id,
-                    status=halted_status,
-                    phase="FAILED",
-                    error_info=str(e),
-                    processed_count=retrieved_total,
-                    retrieved_count=retrieved_total,
-                    persisted_count=persisted_total,
-                    analysed_count=analysed_total,
-                    cursor_offset_id=current_offset_id,
-                )
+                try:
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        status=halted_status,
+                        phase="FAILED",
+                        error_info=str(e),
+                        processed_count=retrieved_total,
+                        retrieved_count=retrieved_total,
+                        persisted_count=persisted_total,
+                        analysed_count=analysed_total,
+                        cursor_offset_id=current_offset_id,
+                        last_committed_batch=batch_seq,
+                    )
+                except Exception:
+                    pass
             await self.emit_telemetry("deep_scan_error", {
                 "job_id": job_id,
                 "group_id": raw_gid,
@@ -1796,6 +2334,12 @@ class SuperBanEngine:
                 "cursor_offset_id": current_offset_id,
                 "status": halted_status,
             })
+        finally:
+            if isinstance(self.client, TelegramClient) and prev_flood_threshold is not None:
+                try:
+                    self.client.flood_sleep_threshold = prev_flood_threshold
+                except Exception:
+                    pass
 
         try:
             # ═══════════════════════════════════════════════════════
@@ -1877,6 +2421,12 @@ class SuperBanEngine:
                     percent=fin_pct,
                     unique_members=scan_info["unique_members"],
                     error_info=scan_info.get("error"),
+                    recovery_info={
+                        "storage_gid": storage_gid,
+                        "newly_inserted": newly_inserted_total,
+                        "auto_resume": bool(auto_resume),
+                        "accessible_history_exhausted": bool(accessible_history_exhausted),
+                    },
                 )
             if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
                 await self.db.upsert_historical_group_cursor(
@@ -1911,9 +2461,12 @@ class SuperBanEngine:
                 "failed_count": failed_total,
                 "skipped_count": skipped_total,
                 "cursor_offset_id": current_offset_id,
+                "last_committed_batch": batch_seq,
+                "last_checkpoint_at": scan_info.get("last_checkpoint_at"),
                 "target_limit": target_limit,
                 "total_available": actual_available,
                 "target_known": target_known,
+                "accessible_history_exhausted": bool(accessible_history_exhausted),
                 "unique_members": scan_info["unique_members"],
                 "social_edges_count": len(social_edges),
                 "status": final_status,
@@ -1925,15 +2478,28 @@ class SuperBanEngine:
             await self.emit_telemetry("deep_scan_complete", summary)
             if final_status == "COMPLETED" and final_members and self.db and not getattr(self.db, "_closed", False):
                 async def _guarded_saved_sync():
-                    try:
-                        if self.db and not getattr(self.db, "_closed", False):
-                            await self.sync_deep_scan_to_saved_chat(raw_gid, note=f"Autonomous {job_type} completion backup")
-                    except Exception:
-                        pass
-                asyncio.create_task(_guarded_saved_sync())
+                    if self.db and not getattr(self.db, "_closed", False):
+                        await self.sync_deep_scan_to_saved_chat(raw_gid, note=f"Autonomous {job_type} completion backup")
+                self._track_bg_task(_guarded_saved_sync())
 
             return summary
         finally:
+            _unclean_states = (
+                "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING",
+                "ANALYSING", "VERIFYING", "RETRYING", "WAITING_FOR_TELEGRAM",
+                "RETRYING_CONNECTION", "DATABASE_RETRY", "RECOVERING_JOB",
+            )
+            if scan_info.get("status") in _unclean_states:
+                is_shutdown = bool(getattr(self, "_shutting_down", False))
+                scan_info["status"] = "PAUSED" if is_shutdown else "FAILED"
+                scan_info["phase"] = scan_info["status"]
+                scan_info["worker_crashed"] = not is_shutdown
+                if not scan_info.get("error"):
+                    scan_info["error"] = (
+                        "Paused during server shutdown (resumable from verified checkpoint)"
+                        if is_shutdown
+                        else "Scan worker stopped unexpectedly (resumable from verified checkpoint)"
+                    )
             member_aggregates.clear()
             social_edges.clear()
             username_to_user.clear()
@@ -2100,15 +2666,51 @@ class SuperBanEngine:
         return {"cancelled": True, "group_id": group_id, "jobs": list(set(cancelled_jobs))}
 
     async def get_deep_scan_status(self, group_id: int) -> Dict[str, Any]:
-        """Retrieve progress, pipeline stage counts, cursor position, and resumability for a group scan."""
+        """Retrieve progress, stage counts, checkpoint details, and real worker liveness for a group scan."""
         norm_gid = self.normalize_gid(group_id)
         abs_gid = abs(int(group_id)) if str(group_id).lstrip("-").isdigit() else norm_gid
-        mem_info = self.active_deep_scans.get(norm_gid) or self.active_deep_scans.get(abs_gid)
-        if mem_info and mem_info.get("status") in (
+        task_ref = getattr(self, "active_deep_scan_tasks", {}).get(norm_gid) or getattr(self, "active_deep_scan_tasks", {}).get(abs_gid)
+        is_worker_alive = (norm_gid in getattr(self, "_active_deep_scans_in_flight", set())) or (
+            task_ref is not None and not task_ref.done()
+        )
+        active_state_names = (
             "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING",
-            "ANALYSING", "VERIFYING", "RETRYING", "PAUSED", "PARTIALLY_COMPLETED",
-            "CANCELLED", "FAILED"
-        ):
+            "ANALYSING", "VERIFYING", "RETRYING", "WAITING_FOR_TELEGRAM",
+            "RETRYING_CONNECTION", "DATABASE_RETRY", "RECOVERING_JOB",
+        )
+        mem_info = self.active_deep_scans.get(norm_gid) or self.active_deep_scans.get(abs_gid)
+        if mem_info and mem_info.get("status") in active_state_names + ("PAUSED", "PARTIALLY_COMPLETED", "CANCELLED", "FAILED"):
+            st = mem_info.get("status", "PROCESSING")
+            raw_hb = mem_info.get("last_checkpoint_at") or mem_info.get("last_activity") or mem_info.get("start_time")
+            last_hb = 0.0
+            if isinstance(raw_hb, (int, float)):
+                last_hb = float(raw_hb)
+            elif isinstance(raw_hb, str) and raw_hb.strip():
+                try:
+                    last_hb = float(raw_hb)
+                except ValueError:
+                    try:
+                        parsed_dt = datetime.fromisoformat(raw_hb.replace("Z", "+00:00"))
+                        if parsed_dt.tzinfo is None:
+                            # Handle naive timestamps regardless of whether caller used local or UTC clock
+                            local_ts = parsed_dt.timestamp()
+                            utc_ts = parsed_dt.replace(tzinfo=timezone.utc).timestamp()
+                            now_epoch = time.time()
+                            last_hb = utc_ts if abs(now_epoch - utc_ts) < abs(now_epoch - local_ts) else local_ts
+                        else:
+                            last_hb = parsed_dt.timestamp()
+                    except Exception:
+                        last_hb = 0.0
+            stale_mem_worker = bool(mem_info.get("worker_crashed")) or (
+                not is_worker_alive and last_hb > 0 and (time.time() - last_hb) > 15.0
+            )
+            # Downgrade in-memory active state if task crashed or heartbeat stalled without live worker
+            if st in active_state_names and stale_mem_worker:
+                st = "FAILED"
+                mem_info["status"] = "FAILED"
+                mem_info["phase"] = "FAILED"
+                mem_info["error"] = mem_info.get("error") or "Scan worker stopped unexpectedly (Resume available from verified checkpoint)"
+            effective_alive = is_worker_alive or (st in active_state_names and not stale_mem_worker)
             target_tot = mem_info.get("target_limit") or mem_info.get("total") or 100000
             scanned_cnt = mem_info.get("scanned", 0)
             t_known = bool(mem_info.get("target_known"))
@@ -2116,7 +2718,6 @@ class SuperBanEngine:
             denom = min(target_tot, t_avail) if (t_known and t_avail > 0) else target_tot
             calc_pct = round((scanned_cnt / denom) * 100, 1) if denom > 0 else 0.0
             cur_id = int(mem_info.get("cursor_offset_id") or 0)
-            st = mem_info.get("status", "PROCESSING")
             return {
                 "job_id": mem_info.get("job_id"),
                 "job_type": mem_info.get("job_type", "reputation_scan"),
@@ -2132,20 +2733,23 @@ class SuperBanEngine:
                 "failed_count": mem_info.get("failed_count", 0),
                 "skipped_count": mem_info.get("skipped_count", 0),
                 "cursor_offset_id": cur_id,
+                "last_committed_batch": int(mem_info.get("last_committed_batch") or 0),
+                "last_checkpoint_at": mem_info.get("last_checkpoint_at"),
                 "retry_count": mem_info.get("retry_count", 0),
                 "total": denom if t_known else target_tot,
                 "target_limit": target_tot,
                 "total_available": t_avail,
                 "target_known": t_known,
                 "percent": mem_info.get("percent", calc_pct),
-                "speed": mem_info.get("speed", 0.0),
-                "eta_seconds": mem_info.get("eta_seconds"),
+                "speed": mem_info.get("speed", 0.0) if (st in active_state_names and effective_alive) else 0.0,
+                "eta_seconds": mem_info.get("eta_seconds") if (st in active_state_names and effective_alive) else None,
                 "unique_members": mem_info.get("unique_members", 0),
                 "status": st,
                 "phase": mem_info.get("phase", st),
-                "resumable": bool(cur_id > 0 and st in ("PAUSED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED")),
+                "worker_alive": effective_alive,
+                "resumable": bool((cur_id > 0 or int(mem_info.get("persisted_count") or 0) > 0) and st in ("PAUSED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED")),
                 "start_time": mem_info.get("start_time"),
-                "last_activity": time.time(),
+                "last_activity": mem_info.get("last_checkpoint_at") or time.time(),
                 "error": mem_info.get("error"),
             }
 
@@ -2158,6 +2762,13 @@ class SuperBanEngine:
             calc_pct = round((scanned_cnt / denom) * 100, 1) if denom > 0 else 0.0
             cur_id = int(db_job.get("cursor_offset_id") or 0)
             st = db_job.get("status", default_status)
+            ph = db_job.get("phase", st)
+            err_msg = db_job.get("error_info")
+            # Reconcile dead worker jobs when worker is not running in this process
+            if st in active_state_names and not is_worker_alive:
+                st = "FAILED"
+                ph = "FAILED"
+                err_msg = err_msg or "Worker stopped before completion (Resume available from verified checkpoint)"
             rec_info = db_job.get("recovery_info") if isinstance(db_job.get("recovery_info"), dict) else {}
             return {
                 "job_id": db_job["job_id"],
@@ -2174,27 +2785,38 @@ class SuperBanEngine:
                 "failed_count": int(db_job.get("failed_count") or 0),
                 "skipped_count": int(db_job.get("skipped_count") or 0),
                 "cursor_offset_id": cur_id,
+                "last_committed_batch": int(db_job.get("last_committed_batch") or 0),
+                "last_checkpoint_at": db_job.get("last_checkpoint_at"),
                 "retry_count": int(db_job.get("retry_count") or 0),
                 "total": denom if t_known else tot,
                 "target_limit": tot,
                 "total_available": t_avail,
                 "target_known": t_known,
                 "percent": db_job.get("percent", calc_pct),
-                "speed": db_job.get("speed", 0.0),
-                "eta_seconds": db_job.get("eta_seconds"),
+                "speed": db_job.get("speed", 0.0) if is_worker_alive else 0.0,
+                "eta_seconds": db_job.get("eta_seconds") if is_worker_alive else None,
                 "unique_members": db_job.get("unique_members", 0),
                 "status": st,
-                "phase": db_job.get("phase", st),
+                "phase": ph,
+                "worker_alive": is_worker_alive,
                 "resumable": bool((cur_id > 0 or int(db_job.get("persisted_count") or 0) > 0) and st in ("PAUSED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED")),
                 "start_time": db_job.get("started_at"),
                 "last_activity": db_job.get("last_checkpoint_at") or db_job.get("completed_at") or db_job.get("heartbeat_at") or db_job.get("updated_at"),
-                "error": db_job.get("error_info"),
+                "error": err_msg,
             }
 
         if self.db and hasattr(self.db, "get_active_scan_job_for_target"):
             active_db_job = await self.db.get_active_scan_job_for_target(group_id)
             if active_db_job:
-                return _format_db_job(active_db_job, "PROCESSING")
+                formatted = _format_db_job(active_db_job, "PROCESSING")
+                if not is_worker_alive and active_db_job.get("status") in active_state_names and hasattr(self.db, "update_scan_job_progress"):
+                    await self.db.update_scan_job_progress(
+                        active_db_job["job_id"],
+                        status="FAILED",
+                        phase="FAILED",
+                        error_info=formatted["error"],
+                    )
+                return formatted
 
         if self.db and hasattr(self.db, "get_latest_scan_job_for_target"):
             latest_db_job = await self.db.get_latest_scan_job_for_target(group_id)
@@ -2219,16 +2841,19 @@ class SuperBanEngine:
                 "failed_count": mem_info.get("failed_count", 0),
                 "skipped_count": mem_info.get("skipped_count", 0),
                 "cursor_offset_id": mem_info.get("cursor_offset_id", 0),
+                "last_committed_batch": int(mem_info.get("last_committed_batch") or 0),
+                "last_checkpoint_at": mem_info.get("last_checkpoint_at"),
                 "total": target_tot,
                 "target_limit": target_tot,
                 "total_available": mem_info.get("total_available", 0),
                 "target_known": bool(mem_info.get("target_known")),
                 "percent": mem_info.get("percent", calc_pct),
-                "speed": mem_info.get("speed", 0.0),
-                "eta_seconds": mem_info.get("eta_seconds"),
+                "speed": mem_info.get("speed", 0.0) if is_worker_alive else 0.0,
+                "eta_seconds": mem_info.get("eta_seconds") if is_worker_alive else None,
                 "unique_members": mem_info.get("unique_members", 0),
                 "status": mem_info.get("status", "IDLE"),
                 "phase": mem_info.get("phase", mem_info.get("status", "IDLE")),
+                "worker_alive": is_worker_alive,
                 "resumable": False,
                 "start_time": mem_info.get("start_time"),
                 "last_activity": time.time(),
@@ -2249,10 +2874,13 @@ class SuperBanEngine:
             "failed_count": 0,
             "skipped_count": 0,
             "cursor_offset_id": 0,
+            "last_committed_batch": 0,
+            "last_checkpoint_at": None,
             "total": 100000,
             "target_limit": 100000,
             "total_available": 0,
             "target_known": False,
+            "worker_alive": False,
             "resumable": False,
             "percent": 0.0,
             "speed": 0.0,
@@ -6321,16 +6949,19 @@ class SuperBanEngine:
             except Exception as vc_err:
                 logger.debug(f"Shutdown VC disconnect note: {vc_err}")
 
-        # 3. Cancel active siphon / dispatch / drip / media tasks and await cleanup
+        # 3. Cancel active deep_scan / siphon / dispatch / drip / media tasks and await cleanup
         for task_id in list(getattr(self, "active_siphon_tasks", {}).keys()):
             self._cancel_siphon_tasks.add(task_id)
         for task_id in list(getattr(self, "active_dispatch_tasks", {}).keys()):
             self._cancel_dispatch_tasks.add(task_id)
-        for gid in list(getattr(self, "active_deep_scans", {}).keys()):
-            self._cancel_deep_scans.add(gid)
+        for gid, info in list(getattr(self, "active_deep_scans", {}).items()):
+            self._pause_deep_scans.add(gid)
+            if isinstance(info, dict) and info.get("status") not in ("COMPLETED", "PAUSED", "CANCELLED", "FAILED"):
+                info["error"] = "Paused during server shutdown (resumable from committed cursor)"
 
         tasks_to_cancel: List[asyncio.Task] = []
         for pool in (
+            getattr(self, "active_deep_scan_tasks", {}),
             getattr(self, "active_siphon_tasks", {}),
             getattr(self, "active_dispatch_tasks", {}),
             getattr(self, "active_drip_tasks", {}),
@@ -6340,10 +6971,14 @@ class SuperBanEngine:
                 if isinstance(t, asyncio.Task) and not t.done():
                     t.cancel()
                     tasks_to_cancel.append(t)
+        for t in list(getattr(self, "_bg_tasks", ())):
+            if isinstance(t, asyncio.Task) and not t.done():
+                t.cancel()
+                tasks_to_cancel.append(t)
 
         if tasks_to_cancel:
             try:
-                await asyncio.wait_for(asyncio.gather(*tasks_to_cancel, return_exceptions=True), timeout=min(3.5, timeout))
+                await asyncio.wait_for(asyncio.gather(*tasks_to_cancel, return_exceptions=True), timeout=min(4.0, timeout))
             except Exception:
                 pass
 

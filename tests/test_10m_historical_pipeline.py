@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 import ssl
 import tempfile
 import unittest
@@ -8,13 +9,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from telethon import TelegramClient
 from telethon.errors import FloodWaitError
-from telethon.tl.types import Channel
+from telethon.tl.types import Channel, InputPeerChannel, Message, MessageEmpty, PeerChannel
 
 from core.db import DatabaseManager
 from core.engine import SuperBanEngine
 from core.pg_adapter import (
     PG_SCHEMA_STATEMENTS,
+    PostgresPoolWrapper,
     coerce_pg_param_by_type,
     is_postgres_url,
     parse_pg_dsn_and_ssl,
@@ -561,6 +564,439 @@ class Test10MHistoricalPipeline(unittest.TestCase):
             res_cur = await client.request("GET", "/api/messages/deep_scan/cursors", headers=headers)
             self.assertEqual(res_cur.status, 200)
             self.assertIn("cursors", res_cur.json())
+
+        asyncio.run(_run())
+
+    def test_09_transient_disconnect_zero_yield_and_floodwait_state_telemetry(self):
+        async def _run():
+            mock_client = MagicMock()
+            mock_client.is_connected.return_value = True
+            mock_client.is_user_authorized = AsyncMock(return_value=True)
+            mock_client.connect = AsyncMock(return_value=None)
+            all_msgs = self._make_fake_msgs(300, start_id=1)
+            mock_client.get_messages = AsyncMock(return_value=SimpleNamespace(total=300))
+            attempts = {"n": 0}
+            seen_states = []
+            sleep_calls = []
+
+            async def _fake_sleep(secs):
+                sleep_calls.append(secs)
+                return None
+
+            async def _iter_flaky(entity, limit=100, offset_id=0, wait_time=0):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    # Immediate disconnect before any message is yielded (previously caused instant abort!)
+                    raise ConnectionError("Temporary MTProto DC socket reset")
+                yielded = 0
+                for m in all_msgs:
+                    if offset_id and m.id >= offset_id:
+                        continue
+                    yield m
+                    yielded += 1
+                    if attempts["n"] == 2 and yielded == 120:
+                        raise asyncio.TimeoutError("RPC read timeout")
+                    if attempts["n"] == 3 and yielded == 100:
+                        raise FloodWaitError(request=None, capture=45)
+                    if yielded >= limit:
+                        break
+
+            mock_client.iter_messages = _iter_flaky
+            engine = SuperBanEngine(mock_client, self.db)
+
+            async def _capture_emit(evt, payload):
+                if evt == "deep_scan_progress":
+                    seen_states.append((payload.get("status"), payload.get("sleep")))
+
+            engine.emit_telemetry = _capture_emit
+            group = SimpleNamespace(id=-100888111001, title="Flaky Connection Group")
+
+            with patch("core.engine.asyncio.sleep", side_effect=_fake_sleep):
+                summary = await engine.deep_scan_group_messages(group, limit=300, batch_size=100)
+
+            self.assertEqual(summary["status"], "COMPLETED")
+            self.assertEqual(summary["persisted_count"], 300)
+            self.assertEqual(summary["analysed_count"], 300)
+            self.assertGreaterEqual(attempts["n"], 4)
+            state_names = {s for s, _ in seen_states}
+            self.assertIn("RETRYING_CONNECTION", state_names)
+            self.assertIn("WAITING_FOR_TELEGRAM", state_names)
+            # Confirm full 45s FloodWait honored (45 x 1s interruptible ticks)
+            self.assertGreaterEqual(sum(1 for x in sleep_calls if x == 1), 45)
+            rows = self.db.conn.execute(
+                "SELECT message_id FROM intercepted_messages WHERE group_id = -100888111001 ORDER BY message_id ASC"
+            ).fetchall()
+            self.assertEqual([r[0] for r in rows], list(range(1, 301)))
+
+        asyncio.run(_run())
+
+    def test_10_database_batch_failure_preserves_ram_batch_and_pg_pool_heal(self):
+        async def _run():
+            # Sub-test A: Transient SQLite lock on batch 2 must hold history_batch in RAM & retry cleanly
+            mock_client = MagicMock()
+            mock_client.is_connected.return_value = True
+            mock_client.is_user_authorized = AsyncMock(return_value=True)
+            all_msgs = self._make_fake_msgs(300, start_id=1)
+            mock_client.get_messages = AsyncMock(return_value=SimpleNamespace(total=300))
+
+            async def _iter(entity, limit=100, offset_id=0, wait_time=0):
+                yielded = 0
+                for m in all_msgs:
+                    if offset_id and m.id >= offset_id:
+                        continue
+                    yield m
+                    yielded += 1
+                    if yielded >= limit:
+                        break
+
+            mock_client.iter_messages = _iter
+            engine = SuperBanEngine(mock_client, self.db)
+            seen_states = []
+
+            async def _capture_emit(evt, payload):
+                if evt == "deep_scan_progress":
+                    seen_states.append(payload.get("status"))
+
+            engine.emit_telemetry = _capture_emit
+            orig_batch_save = self.db.batch_save_intercepted_messages
+            save_calls = {"n": 0}
+
+            async def _flaky_batch_save(rows):
+                save_calls["n"] += 1
+                # Inject 2 transient lock errors on batch #2
+                if save_calls["n"] in (2, 3):
+                    raise sqlite3.OperationalError("database is locked")
+                return await orig_batch_save(rows)
+
+            self.db.batch_save_intercepted_messages = _flaky_batch_save
+            group = SimpleNamespace(id=-100888111002, title="DB Retry Group")
+
+            with patch("core.engine.asyncio.sleep", new=AsyncMock(return_value=None)):
+                summary = await engine.deep_scan_group_messages(group, limit=300, batch_size=100)
+
+            self.assertEqual(summary["status"], "COMPLETED")
+            self.assertEqual(summary["persisted_count"], 300)
+            self.assertEqual(summary["failed_count"], 0)
+            self.assertIn("DATABASE_RETRY", seen_states)
+            rows = self.db.conn.execute(
+                "SELECT message_id FROM intercepted_messages WHERE group_id = -100888111002 ORDER BY message_id ASC"
+            ).fetchall()
+            self.assertEqual([r[0] for r in rows], list(range(1, 301)))
+
+            # Sub-test B: PostgresPoolWrapper broken-pool reset & automatic retry
+            pg = PostgresPoolWrapper("postgresql://u:p@pg.example.com/kage")
+            log = []
+            pool_insts = []
+
+            class _HealingPool:
+                def __init__(self, pool_idx):
+                    self.pool_idx = pool_idx
+                    self.calls = 0
+
+                class _Ctx:
+                    def __init__(self, parent):
+                        self.parent = parent
+
+                    async def __aenter__(self):
+                        self.parent.calls += 1
+                        if self.parent.pool_idx <= 2:
+                            raise ConnectionError("connection is closed")
+                        return SimpleNamespace(fetchrow=AsyncMock(return_value=(1,)))
+
+                    async def __aexit__(self, *args):
+                        return False
+
+                def acquire(self):
+                    return self._Ctx(self)
+
+                async def close(self):
+                    log.append(("closed", self.pool_idx))
+
+            async def _fake_ensure_pool():
+                if pg.pool is None:
+                    p = _HealingPool(len(pool_insts) + 1)
+                    pool_insts.append(p)
+                    pg.pool = p
+                return pg.pool
+
+            pg.ensure_pool = _fake_ensure_pool
+            with patch("core.pg_adapter.asyncio.sleep", new=AsyncMock(return_value=None)):
+                row = await pg.fetchone("SELECT 1")
+            self.assertEqual(row, (1,))
+            self.assertEqual(log, [("closed", 1), ("closed", 2)])
+
+        asyncio.run(_run())
+
+    def test_11_worker_crash_reconciliation_and_server_restart_auto_recovery(self):
+        async def _run():
+            # Part A: Orphaned PROCESSING job with dead worker reconciles honestly to FAILED + resumable
+            all_msgs = self._make_fake_msgs(300, start_id=1)
+            await self.db.batch_save_intercepted_messages([
+                {
+                    "group_id": -100888111003,
+                    "group_title": "Restart Auto Recovery Group",
+                    "message_id": m.id,
+                    "user_id": m.sender_id,
+                    "full_name": "User",
+                    "username": f"u{m.sender_id}",
+                    "text": m.raw_text,
+                    "date_sent": m.date,
+                    "event_type": "message",
+                }
+                for m in all_msgs[:100]  # IDs 201..300 committed before crash
+            ])
+            await self.db.create_scan_job("job_restart_auto_1", "100k_reputation", -100888111003, "Restart Auto Recovery Group", 300)
+            # Deliberately store an optimistic cursor (180) ahead of actual committed DB min (201)
+            await self.db.update_scan_job_progress(
+                "job_restart_auto_1",
+                status="PROCESSING",
+                phase="RETRIEVING",
+                processed_count=100,
+                retrieved_count=100,
+                persisted_count=100,
+                cursor_offset_id=180,
+                min_msg_id=201,
+                max_msg_id=300,
+                last_committed_batch=1,
+                recovery_info={"storage_gid": -100888111003, "auto_resume": True},
+            )
+
+            mock_client = MagicMock()
+            mock_client.is_connected.return_value = True
+            mock_client.is_user_authorized = AsyncMock(return_value=True)
+            group = SimpleNamespace(id=-100888111003, title="Restart Auto Recovery Group")
+            mock_client.get_entity = AsyncMock(return_value=group)
+            mock_client.get_messages = AsyncMock(return_value=SimpleNamespace(total=300))
+
+            observed_resume_offsets = []
+
+            async def _iter(entity, limit=100, offset_id=0, wait_time=0):
+                observed_resume_offsets.append(offset_id)
+                yielded = 0
+                for m in all_msgs:
+                    if offset_id and m.id >= offset_id:
+                        continue
+                    yield m
+                    yielded += 1
+                    if yielded >= limit:
+                        break
+
+            mock_client.iter_messages = _iter
+
+            # Step 1: Status check on fresh engine reconciles dead DB PROCESSING job -> FAILED
+            pre_engine = SuperBanEngine(mock_client, self.db)
+            st = await pre_engine.get_deep_scan_status(-100888111003)
+            self.assertEqual(st["status"], "FAILED")
+            self.assertFalse(st["worker_alive"])
+            self.assertTrue(st["resumable"])
+
+            # Step 2: Simulate full DB + engine restart recovery
+            restarted_db = DatabaseManager(self.db_path)
+            restarted_engine = SuperBanEngine(mock_client, restarted_db)
+            resumed_n = await restarted_engine.recover_and_resume_interrupted_scans()
+            self.assertEqual(resumed_n, 1)
+
+            task = restarted_engine.active_deep_scan_tasks.get(restarted_engine.normalize_gid(-100888111003))
+            self.assertIsNotNone(task)
+            await asyncio.wait_for(task, timeout=10.0)
+
+            # Verified DB min bound (201) overrode optimistic cursor (180), saving 1..200 with zero gap!
+            self.assertEqual(observed_resume_offsets[0], 201)
+            rows = restarted_db.conn.execute(
+                "SELECT message_id FROM intercepted_messages WHERE group_id = -100888111003 ORDER BY message_id ASC"
+            ).fetchall()
+            self.assertEqual([r[0] for r in rows], list(range(1, 301)))
+            final_st = await restarted_engine.get_deep_scan_status(-100888111003)
+            self.assertEqual(final_st["status"], "COMPLETED")
+            self.assertEqual(final_st["persisted_count"], 300)
+            restarted_db.close()
+
+        asyncio.run(_run())
+
+    def test_12_concurrent_duplicate_guard_and_multi_group_concurrent_scans(self):
+        async def _run():
+            msgs_a = self._make_fake_msgs(200, start_id=1)
+            msgs_b = self._make_fake_msgs(150, start_id=1001)
+            grp_a = SimpleNamespace(id=-100888111004, title="Concurrent Alpha")
+            grp_b = SimpleNamespace(id=-100888111005, title="Concurrent Beta")
+
+            mock_client = MagicMock()
+            mock_client.is_connected.return_value = True
+            mock_client.is_user_authorized = AsyncMock(return_value=True)
+            mock_client.get_messages = AsyncMock(return_value=SimpleNamespace(total=200))
+
+            async def _get_ent(gid):
+                return grp_a if abs(int(gid)) in (888111004, 100888111004) else grp_b
+
+            async def _iter(entity, limit=100, offset_id=0, wait_time=0):
+                pool = msgs_a if entity.id == grp_a.id else msgs_b
+                yielded = 0
+                for m in pool:
+                    if offset_id and m.id >= offset_id:
+                        continue
+                    await asyncio.sleep(0.002)
+                    yield m
+                    yielded += 1
+                    if yielded >= limit:
+                        break
+
+            mock_client.iter_messages = _iter
+            engine = SuperBanEngine(mock_client, self.db)
+            engine.get_group_entity = _get_ent
+
+            app = create_app(engine)
+            client = _InProcessAsgiClient(app)
+            token = "test_concurrent_owner_token"
+            OPERATOR_SESSIONS[token] = {"username": "archfiend000", "role": "owner", "expires": 9999999999.0}
+            headers = {"Authorization": f"Bearer {token}"}
+
+            # Launch simultaneous API starts on Group A + Group B, plus duplicate tap on Group A
+            r_a1, r_b1 = await asyncio.gather(
+                client.request("POST", "/api/messages/deep_scan", headers=headers, json_data={"group_id": grp_a.id, "limit": 200, "batch_size": 100}),
+                client.request("POST", "/api/messages/deep_scan", headers=headers, json_data={"group_id": grp_b.id, "limit": 150, "batch_size": 100}),
+            )
+            self.assertEqual(r_a1.json()["status"], "started")
+            self.assertEqual(r_b1.json()["status"], "started")
+
+            # Duplicate request against running Group A must be deduplicated cleanly
+            r_a_dup = await client.request("POST", "/api/messages/deep_scan", headers=headers, json_data={"group_id": grp_a.id, "limit": 200})
+            self.assertEqual(r_a_dup.json()["status"], "already_running")
+
+            # Wait for both concurrent background scan tasks to finish cleanly
+            for gid in (grp_a.id, grp_b.id):
+                t = engine.active_deep_scan_tasks.get(engine.normalize_gid(gid))
+                if t:
+                    await asyncio.wait_for(t, timeout=15.0)
+
+            rows_a = self.db.conn.execute("SELECT message_id FROM intercepted_messages WHERE group_id = ? ORDER BY message_id ASC", (grp_a.id,)).fetchall()
+            rows_b = self.db.conn.execute("SELECT message_id FROM intercepted_messages WHERE group_id = ? ORDER BY message_id ASC", (grp_b.id,)).fetchall()
+            self.assertEqual([r[0] for r in rows_a], list(range(1, 201)))
+            self.assertEqual([r[0] for r in rows_b], list(range(1001, 1151)))
+
+            cur_a = await self.db.get_historical_group_cursor(grp_a.id)
+            cur_b = await self.db.get_historical_group_cursor(grp_b.id)
+            self.assertEqual(cur_a["scan_status"], "COMPLETED")
+            self.assertEqual(cur_b["scan_status"], "COMPLETED")
+
+            r_rec = await client.request("POST", "/api/messages/deep_scan/recover", headers=headers)
+            self.assertEqual(r_rec.status, 200)
+            self.assertEqual(r_rec.json()["status"], "recovery_checked")
+
+        asyncio.run(_run())
+
+    def test_13_concurrent_live_ingestion_during_historical_scan(self):
+        async def _run():
+            mock_client = MagicMock()
+            mock_client.is_connected.return_value = True
+            mock_client.is_user_authorized = AsyncMock(return_value=True)
+            all_msgs = self._make_fake_msgs(200, start_id=1)
+            mock_client.get_messages = AsyncMock(return_value=SimpleNamespace(total=200))
+            engine = SuperBanEngine(mock_client, self.db)
+            group = SimpleNamespace(id=-100888111006, title="Live Overlap Channel")
+            live_written = {"done": False}
+
+            async def _iter(entity, limit=100, offset_id=0, wait_time=0):
+                for idx, m in enumerate(all_msgs[:limit], 1):
+                    if idx == 100 and not live_written["done"]:
+                        live_written["done"] = True
+                        # Simulate real-time live message arriving mid-historical-scan
+                        await engine.db.batch_save_intercepted_messages([{
+                            "group_id": group.id,
+                            "group_title": group.title,
+                            "message_id": 201,
+                            "user_id": 9999,
+                            "full_name": "Live Poster",
+                            "username": "liveposter",
+                            "text": "Realtime message during deep scan",
+                            "date_sent": datetime.now(timezone.utc),
+                            "event_type": "message",
+                        }])
+                    yield m
+
+            mock_client.iter_messages = _iter
+            summary = await engine.deep_scan_group_messages(group, limit=200, batch_size=100)
+            self.assertEqual(summary["status"], "COMPLETED")
+            rows = self.db.conn.execute(
+                "SELECT message_id FROM intercepted_messages WHERE group_id = ? ORDER BY message_id ASC",
+                (group.id,),
+            ).fetchall()
+            self.assertEqual([r[0] for r in rows], list(range(1, 202)))
+
+        asyncio.run(_run())
+
+    def test_14_raw_get_history_traverses_message_empty_holes_and_two_step_eof(self):
+        class _FakeRawTelegramClient(TelegramClient):
+            def __init__(self, pages):
+                # Deliberately bypass TelegramClient.__init__ so no real socket/session DB is opened
+                self._pages = pages
+                self._call_idx = 0
+                self.flood_sleep_threshold = 20
+                self._event_builders = []
+
+            def is_connected(self):
+                return True
+
+            async def is_user_authorized(self):
+                return True
+
+            async def connect(self):
+                return None
+
+            async def get_input_entity(self, entity):
+                return InputPeerChannel(channel_id=1888111007, access_hash=12345)
+
+            async def get_messages(self, entity, limit=0):
+                return SimpleNamespace(total=7)
+
+            async def __call__(self, request):
+                idx = self._call_idx
+                self._call_idx += 1
+                if idx < len(self._pages):
+                    return self._pages[idx]
+                return SimpleNamespace(messages=[], users=[], chats=[], count=7)
+
+        async def _run():
+            peer = PeerChannel(channel_id=1888111007)
+            base_dt = datetime.now(timezone.utc)
+            real_300 = Message(id=300, peer_id=peer, date=base_dt, message="Real 300")
+            real_299 = Message(id=299, peer_id=peer, date=base_dt, message="Real 299")
+            hole_298 = MessageEmpty(id=298, peer_id=peer)
+            hole_297 = MessageEmpty(id=297, peer_id=peer)
+            hole_296 = MessageEmpty(id=296, peer_id=peer)
+            real_295 = Message(id=295, peer_id=peer, date=base_dt, message="Real 295")
+            real_294 = Message(id=294, peer_id=peer, date=base_dt, message="Real 294")
+
+            # Page 2 has ONLY MessageEmpty holes (which old Telethon _MessagesIter stopped on!).
+            # Also Page 4 transiently returns empty once, followed by Page 3 recovery (or Page 4+5 EOF).
+            pages = [
+                SimpleNamespace(messages=[real_300, real_299, hole_298], users=[], chats=[], count=7),
+                SimpleNamespace(messages=[hole_297, hole_296], users=[], chats=[], count=7),
+                SimpleNamespace(messages=[real_295, real_294], users=[], chats=[], count=7),
+                SimpleNamespace(messages=[], users=[], chats=[], count=7),
+                SimpleNamespace(messages=[], users=[], chats=[], count=7),
+            ]
+            raw_client = _FakeRawTelegramClient(pages)
+            engine = SuperBanEngine(raw_client, self.db)
+            chan = Channel(
+                id=1888111007,
+                title="Raw History Hole Channel",
+                photo=MagicMock(),
+                date=base_dt,
+            )
+
+            with patch("core.engine.asyncio.sleep", new=AsyncMock(return_value=None)):
+                summary = await engine.deep_scan_group_messages(chan, limit=500, batch_size=100)
+
+            self.assertEqual(summary["status"], "COMPLETED")
+            self.assertTrue(summary["accessible_history_exhausted"])
+            self.assertEqual(summary["persisted_count"], 4)
+            self.assertEqual(summary["skipped_count"], 3)
+            # Two-step empty verification ensures verify_resp was also checked (5 total GetHistoryRequest calls)
+            self.assertEqual(raw_client._call_idx, 5)
+            rows = self.db.conn.execute(
+                "SELECT message_id FROM intercepted_messages WHERE group_id = -1001888111007 ORDER BY message_id ASC"
+            ).fetchall()
+            self.assertEqual([r[0] for r in rows], [294, 295, 299, 300])
 
         asyncio.run(_run())
 

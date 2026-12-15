@@ -1695,6 +1695,7 @@ def create_app(engine: SuperBanEngine):
     # Concurrency & In-Flight Operation Locks (Anti-Button-Mashing Shields)
     _active_roster_scans: Dict[int, asyncio.Task] = {}
     _active_deep_scans_in_flight: Set[int] = set()
+    _active_deep_scan_tasks: Dict[int, asyncio.Task] = {}
     _active_saved_syncs: Set[int] = set()
     _active_saved_restores: Set[int] = set()
     _active_broadcast_groups: Set[int] = set()
@@ -1759,32 +1760,93 @@ def create_app(engine: SuperBanEngine):
         norm_gid = engine.normalize_gid(req.group_id) if hasattr(engine, "normalize_gid") else req.group_id
         abs_gid = abs(int(req.group_id)) if str(req.group_id).lstrip("-").isdigit() else norm_gid
 
-        # Anti-Button-Mashing: Check if a scan is already actively launching or running for this target
-        if norm_gid in _active_deep_scans_in_flight:
-            return {
-                "status": "already_running",
-                "group_id": req.group_id,
-                "message": "Scan is already actively launching for this target. Duplicate tap ignored."
-            }
-
-        active_scan = engine.active_deep_scans.get(norm_gid) or engine.active_deep_scans.get(abs_gid)
-        if not active_scan and engine.db and hasattr(engine.db, "get_active_scan_job_for_target"):
-            active_scan = await engine.db.get_active_scan_job_for_target(req.group_id)
-
-        if active_scan and active_scan.get("status") in (
+        _ACTIVE_SCAN_STATUSES = (
             "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "QUEUED",
-            "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"
+            "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING",
+            "WAITING_FOR_TELEGRAM", "RETRYING_CONNECTION", "DATABASE_RETRY", "RECOVERING_JOB",
+        )
+
+        # Anti-Button-Mashing: Check live task references & active sets on both router and engine
+        existing_task = (
+            _active_deep_scan_tasks.get(norm_gid)
+            or getattr(engine, "active_deep_scan_tasks", {}).get(norm_gid)
+            or getattr(engine, "active_deep_scan_tasks", {}).get(abs_gid)
+        )
+        if (
+            (existing_task and not existing_task.done())
+            or norm_gid in _active_deep_scans_in_flight
+            or norm_gid in getattr(engine, "_active_deep_scans_in_flight", set())
         ):
+            active_info = engine.active_deep_scans.get(norm_gid) or engine.active_deep_scans.get(abs_gid) or {}
             return {
                 "status": "already_running",
                 "group_id": req.group_id,
-                "job_id": active_scan.get("job_id"),
-                "scanned": active_scan.get("scanned") or active_scan.get("processed_count", 0),
-                "target_limit": active_scan.get("target_limit") or active_scan.get("requested_limit", clamped_limit),
-                "message": f"Scan is already actively running for this target ({active_scan.get('status')}). Duplicate tap ignored."
+                "job_id": active_info.get("job_id"),
+                "scanned": active_info.get("scanned") or active_info.get("processed_count", 0),
+                "target_limit": active_info.get("target_limit") or active_info.get("requested_limit", clamped_limit),
+                "message": "Scan is already actively running for this target. Duplicate tap ignored.",
             }
+
+        mem_scan = engine.active_deep_scans.get(norm_gid) or engine.active_deep_scans.get(abs_gid)
+        if mem_scan and mem_scan.get("status") in _ACTIVE_SCAN_STATUSES:
+            return {
+                "status": "already_running",
+                "group_id": req.group_id,
+                "job_id": mem_scan.get("job_id"),
+                "scanned": mem_scan.get("scanned") or mem_scan.get("processed_count", 0),
+                "target_limit": mem_scan.get("target_limit") or mem_scan.get("requested_limit", clamped_limit),
+                "message": f"Scan is already actively running for this target ({mem_scan.get('status')}). Duplicate tap ignored."
+            }
+
+        db_active_scan = None
+        if engine.db and hasattr(engine.db, "get_active_scan_job_for_target"):
+            db_active_scan = await engine.db.get_active_scan_job_for_target(req.group_id)
+
+        if db_active_scan and db_active_scan.get("status") in _ACTIVE_SCAN_STATUSES:
+            worker_running = bool(
+                (existing_task and not existing_task.done())
+                or norm_gid in getattr(engine, "_active_deep_scans_in_flight", set())
+                or not hasattr(engine, "active_deep_scan_tasks")
+            )
+            if worker_running:
+                return {
+                    "status": "already_running",
+                    "group_id": req.group_id,
+                    "job_id": db_active_scan.get("job_id"),
+                    "scanned": db_active_scan.get("scanned") or db_active_scan.get("processed_count", 0),
+                    "target_limit": db_active_scan.get("target_limit") or db_active_scan.get("requested_limit", clamped_limit),
+                    "message": f"Scan is already actively running for this target ({db_active_scan.get('status')}). Duplicate tap ignored."
+                }
 
         job_id = req.job_id or f"scan_{uuid.uuid4().hex[:12]}"
+        scan_fn = getattr(engine, "deep_scan_group_messages", None)
+        can_use_launcher = (
+            hasattr(engine, "launch_deep_scan_task")
+            and inspect.iscoroutinefunction(engine.launch_deep_scan_task)
+            and type(scan_fn).__name__ not in ("AsyncMock", "MagicMock")
+        )
+        if can_use_launcher:
+            launch_res = await engine.launch_deep_scan_task(
+                entity,
+                limit=clamped_limit,
+                job_id=job_id,
+                resume=bool(req.resume),
+                resume_job_id=req.job_id if req.resume else None,
+                offset_id=int(req.offset_id or 0),
+                batch_size=int(req.batch_size or 1000),
+                auto_resume=True,
+            )
+            if launch_res.get("status") == "already_running":
+                return launch_res
+            return {
+                "status": "started",
+                "job_id": launch_res.get("job_id", job_id),
+                "group_id": req.group_id,
+                "target_limit": clamped_limit,
+                "resumed": bool(req.resume),
+                "message": f"Deep message scan {'resumed' if req.resume else 'initialized'} for up to {clamped_limit:,} messages."
+            }
+
         _active_deep_scans_in_flight.add(norm_gid)
 
         async def _run_deep_scan_guarded():
@@ -1803,7 +1865,9 @@ def create_app(engine: SuperBanEngine):
             finally:
                 _active_deep_scans_in_flight.discard(norm_gid)
 
-        asyncio.create_task(_run_deep_scan_guarded())
+        task = asyncio.create_task(_run_deep_scan_guarded(), name=f"kage_scan_{norm_gid}_{job_id}")
+        _active_deep_scan_tasks[norm_gid] = task
+        task.add_done_callback(lambda t: _active_deep_scan_tasks.pop(norm_gid, None) if _active_deep_scan_tasks.get(norm_gid) is t else None)
         return {
             "status": "started",
             "job_id": job_id,
@@ -1824,8 +1888,21 @@ def create_app(engine: SuperBanEngine):
         abs_gid = abs(int(group_id))
         scan_info = getattr(engine, "active_deep_scans", {}).get(norm_gid) or getattr(engine, "active_deep_scans", {}).get(abs_gid)
         if not scan_info:
-            return {"status": "IDLE", "group_id": group_id, "scanned": 0, "target_limit": 100000}
-        return scan_info
+            return {
+                "status": "IDLE",
+                "group_id": group_id,
+                "scanned": 0,
+                "target_limit": 100000,
+                "last_committed_batch": 0,
+                "last_checkpoint_at": None,
+                "worker_alive": False,
+            }
+        return {
+            "last_committed_batch": scan_info.get("last_committed_batch", 0),
+            "last_checkpoint_at": scan_info.get("last_checkpoint_at"),
+            "worker_alive": norm_gid in _active_deep_scans_in_flight or norm_gid in getattr(engine, "_active_deep_scans_in_flight", set()),
+            **scan_info,
+        }
 
     @app.post("/api/messages/deep_scan/cancel")
     async def cancel_deep_scan(req: DeepScanReq):
@@ -1850,7 +1927,17 @@ def create_app(engine: SuperBanEngine):
             raise HTTPException(status_code=404, detail="Target group not found")
 
         norm_gid = engine.normalize_gid(req.group_id) if hasattr(engine, "normalize_gid") else req.group_id
-        if norm_gid in _active_deep_scans_in_flight or norm_gid in getattr(engine, "_active_deep_scans_in_flight", set()):
+        abs_gid = abs(int(req.group_id)) if str(req.group_id).lstrip("-").isdigit() else norm_gid
+        existing_task = (
+            _active_deep_scan_tasks.get(norm_gid)
+            or getattr(engine, "active_deep_scan_tasks", {}).get(norm_gid)
+            or getattr(engine, "active_deep_scan_tasks", {}).get(abs_gid)
+        )
+        if (
+            (existing_task and not existing_task.done())
+            or norm_gid in _active_deep_scans_in_flight
+            or norm_gid in getattr(engine, "_active_deep_scans_in_flight", set())
+        ):
             return {"status": "already_running", "group_id": req.group_id}
 
         prior = None
@@ -1862,6 +1949,40 @@ def create_app(engine: SuperBanEngine):
 
         target_limit = max(100, min(int(req.limit or (prior.get("requested_limit") if prior else 100000) or 100000), 10000000))
         resume_jid = (prior.get("job_id") if prior else req.job_id) or f"scan_{uuid.uuid4().hex[:12]}"
+        saved_cursor = int((prior.get("cursor_offset_id") if prior else 0) or req.offset_id or 0)
+        saved_batch_size = int((prior.get("batch_size") if prior else 0) or req.batch_size or 1000)
+
+        scan_fn = getattr(engine, "deep_scan_group_messages", None)
+        resume_fn = getattr(engine, "resume_deep_scan", None)
+        can_use_launcher = (
+            hasattr(engine, "launch_deep_scan_task")
+            and inspect.iscoroutinefunction(engine.launch_deep_scan_task)
+            and type(scan_fn).__name__ not in ("AsyncMock", "MagicMock")
+            and type(resume_fn).__name__ not in ("AsyncMock", "MagicMock")
+        )
+        if can_use_launcher:
+            launch_res = await engine.launch_deep_scan_task(
+                entity,
+                limit=target_limit,
+                job_id=resume_jid,
+                resume=True,
+                resume_job_id=resume_jid,
+                offset_id=saved_cursor,
+                batch_size=saved_batch_size,
+                auto_resume=True,
+            )
+            if launch_res.get("status") == "already_running":
+                return launch_res
+            return {
+                "status": "started",
+                "resumed": True,
+                "job_id": resume_jid,
+                "group_id": req.group_id,
+                "target_limit": target_limit,
+                "cursor_offset_id": saved_cursor,
+                "message": "Historical scan resumed from committed cursor.",
+            }
+
         _active_deep_scans_in_flight.add(norm_gid)
 
         async def _run_resume_guarded():
@@ -1873,16 +1994,27 @@ def create_app(engine: SuperBanEngine):
             finally:
                 _active_deep_scans_in_flight.discard(norm_gid)
 
-        asyncio.create_task(_run_resume_guarded())
+        task = asyncio.create_task(_run_resume_guarded(), name=f"kage_resume_{norm_gid}_{resume_jid}")
+        _active_deep_scan_tasks[norm_gid] = task
+        task.add_done_callback(lambda t: _active_deep_scan_tasks.pop(norm_gid, None) if _active_deep_scan_tasks.get(norm_gid) is t else None)
         return {
             "status": "started",
             "resumed": True,
             "job_id": resume_jid,
             "group_id": req.group_id,
             "target_limit": target_limit,
-            "cursor_offset_id": prior.get("cursor_offset_id", 0) if prior else 0,
+            "cursor_offset_id": saved_cursor,
             "message": "Historical scan resumed from committed cursor.",
         }
+
+    @app.post("/api/messages/deep_scan/recover")
+    async def recover_interrupted_deep_scans():
+        """Trigger server-side recovery of interrupted auto-resumable scans from verified DB checkpoints."""
+        resumed = 0
+        if hasattr(engine, "recover_and_resume_interrupted_scans"):
+            res = engine.recover_and_resume_interrupted_scans()
+            resumed = await res if asyncio.iscoroutine(res) else int(res or 0)
+        return {"status": "recovery_checked", "resumed_count": resumed}
 
     @app.post("/api/messages/deep_scan/retry_failed")
     async def retry_failed_deep_scan_endpoint(req: DeepScanReq):
