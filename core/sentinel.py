@@ -53,14 +53,16 @@ class SentinelShield:
             "spammers_blocked_on_join": 0,
             "spam_messages_nuked": 0,
             "raids_deflected": 0,
-            "active_shields": 0
+            "active_shields": 0,
+            "background_errors": 0
         }
         
-        # Sub-Millisecond In-Memory Caches for Zero-Latency Event Dispatch
+        # Sub-Millisecond In-Memory Caches for Zero-Latency Event Dispatch (bounded for 512MB containers)
         self._sender_cache: Dict[int, Dict[str, Any]] = {}
         self._chat_title_cache: Dict[int, str] = {}
         self._member_rep_cache: Dict[Tuple[int, int], Tuple[float, Dict[str, Any]]] = {}
         self._recent_msg_cache: Dict[int, Dict[str, Any]] = {}
+        self._bg_tasks: Set[asyncio.Task] = set()
 
         # Durable Ingestion Queue & Background Retry Task
         self._ingestion_retry_queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
@@ -71,6 +73,59 @@ class SentinelShield:
         self._handlers_registered = False
         self._active_handlers: List[Any] = []
         self._init_handlers()
+
+    @staticmethod
+    def _trim_cache(cache_dict: Dict[Any, Any], max_size: int, trim_count: int = 250):
+        if len(cache_dict) > max_size:
+            for k in list(cache_dict.keys())[:trim_count]:
+                cache_dict.pop(k, None)
+
+    def _spawn_guarded_task(self, coro) -> Optional[asyncio.Task]:
+        try:
+            task = asyncio.create_task(coro)
+        except Exception:
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return None
+        self._bg_tasks.add(task)
+
+        def _on_done(t: asyncio.Task):
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc:
+                    self.stats["background_errors"] = int(self.stats.get("background_errors", 0)) + 1
+                    if self.engine and hasattr(self.engine, "sync_metrics"):
+                        self.engine.sync_metrics["failed_operations"] = int(self.engine.sync_metrics.get("failed_operations", 0)) + 1
+                    logger.debug(f"Sentinel background task error ({type(exc).__name__}): {exc}")
+
+        task.add_done_callback(_on_done)
+        return task
+
+    async def shutdown(self, timeout: float = 3.0):
+        """Gracefully detach handlers, drain retry queue briefly, and cancel background tasks."""
+        if self._retry_worker_task and not self._retry_worker_task.done():
+            try:
+                if not self._ingestion_retry_queue.empty():
+                    await asyncio.wait_for(self._ingestion_retry_queue.join(), timeout=min(1.5, timeout))
+            except Exception:
+                pass
+            self._retry_worker_task.cancel()
+            try:
+                await asyncio.wait_for(self._retry_worker_task, timeout=1.0)
+            except Exception:
+                pass
+        pending = [t for t in list(self._bg_tasks) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=min(1.5, timeout))
+            except Exception:
+                pass
+        self._bg_tasks.clear()
 
     def _ensure_retry_worker(self):
         if self._retry_worker_task and not self._retry_worker_task.done():
@@ -251,7 +306,7 @@ class SentinelShield:
 
         async def on_new_message(event):
             # Non-blocking concurrent pipeline: Telethon update loop returns instantly
-            asyncio.create_task(self._process_incoming_message(event))
+            self._spawn_guarded_task(self._process_incoming_message(event))
         _bind_handler(events.NewMessage, on_new_message)
 
         async def on_message_deleted(event):
@@ -288,7 +343,7 @@ class SentinelShield:
                                 "timestamp": time.strftime("%H:%M:%S", time.localtime())
                             })
                             for rec in records:
-                                asyncio.create_task(self._check_deleted_siphon(rec))
+                                self._spawn_guarded_task(self._check_deleted_siphon(rec))
                         # Record audit for unintercepted deletions (observable but uncaptured before deletion)
                         matched_mids = {r.get("message_id") for r in records} if records else set()
                         for did in deleted_ids:
@@ -711,6 +766,7 @@ class SentinelShield:
                             "is_premium": is_p,
                             "is_verified": is_v
                         }
+                        self._trim_cache(self._sender_cache, 2500, 300)
                         full_name = fn
                         username = un
                         updated_sender = True
@@ -753,7 +809,7 @@ class SentinelShield:
             # Record activity for analytics heatmap in background (never blocks)
             now_dt = time.localtime()
             if self.db and group_id:
-                asyncio.create_task(self.db.record_activity(group_id, now_dt.tm_hour, now_dt.tm_wday))
+                self._spawn_guarded_task(self.db.record_activity(group_id, now_dt.tm_hour, now_dt.tm_wday))
 
             sender = getattr(event, 'sender', None)
             raw_sid = getattr(event, 'sender_id', None)
@@ -859,6 +915,7 @@ class SentinelShield:
                         "is_premium": is_premium,
                         "is_verified": is_verified
                     }
+                    self._trim_cache(self._sender_cache, 2500, 300)
             elif sender_id and sender_id in self._sender_cache:
                 c = self._sender_cache[sender_id]
                 sender = c.get("sender")
@@ -1038,7 +1095,9 @@ class SentinelShield:
 
             # Background async enrichment: If sender or title needs resolution, resolve in background
             if (not sender and sender_id and sender_id not in self._sender_cache) or not group_title:
-                asyncio.create_task(self._bg_enrich_message(event, group_id, sender_id, msg_id))
+                self._spawn_guarded_task(self._bg_enrich_message(event, group_id, sender_id, msg_id))
+            self._trim_cache(self._chat_title_cache, 400, 50)
+            self._trim_cache(self._member_rep_cache, 3000, 400)
 
             # Ghost Media Vault preservation runs asynchronously without delaying DB row or live WS
             async def _bg_save_media_vault(ev, gid, gtitle, snd_id, fname, dtext, minfo, already_persisted):

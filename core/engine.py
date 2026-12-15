@@ -194,7 +194,10 @@ class SuperBanEngine:
             "last_catch_up_at": None,
             "last_sync_latency_ms": None,
             "reconnect_attempts": 0,
+            "failed_operations": 0,
+            "started_at": time.time(),
         }
+        self._shutting_down: bool = False
         self._outbound_sent_messages: Dict[Tuple[int, int], Dict[str, Any]] = {}
         self._mtproto_watchdog_task: Optional[asyncio.Task] = None
         self._mtproto_watchdog_stop: bool = False
@@ -565,9 +568,15 @@ class SuperBanEngine:
                 norm = normalize_telegram_role(p_tl)
                 roles_map[admin_user.id] = norm
             self._group_roles_cache[gid] = {'roles': roles_map, 'time': time.time()}
+            if len(self._group_roles_cache) > 200:
+                for old_k in list(self._group_roles_cache.keys())[:40]:
+                    self._group_roles_cache.pop(old_k, None)
             if not hasattr(self, '_admins_cache'):
                 self._admins_cache = {}
             self._admins_cache[gid] = {'admins': set(roles_map.keys()), 'time': time.time()}
+            if len(self._admins_cache) > 200:
+                for old_k in list(self._admins_cache.keys())[:40]:
+                    self._admins_cache.pop(old_k, None)
         except Exception as e:
             logger.warning(f"Authoritative admin discovery warning: {e}")
             # 2. Basic chat fallback: GetFullChatRequest
@@ -1066,6 +1075,23 @@ class SuperBanEngine:
                 await self.db.batch_save_intercepted_messages(history_batch)
                 history_batch.clear()
 
+        except asyncio.CancelledError:
+            scan_info["status"] = "CANCELLED"
+            if self.db and hasattr(self.db, "update_scan_job_progress"):
+                try:
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        status="CANCELLED",
+                        error_info="Scan task cancelled during shutdown/abort",
+                        processed_count=scan_info["scanned"]
+                    )
+                except Exception:
+                    pass
+            member_aggregates.clear()
+            msg_sender_map.clear()
+            social_edges.clear()
+            username_to_user.clear()
+            raise
         except FloodWaitError as fwe:
             logger.warning(f"FloodWait during deep scan: Sleeping {fwe.seconds}s...")
             scan_info["status"] = f"FLOOD_WAIT ({fwe.seconds}s)"
@@ -1165,6 +1191,20 @@ class SuperBanEngine:
         await self.emit_telemetry("deep_scan_complete", summary)
         if scan_info["status"] == "COMPLETED" and final_members:
             asyncio.create_task(self.sync_deep_scan_to_saved_chat(raw_gid, note="Autonomous 100k scan completion backup"))
+
+        # Explicitly release large temporary 100K message/member structures for low-RAM containers
+        member_aggregates.clear()
+        msg_sender_map.clear()
+        social_edges.clear()
+        username_to_user.clear()
+        final_members.clear()
+        completed_keys = [
+            k for k, v in list(self.active_deep_scans.items())
+            if isinstance(v, dict) and v.get("status") in ("COMPLETED", "FAILED", "CANCELLED")
+        ]
+        if len(completed_keys) > 20:
+            for old_k in completed_keys[:-20]:
+                self.active_deep_scans.pop(old_k, None)
         return summary
 
     def _build_member_reputation_payload(self, group_id: int, aggregates: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -2588,6 +2628,9 @@ class SuperBanEngine:
             res = InputGroupCall(id=call.id, access_hash=call.access_hash)
         
         self._call_input_cache[gid] = {'input': res, 'time': time.time()}
+        if len(self._call_input_cache) > 200:
+            for old_k in list(self._call_input_cache.keys())[:40]:
+                self._call_input_cache.pop(old_k, None)
         return res
 
     def has_audio_stream(self, group_id: Optional[int] = None) -> bool:
@@ -5406,6 +5449,67 @@ class SuperBanEngine:
             "dm_sent_to_owner": dm_sent,
             "timestamp": now_str
         }
+
+    async def async_shutdown(self, timeout: float = 10.0):
+        """Gracefully halt background tasks, preserve active recordings, and disconnect VC sessions."""
+        self._shutting_down = True
+        self.stop_mtproto_watchdog()
+        if hasattr(self, "recon_scheduler") and self.recon_scheduler:
+            try:
+                self.recon_scheduler.stop()
+            except Exception:
+                pass
+
+        # 1. Finalize any active VC recordings cleanly so audio files remain valid & retryable
+        for gid, rec in list(getattr(self, "active_vc_recordings", {}).items()):
+            if isinstance(rec, dict) and rec.get("state") in ("RECORDING", "PAUSED"):
+                try:
+                    await asyncio.wait_for(
+                        self.stop_vc_recording(gid, recording_id=rec.get("id"), auto_upload=False),
+                        timeout=min(4.0, timeout),
+                    )
+                except Exception as rec_err:
+                    logger.warning(f"Shutdown VC recording finalize note ({gid}): {rec_err}")
+
+        # 2. Leave active voice call cleanly without blocking shutdown
+        if getattr(self, "active_vc_session", None):
+            try:
+                await asyncio.wait_for(self._leave_voice_call_internal(auto_send_saved=False), timeout=min(3.5, timeout))
+            except Exception as vc_err:
+                logger.debug(f"Shutdown VC disconnect note: {vc_err}")
+
+        # 3. Cancel active siphon / dispatch / drip / media tasks and await cleanup
+        for task_id in list(getattr(self, "active_siphon_tasks", {}).keys()):
+            self._cancel_siphon_tasks.add(task_id)
+        for task_id in list(getattr(self, "active_dispatch_tasks", {}).keys()):
+            self._cancel_dispatch_tasks.add(task_id)
+        for gid in list(getattr(self, "active_deep_scans", {}).keys()):
+            self._cancel_deep_scans.add(gid)
+
+        tasks_to_cancel: List[asyncio.Task] = []
+        for pool in (
+            getattr(self, "active_siphon_tasks", {}),
+            getattr(self, "active_dispatch_tasks", {}),
+            getattr(self, "active_drip_tasks", {}),
+            getattr(self, "_media_download_tasks", {}),
+        ):
+            for t in list(pool.values()):
+                if isinstance(t, asyncio.Task) and not t.done():
+                    t.cancel()
+                    tasks_to_cancel.append(t)
+
+        if tasks_to_cancel:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks_to_cancel, return_exceptions=True), timeout=min(3.5, timeout))
+            except Exception:
+                pass
+
+        # 4. Shut down Sentinel retry queue & background enrichment tasks
+        if hasattr(self, "sentinel") and self.sentinel and hasattr(self.sentinel, "shutdown"):
+            try:
+                await self.sentinel.shutdown(timeout=min(3.0, timeout))
+            except Exception:
+                pass
 
 
 

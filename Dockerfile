@@ -6,6 +6,7 @@ FROM python:3.11-slim-bookworm
 # Prevent Python from writing .pyc files and enable unbuffered output
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
     HEADLESS=1 \
     DOCKER=1 \
     DEBIAN_FRONTEND=noninteractive
@@ -35,6 +36,10 @@ RUN mkdir -p sessions /tmp
 
 # Expose Web Mission Control port
 EXPOSE 8000
+
+# Container liveness healthcheck
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:${PORT:-8000}/health || exit 1
 
 # Run Web Mission Control
 CMD ["python3", "web_app.py"]

@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import asyncio
 import logging
 import webbrowser
@@ -32,7 +33,14 @@ _IPV6_DC_MAP = {
 
 async def _connect_with_ipv6_fallback(session_obj, api_id: int, api_hash: str):
     """Connect using standard MTProto TCP, falling back cleanly to IPv6 DC only on network timeout."""
-    client = TelegramClient(session_obj, api_id, api_hash, timeout=10)
+    client = TelegramClient(
+        session_obj,
+        api_id,
+        api_hash,
+        timeout=10,
+        entity_cache_limit=1500,
+        flood_sleep_threshold=20,
+    )
     try:
         await asyncio.wait_for(client.connect(), timeout=12.0)
         return client
@@ -56,6 +64,8 @@ async def _connect_with_ipv6_fallback(session_obj, api_id: int, api_hash: str):
                 use_ipv6=True,
                 connection=connection.ConnectionTcpAbridged,
                 timeout=10,
+                entity_cache_limit=1500,
+                flood_sleep_threshold=20,
             )
             await asyncio.wait_for(v6_client.connect(), timeout=12.0)
             return v6_client
@@ -87,7 +97,14 @@ async def init_client():
             print(f"⚠️ String session error: {e}")
 
     try:
-        client = TelegramClient(str(SESSION_FILE), creds["api_id"], creds["api_hash"], timeout=10)
+        client = TelegramClient(
+            str(SESSION_FILE),
+            creds["api_id"],
+            creds["api_hash"],
+            timeout=10,
+            entity_cache_limit=1500,
+            flood_sleep_threshold=20,
+        )
         await asyncio.wait_for(client.connect(), timeout=12.0)
         if await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
             print("⚡ Restored permanent session file!")
@@ -103,7 +120,14 @@ async def init_client():
         print(f"⚠️ Session file error: {e}")
 
     print("ℹ️  Starting fresh session client for in-browser authentication...\n")
-    client = TelegramClient(StringSession(), creds["api_id"], creds["api_hash"], timeout=10)
+    client = TelegramClient(
+        StringSession(),
+        creds["api_id"],
+        creds["api_hash"],
+        timeout=10,
+        entity_cache_limit=1500,
+        flood_sleep_threshold=20,
+    )
     try:
         await asyncio.wait_for(client.connect(), timeout=10.0)
     except Exception as e:
@@ -116,49 +140,84 @@ async def init_client():
 async def main():
     port = int(os.environ.get("PORT", 8000))
     host = os.environ.get("HOST", "0.0.0.0")
-    client = await init_client()
     db = DatabaseManager()
-    engine = SuperBanEngine(client, db)
+
+    # Bind $PORT immediately with a lightweight client so Render health checks never time out
+    # while MTProto sockets negotiate in the background.
+    creds = Config.get_credentials() or Config.get_api_credentials()
+    placeholder_client = TelegramClient(
+        StringSession(),
+        creds["api_id"],
+        creds["api_hash"],
+        timeout=10,
+        entity_cache_limit=1500,
+        flood_sleep_threshold=20,
+    )
+    engine = SuperBanEngine(placeholder_client, db)
     app = create_app(engine)
 
-    startup_err = getattr(client, "_kage_connect_error", None)
-    if startup_err:
-        engine.sync_metrics["telegram_error"] = startup_err
-
-    # Warm up MTProto update listener, catch up missed updates, and populate entity cache
-    if client and client.is_connected() and await client.is_user_authorized():
+    async def _async_telegram_bootstrap():
+        _cancelled = False
         try:
-            me = await client.get_me()
-            if me:
-                engine._me_id = me.id
-                engine.sync_metrics["telegram_connected"] = True
-                engine.sync_metrics["telegram_authorized"] = True
-                engine.sync_metrics["telegram_error"] = None
-                logger.info(f"⚡ MTProto Session Active: {getattr(me, 'first_name', '')} (@{getattr(me, 'username', '')}) [ID: {getattr(me, 'id', '')}]")
+            real_client = await init_client()
+            # Preserve browser-initiated session if operator authenticated before bootstrap finished
+            if placeholder_client and placeholder_client.is_connected():
+                try:
+                    if await placeholder_client.is_user_authorized():
+                        if real_client and real_client is not placeholder_client:
+                            await real_client.disconnect()
+                        real_client = placeholder_client
+                except Exception:
+                    pass
 
-            async def _startup_warm_and_catchup():
+            if real_client is not placeholder_client:
+                try:
+                    if placeholder_client and placeholder_client.is_connected():
+                        await placeholder_client.disconnect()
+                except Exception:
+                    pass
+                engine.set_client(real_client)
+
+            startup_err = getattr(real_client, "_kage_connect_error", None)
+            if startup_err:
+                engine.sync_metrics["telegram_error"] = startup_err
+
+            if real_client and real_client.is_connected() and await asyncio.wait_for(real_client.is_user_authorized(), timeout=8.0):
+                me = await asyncio.wait_for(real_client.get_me(), timeout=8.0)
+                if me:
+                    engine._me_id = me.id
+                    engine.sync_metrics["telegram_connected"] = True
+                    engine.sync_metrics["telegram_authorized"] = True
+                    engine.sync_metrics["telegram_error"] = None
+                    logger.info(f"⚡ MTProto Session Active: {getattr(me, 'first_name', '')} (@{getattr(me, 'username', '')}) [ID: {getattr(me, 'id', '')}]")
+
                 try:
                     await engine.get_dialogs(force=True)
                 except Exception as de:
                     logger.debug(f"Startup dialog warm-up note: {de}")
-                if hasattr(client, "catch_up"):
+                if hasattr(real_client, "catch_up"):
                     try:
-                        await asyncio.wait_for(client.catch_up(), timeout=10.0)
-                        engine.sync_metrics["last_catch_up_at"] = asyncio.get_running_loop().time()
+                        await asyncio.wait_for(real_client.catch_up(), timeout=10.0)
+                        engine.sync_metrics["last_catch_up_at"] = time.time()
                     except Exception as ce:
                         logger.debug(f"Startup catch_up note: {ce}")
                 try:
                     owner_id = Config.get_owner_telegram_id()
-                    await client.get_input_entity(owner_id)
+                    await asyncio.wait_for(real_client.get_input_entity(owner_id), timeout=6.0)
                 except Exception:
                     pass
-
-            asyncio.create_task(_startup_warm_and_catchup())
+        except asyncio.CancelledError:
+            _cancelled = True
+            raise
         except Exception as e:
             engine.sync_metrics["telegram_error"] = f"{type(e).__name__}: {e}"
-            logger.warning(f"Telegram startup warmup notice: {e}")
+            logger.warning(f"Telegram background bootstrap notice: {e}")
+        finally:
+            if not _cancelled:
+                engine.start_mtproto_watchdog()
 
-    engine.start_mtproto_watchdog()
+    bootstrap_task = asyncio.create_task(_async_telegram_bootstrap())
+    app.state._bootstrap_task = bootstrap_task
 
     display_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
     url = f"http://{display_host}:{port}"
@@ -167,24 +226,47 @@ async def main():
     print(f"  👉 Dashboard Active: {url}")
     print("═" * 65 + "\n")
 
-    # Automatically launch user's browser if not in headless/Docker mode
-    if not os.environ.get("HEADLESS") and not os.environ.get("DOCKER"):
+    # Automatically launch user's browser if not in headless/Docker/Render/CI mode
+    if not any(os.environ.get(flag) for flag in ("HEADLESS", "DOCKER", "RENDER", "CI", "KAGE_NO_BROWSER")):
         try:
             webbrowser.open(url)
         except Exception:
             pass
 
-    config = uvicorn.Config(app=app, host=host, port=port, log_level="info")
+    config = uvicorn.Config(
+        app=app,
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=20,
+        timeout_keep_alive=15,
+        ws_ping_interval=20.0,
+        ws_ping_timeout=20.0,
+        limit_concurrency=250,
+        backlog=512,
+    )
     server = uvicorn.Server(config)
-    await server.serve()
-
-    engine.stop_mtproto_watchdog()
     try:
-        if engine.client and engine.client.is_connected():
-            await engine.client.disconnect()
-    except Exception:
-        pass
-    db.close()
+        await server.serve()
+    finally:
+        if bootstrap_task and not bootstrap_task.done():
+            bootstrap_task.cancel()
+            try:
+                await asyncio.wait_for(bootstrap_task, timeout=2.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+        engine.stop_mtproto_watchdog()
+        if hasattr(engine, "async_shutdown"):
+            try:
+                await engine.async_shutdown(timeout=10.0)
+            except Exception as shut_err:
+                logger.warning(f"Engine shutdown note: {shut_err}")
+        try:
+            if engine.client and engine.client.is_connected():
+                await asyncio.wait_for(engine.client.disconnect(), timeout=4.0)
+        except Exception:
+            pass
+        db.close()
 
 if __name__ == "__main__":
     try:

@@ -1,10 +1,12 @@
 import asyncio
 import csv
+import inspect
 import io
 import json
 import logging
 import mimetypes
 import os
+import resource
 import secrets
 import shutil
 import subprocess
@@ -12,6 +14,7 @@ import tempfile
 import time
 import uuid
 from collections import deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Set
@@ -19,6 +22,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Requ
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 import aiohttp
 from telethon import TelegramClient
@@ -140,16 +144,135 @@ def _validate_safe_server_media_path(raw_path: Optional[str]) -> Optional[str]:
         raise HTTPException(status_code=403, detail="Forbidden: unauthorized file type")
     return str(candidate)
 
+class StreamingSafeGZipMiddleware:
+    """Apply GZip compression to JSON/HTML responses while bypassing live binary media streams."""
+    _BYPASS_PREFIXES = (
+        "/api/vc/audio_stream",
+        "/api/vc/replay",
+        "/api/vc/download_recording",
+        "/api/vc/recording/download",
+        "/api/media/",
+        "/api/ghost/media/",
+    )
+
+    def __init__(self, app, minimum_size: int = 1024, compresslevel: int = 6):
+        self.app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "") or ""
+        if path.startswith(self._BYPASS_PREFIXES):
+            await self.app(scope, receive, send)
+            return
+        await self.gzip_app(scope, receive, send)
+
+
 def create_app(engine: SuperBanEngine):
     enable_docs = os.environ.get("ENABLE_API_DOCS", "0").strip().lower() in ("1", "true", "yes")
+    connected_clients = set()
+    ws_client_meta: Dict[WebSocket, Dict[str, Any]] = {}
+    _ws_seq_counter = 0
+    _ws_event_buffer: deque = deque(maxlen=500)
+    cached_members: Dict[int, list] = {}
+    cached_members_ts: Dict[int, float] = {}
+    app_metrics: Dict[str, Any] = {
+        "started_at": time.time(),
+        "shutting_down": False,
+        "requests_total": 0,
+        "requests_4xx": 0,
+        "requests_5xx": 0,
+        "latency_sum_ms": 0.0,
+        "ws_disconnects_total": 0,
+        "ws_broadcasts_total": 0,
+        "ws_broadcast_errors": 0,
+    }
+
+    async def close_all_websockets(code: int = 1001, reason: str = "Server restarting"):
+        for ws in list(connected_clients):
+            try:
+                await asyncio.wait_for(ws.close(code=code, reason=reason), timeout=1.0)
+            except Exception:
+                pass
+            connected_clients.discard(ws)
+            ws_client_meta.pop(ws, None)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if hasattr(engine, "recon_scheduler") and engine.recon_scheduler:
+            try:
+                engine.recon_scheduler.start()
+            except Exception as sched_err:
+                logger.warning(f"ReconScheduler startup note: {sched_err}")
+        try:
+            yield
+        finally:
+            app_metrics["shutting_down"] = True
+            await close_all_websockets(code=1001, reason="Server restarting")
+            bootstrap_task = getattr(getattr(_app, "state", None), "_bootstrap_task", None)
+            if bootstrap_task and not bootstrap_task.done():
+                bootstrap_task.cancel()
+                try:
+                    await asyncio.wait_for(bootstrap_task, timeout=2.0)
+                except (asyncio.CancelledError, Exception):
+                    pass
+            if hasattr(engine, "stop_mtproto_watchdog"):
+                try:
+                    engine.stop_mtproto_watchdog()
+                except Exception:
+                    pass
+            if hasattr(engine, "recon_scheduler") and engine.recon_scheduler:
+                try:
+                    engine.recon_scheduler.stop()
+                except Exception:
+                    pass
+            if hasattr(engine, "async_shutdown"):
+                try:
+                    res = engine.async_shutdown(timeout=8.0)
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception as eng_err:
+                    logger.warning(f"App shutdown engine note: {eng_err}")
+            client_obj = getattr(engine, "client", None)
+            if client_obj and hasattr(client_obj, "disconnect"):
+                try:
+                    is_conn = getattr(client_obj, "is_connected", None)
+                    if callable(is_conn) and is_conn():
+                        res = client_obj.disconnect()
+                        if asyncio.iscoroutine(res):
+                            await asyncio.wait_for(res, timeout=4.0)
+                except Exception:
+                    pass
+            db_obj = getattr(engine, "db", None)
+            if db_obj and hasattr(db_obj, "checkpoint_wal"):
+                try:
+                    res = db_obj.checkpoint_wal("TRUNCATE")
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    pass
+            if db_obj and hasattr(db_obj, "close"):
+                try:
+                    db_obj.close()
+                except Exception:
+                    pass
+
     app = FastAPI(
         title="SuperBan Mission Control",
         version="3.2",
         docs_url="/api/docs" if enable_docs else None,
         redoc_url=None,
-        openapi_url="/api/openapi.json" if enable_docs else None
+        openapi_url="/api/openapi.json" if enable_docs else None,
+        lifespan=lifespan,
     )
 
+    app.add_middleware(
+        StreamingSafeGZipMiddleware,
+        minimum_size=1024,
+        compresslevel=6,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|0\.0\.0\.0|.*\.trycloudflare\.com|.*\.onrender\.com|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+)(:[0-9]+)?$",
@@ -157,12 +280,6 @@ def create_app(engine: SuperBanEngine):
         allow_methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Owner-Token"],
     )
-    
-    connected_clients = set()
-    ws_client_meta: Dict[WebSocket, Dict[str, Any]] = {}
-    _ws_seq_counter = 0
-    _ws_event_buffer: deque = deque(maxlen=500)
-    cached_members: Dict[int, list] = {}
     
     auth_state = {
         "phone": "",
@@ -207,6 +324,7 @@ def create_app(engine: SuperBanEngine):
 
         if hasattr(engine, "sync_metrics"):
             engine.sync_metrics["last_ws_broadcast_at"] = time.time()
+        app_metrics["ws_broadcasts_total"] = int(app_metrics.get("ws_broadcasts_total", 0)) + 1
 
         if not connected_clients:
             return
@@ -219,6 +337,7 @@ def create_app(engine: SuperBanEngine):
                 await asyncio.wait_for(ws.send_json(event_out), timeout=1.0)
                 return None
             except Exception:
+                app_metrics["ws_broadcast_errors"] = int(app_metrics.get("ws_broadcast_errors", 0)) + 1
                 return ws
 
         dead = await asyncio.gather(*[_safe_send(ws) for ws in list(connected_clients)], return_exceptions=True)
@@ -235,6 +354,20 @@ def create_app(engine: SuperBanEngine):
     # ═══════════════════════════════════════════════════════
     global OWNER_TOKENS, OPERATOR_SESSIONS, FAILED_VERIFY_ATTEMPTS, FAILED_ACCOUNT_ATTEMPTS, FAILED_WS_ATTEMPTS
     OPERATIONAL_RATE_LIMITS: Dict[str, List[float]] = {}
+
+    def _prune_rate_limit_maps(now_t: float):
+        if len(OPERATIONAL_RATE_LIMITS) > 400:
+            for ip_k in list(OPERATIONAL_RATE_LIMITS.keys()):
+                recent = [t for t in OPERATIONAL_RATE_LIMITS.get(ip_k, []) if t > now_t - 120]
+                if not recent:
+                    OPERATIONAL_RATE_LIMITS.pop(ip_k, None)
+                else:
+                    OPERATIONAL_RATE_LIMITS[ip_k] = recent
+        for sec_map in (FAILED_VERIFY_ATTEMPTS, FAILED_ACCOUNT_ATTEMPTS, FAILED_WS_ATTEMPTS):
+            if len(sec_map) > 400:
+                for k, rec in list(sec_map.items()):
+                    if rec.get("lockout_until", 0.0) <= now_t and rec.get("last_attempt", 0.0) < now_t - 1800:
+                        sec_map.pop(k, None)
 
     def get_client_ip(req_or_ws) -> str:
         headers = getattr(req_or_ws, "headers", {})
@@ -352,10 +485,11 @@ def create_app(engine: SuperBanEngine):
 
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
-        logger.error(f"Internal error on {request.method} {request.url.path}: {exc}")
+        corr_id = uuid.uuid4().hex[:8]
+        logger.error(f"[{corr_id}] Internal error on {request.method} {request.url.path}: {type(exc).__name__}: {exc}")
         return JSONResponse(
             status_code=500,
-            content={"detail": "An internal server error occurred."}
+            content={"detail": "An internal server error occurred.", "correlation_id": corr_id}
         )
 
     @app.exception_handler(HTTPException)
@@ -369,6 +503,7 @@ def create_app(engine: SuperBanEngine):
 
     @app.middleware("http")
     async def security_headers_and_limits_middleware(request: Request, call_next):
+        req_t0 = time.perf_counter()
         # 1. Enforce HTTPS redirect if reverse proxy received plain HTTP
         if request.headers.get("x-forwarded-proto") == "http":
             url = request.url.replace(scheme="https")
@@ -384,6 +519,13 @@ def create_app(engine: SuperBanEngine):
                 pass
 
         response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - req_t0) * 1000.0
+        app_metrics["requests_total"] = int(app_metrics.get("requests_total", 0)) + 1
+        app_metrics["latency_sum_ms"] = float(app_metrics.get("latency_sum_ms", 0.0)) + elapsed_ms
+        if response.status_code >= 500:
+            app_metrics["requests_5xx"] = int(app_metrics.get("requests_5xx", 0)) + 1
+        elif response.status_code >= 400:
+            app_metrics["requests_4xx"] = int(app_metrics.get("requests_4xx", 0)) + 1
 
         # 3. Strict Defense-in-Depth Security Headers
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -420,7 +562,7 @@ def create_app(engine: SuperBanEngine):
 
         # Unprotected static routes, owner authentication, and uptime health probes
         public_paths = (
-            "/", "/health", "/ping", "/favicon.ico", 
+            "/", "/health", "/ping", "/health/live", "/ready", "/health/ready", "/favicon.ico",
             "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png",
             "/manifest.json", "/site.webmanifest", "/icon-192.png", "/icon-512.png", "/icon.svg"
         )
@@ -480,6 +622,7 @@ def create_app(engine: SuperBanEngine):
         if any(path.startswith(op) for op in operational_paths):
             client_ip = get_client_ip(request)
             now_t = time.time()
+            _prune_rate_limit_maps(now_t)
             req_history = OPERATIONAL_RATE_LIMITS.setdefault(client_ip, [])
             OPERATIONAL_RATE_LIMITS[client_ip] = [t for t in req_history if t > now_t - 60]
             if len(OPERATIONAL_RATE_LIMITS[client_ip]) >= 30:
@@ -1015,7 +1158,7 @@ def create_app(engine: SuperBanEngine):
             raise HTTPException(status_code=404, detail="Icon not found")
         return FileResponse(f, media_type="image/svg+xml")
 
-    # Dedicated Keep-Alive & Health Check Probes for UptimeRobot / Cloud Monitoring
+    # Dedicated Keep-Alive, Liveness & Readiness Probes for Render / Cloud Monitoring
     @app.get("/health")
     @app.head("/health")
     @app.get("/ping")
@@ -1023,8 +1166,48 @@ def create_app(engine: SuperBanEngine):
     async def health_probe():
         return Response(content="OK", media_type="text/plain", status_code=200)
 
-    # ═══════════════════════════════════════════════════════
-    #   AUTHENTICATION API (IN-BROWSER TELEGRAM SIGN IN)
+    @app.get("/health/live")
+    @app.head("/health/live")
+    async def health_live_probe():
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "alive",
+                "uptime_sec": round(time.time() - app_metrics["started_at"], 2),
+                "shutting_down": bool(app_metrics.get("shutting_down")),
+            },
+        )
+
+    @app.get("/ready")
+    @app.head("/ready")
+    @app.get("/health/ready")
+    @app.head("/health/ready")
+    async def health_ready_probe():
+        if app_metrics.get("shutting_down"):
+            return JSONResponse(
+                status_code=503,
+                content={"status": "shutting_down", "ready": False},
+            )
+        db_health: Dict[str, Any] = {"healthy": True}
+        if engine.db and hasattr(engine.db, "check_health"):
+            try:
+                res = engine.db.check_health()
+                db_health = await asyncio.wait_for(res, timeout=2.0) if asyncio.iscoroutine(res) else (res or {"healthy": True})
+            except Exception as db_err:
+                db_health = {"healthy": False, "error": str(db_err)}
+        is_ready = bool(db_health.get("healthy", True))
+        is_tg = bool(engine.client and hasattr(engine.client, "is_connected") and engine.client.is_connected())
+        return JSONResponse(
+            status_code=200 if is_ready else 503,
+            content={
+                "status": "ready" if is_ready else "degraded",
+                "ready": is_ready,
+                "database": "ok" if db_health.get("healthy", True) else "error",
+                "db_latency_ms": db_health.get("latency_ms"),
+                "telegram_connected": is_tg,
+            },
+        )
+
     # ═══════════════════════════════════════════════════════
     #   AUTHENTICATION API (IN-BROWSER TELEGRAM SIGN IN)
     # ═══════════════════════════════════════════════════════
@@ -1529,6 +1712,13 @@ def create_app(engine: SuperBanEngine):
         try:
             members = await scan_task
             cached_members[req.group_id] = members
+            cached_members_ts[req.group_id] = time.time()
+            # Bound member cache to at most 8 groups to fit comfortably within 512MB Render RAM
+            if len(cached_members) > 8:
+                oldest_gid = min(cached_members_ts, key=lambda k: cached_members_ts.get(k, 0.0), default=None)
+                if oldest_gid is not None and oldest_gid != req.group_id:
+                    cached_members.pop(oldest_gid, None)
+                    cached_members_ts.pop(oldest_gid, None)
             return {"group_id": req.group_id, "total": len(members), "members": members}
         except Exception as e:
             logger.error(f"Scan group error: {e}")
@@ -2700,6 +2890,7 @@ def create_app(engine: SuperBanEngine):
         finally:
             connected_clients.discard(websocket)
             ws_client_meta.pop(websocket, None)
+            app_metrics["ws_disconnects_total"] = int(app_metrics.get("ws_disconnects_total", 0)) + 1
 
     # ═══════════════════════════════════════════════════════
     #   SOVEREIGN NON-ADMIN INTELLIGENCE & SPYCRAFT SUITE
@@ -3857,11 +4048,42 @@ def create_app(engine: SuperBanEngine):
         else:
             sync_status = "LIVE"
 
+        # Detailed observability metrics (Server, DB, Telegram, Real-Time, Background Jobs)
+        db_health: Dict[str, Any] = {"healthy": bool(engine.db)}
+        if engine.db and hasattr(engine.db, "check_health"):
+            try:
+                res = engine.db.check_health()
+                if asyncio.iscoroutine(res):
+                    db_health = await asyncio.wait_for(res, timeout=2.0)
+            except Exception as db_e:
+                db_health = {"healthy": False, "error": str(db_e)}
+
+        try:
+            raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            rss_mb = round(raw_rss / (1024 * 1024) if os.uname().sysname == "Darwin" else raw_rss / 1024, 2)
+        except Exception:
+            rss_mb = None
+
+        try:
+            du = shutil.disk_usage("/tmp")
+            disk_free_mb = round(du.free / (1024 * 1024), 1)
+        except Exception:
+            disk_free_mb = None
+
+        req_tot = int(app_metrics.get("requests_total", 0))
+        avg_lat = round(float(app_metrics.get("latency_sum_ms", 0.0)) / max(1, req_tot), 2)
+        sentinel_obj = getattr(engine, "sentinel", None)
+        retry_q = getattr(sentinel_obj, "_ingestion_retry_queue", None) if sentinel_obj else None
+        retry_depth = retry_q.qsize() if (retry_q and hasattr(retry_q, "qsize")) else 0
+        sentinel_stats = getattr(sentinel_obj, "stats", {}) if sentinel_obj else {}
+        if not isinstance(sentinel_stats, dict):
+            sentinel_stats = {}
+
         return {
             "telegram_connected": is_conn,
             "telegram_authorized": is_auth,
             "telegram_error": tg_err,
-            "backend_healthy": True,
+            "backend_healthy": bool(db_health.get("healthy", True)) and not app_metrics.get("shutting_down"),
             "active_jobs_count": total_active_jobs,
             "active_scans": active_scans,
             "active_siphons": active_siphons,
@@ -3875,6 +4097,34 @@ def create_app(engine: SuperBanEngine):
             "last_catch_up_at": metrics.get("last_catch_up_at"),
             "last_sync_latency_ms": metrics.get("last_sync_latency_ms"),
             "reconnect_attempts": metrics.get("reconnect_attempts", 0),
+            "server": {
+                "uptime_sec": round(time.time() - app_metrics["started_at"], 1),
+                "rss_memory_mb": rss_mb,
+                "disk_free_mb": disk_free_mb,
+                "requests_total": req_tot,
+                "requests_4xx": int(app_metrics.get("requests_4xx", 0)),
+                "requests_5xx": int(app_metrics.get("requests_5xx", 0)),
+                "avg_latency_ms": avg_lat,
+                "shutting_down": bool(app_metrics.get("shutting_down")),
+            },
+            "database": db_health,
+            "realtime": {
+                "active_websockets": len(connected_clients),
+                "ws_disconnects_total": int(app_metrics.get("ws_disconnects_total", 0)),
+                "ws_broadcasts_total": int(app_metrics.get("ws_broadcasts_total", 0)),
+                "ws_broadcast_errors": int(app_metrics.get("ws_broadcast_errors", 0)),
+                "event_buffer_size": len(_ws_event_buffer),
+                "retry_queue_depth": retry_depth,
+                "failed_operations": int(metrics.get("failed_operations", 0)),
+                "sentinel_background_errors": int(sentinel_stats.get("background_errors", 0)),
+            },
+            "background_jobs": {
+                "active_total": total_active_jobs,
+                "deep_scans": active_scans,
+                "siphons": active_siphons,
+                "dispatches": active_dispatches,
+                "vc_recordings": len(getattr(engine, "active_vc_recordings", {})),
+            },
         }
 
     @app.get("/api/export/members")
@@ -4075,18 +4325,6 @@ def create_app(engine: SuperBanEngine):
             media_type="text/csv",
             headers={"Content-Disposition": "attachment; filename=superban_ghost_vault_evidence.csv"}
         )
-
-    @app.on_event("startup")
-    async def on_app_startup():
-        if hasattr(engine, 'recon_scheduler') and engine.recon_scheduler:
-            engine.recon_scheduler.start()
-
-    @app.on_event("shutdown")
-    async def on_app_shutdown():
-        if hasattr(engine, 'stop_mtproto_watchdog'):
-            engine.stop_mtproto_watchdog()
-        if hasattr(engine, 'recon_scheduler') and engine.recon_scheduler:
-            engine.recon_scheduler.stop()
 
     # Mount /static for public assets (icons, manifest, etc.)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

@@ -1,8 +1,10 @@
 import asyncio
+import os
 import re
 import sqlite3
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any, Set, Optional, Tuple
@@ -18,6 +20,8 @@ class DatabaseManager:
         self.db_path = str(db_path or DB_FILE)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
         self.cursor = self.conn.cursor()
+        self._closed = False
+        self._failed_transactions = 0
         try:
             loop = asyncio.get_event_loop()
             if loop.is_closed():
@@ -28,10 +32,13 @@ class DatabaseManager:
             asyncio.set_event_loop(loop)
         self.lock = asyncio.Lock()
         
-        # Enable Write-Ahead Logging (WAL) for maximum stability & zero database locks
+        # Enable Write-Ahead Logging (WAL) & bounded cache pragmas for container stability
         self.cursor.execute("PRAGMA journal_mode=WAL;")
         self.cursor.execute("PRAGMA synchronous=NORMAL;")
         self.cursor.execute("PRAGMA busy_timeout=10000;")
+        self.cursor.execute("PRAGMA cache_size=-16000;")
+        self.cursor.execute("PRAGMA temp_store=MEMORY;")
+        self.cursor.execute("PRAGMA wal_autocheckpoint=1000;")
         self.conn.commit()
         
         self.init_schema()
@@ -608,6 +615,36 @@ class DatabaseManager:
                 SET status = 'stopped'
                 WHERE status = 'running'
             ''')
+            self.cursor.execute('''
+                SELECT id, file_path FROM vc_recordings
+                WHERE state IN ('RECORDING', 'PAUSED', 'FINALIZING', 'UPLOADING')
+            ''')
+            interrupted_recs = self.cursor.fetchall()
+            for rec_id, rec_path in interrupted_recs:
+                has_playable = bool(rec_path and os.path.exists(rec_path) and os.path.getsize(rec_path) > 512)
+                err_note = (
+                    "Server restarted before upload completed (Retry Upload available)"
+                    if has_playable
+                    else "Server restarted during active recording"
+                )
+                self.cursor.execute(
+                    '''UPDATE vc_recordings
+                       SET state = 'FAILED',
+                           stopped_at = COALESCE(stopped_at, ?),
+                           file_size_bytes = CASE WHEN ? > 0 THEN ? ELSE file_size_bytes END,
+                           error_message = COALESCE(NULLIF(error_message, ''), ?)
+                       WHERE id = ?''',
+                    (
+                        now_iso,
+                        os.path.getsize(rec_path) if has_playable else 0,
+                        os.path.getsize(rec_path) if has_playable else 0,
+                        err_note,
+                        rec_id,
+                    ),
+                )
+            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_sec_audit_ts ON security_audit_logs(timestamp DESC);")
+            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(timestamp DESC);")
+            self.cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_log_grp ON audit_log(group_id);")
             self.conn.commit()
         except Exception:
             pass
@@ -4741,8 +4778,98 @@ class DatabaseManager:
                 logger.error(f"Error cleaning system clutter: {e}")
                 return {"success": False, "error": str(e)}
 
-    def close(self):
+    async def check_health(self) -> Dict[str, Any]:
+        """Verify live SQLite responsiveness, latency, and storage size under lock."""
+        import os, time
+        if getattr(self, "_closed", False):
+            return {"healthy": False, "error": "Database connection closed"}
+        t0 = time.perf_counter()
         try:
-            self.conn.close()
+            async with self.lock:
+                self.cursor.execute("SELECT 1")
+                self.cursor.fetchone()
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            db_bytes = os.path.getsize(self.db_path) if (self.db_path and self.db_path != ":memory:" and os.path.exists(self.db_path)) else 0
+            wal_path = f"{self.db_path}-wal"
+            wal_bytes = os.path.getsize(wal_path) if (self.db_path != ":memory:" and os.path.exists(wal_path)) else 0
+            return {
+                "healthy": True,
+                "latency_ms": latency_ms,
+                "db_size_mb": round(db_bytes / (1024 * 1024), 2),
+                "wal_size_mb": round(wal_bytes / (1024 * 1024), 2),
+                "failed_transactions": getattr(self, "_failed_transactions", 0),
+            }
+        except Exception as e:
+            self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
+            return {
+                "healthy": False,
+                "error": str(e),
+                "failed_transactions": self._failed_transactions,
+            }
+
+    async def checkpoint_wal(self, mode: str = "PASSIVE") -> Dict[str, Any]:
+        """Safely flush WAL frames into the main SQLite database file."""
+        allowed_modes = {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}
+        safe_mode = mode.upper() if isinstance(mode, str) and mode.upper() in allowed_modes else "PASSIVE"
+        if getattr(self, "_closed", False):
+            return {"success": False, "error": "Database closed"}
+        try:
+            async with self.lock:
+                self.cursor.execute(f"PRAGMA wal_checkpoint({safe_mode});")
+                row = self.cursor.fetchone()
+                self.conn.commit()
+            return {"success": True, "mode": safe_mode, "result": list(row) if row else []}
+        except Exception as e:
+            self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
+            logger.warning(f"WAL checkpoint ({safe_mode}) note: {e}")
+            return {"success": False, "error": str(e)}
+
+    async def create_safe_backup(self, dest_path: Optional[Path] = None) -> Dict[str, Any]:
+        """Create a consistent online backup using SQLite's native backup API under lock."""
+        import os
+        if self.db_path == ":memory:":
+            return {"success": False, "error": "Cannot backup in-memory database to file"}
+        if dest_path is None:
+            backup_dir = Path(self.db_path).resolve().parent / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            dest_path = backup_dir / f"kage_backup_{stamp}.db"
+        dest_file = Path(dest_path)
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            async with self.lock:
+                self.cursor.execute("PRAGMA wal_checkpoint(FULL);")
+                self.conn.commit()
+                dst_conn = sqlite3.connect(str(dest_file))
+                try:
+                    self.conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            try:
+                os.chmod(dest_file, 0o600)
+            except Exception:
+                pass
+            return {
+                "success": True,
+                "path": str(dest_file),
+                "size_bytes": os.path.getsize(dest_file),
+            }
+        except Exception as e:
+            self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
+            logger.error(f"SQLite backup failed: {e}")
+            return {"success": False, "error": str(e)}
+
+    def close(self):
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            if self.conn:
+                try:
+                    self.cursor.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    self.conn.commit()
+                except Exception:
+                    pass
+                self.conn.close()
         except Exception:
             pass

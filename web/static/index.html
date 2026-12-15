@@ -7904,8 +7904,8 @@ body.theme-light input[type="checkbox"]:checked {
       </div>
       <div class="hud-box" style="margin-bottom: 14px;">
         <div style="display: flex; gap: 6px; margin-bottom: 8px;">
-          <input type="text" id="quick-watchdog-input" placeholder="Keyword or @username..." style="flex: 1; background: var(--bg-card, #030609); border: 1px solid var(--line-soft); border-radius: var(--radius-input); padding: 6px 10px; font-size: 11px; color: var(--bone); font-family: 'JetBrains Mono', monospace;" onkeydown="if(event.key==='Enter') quickAddWatchdog()" />
-          <button type="button" onclick="quickAddWatchdog()" class="btn-xs-outline" style="border-color: var(--ember); color: var(--ember);" title="Add Trigger">+ TRACK</button>
+          <input type="text" id="quick-watchdog-input" placeholder="Keyword or @username..." style="flex: 1; min-width: 0; background: var(--bg-card, #030609); border: 1px solid var(--line-soft); border-radius: var(--radius-input); padding: 6px 10px; font-size: 11px; color: var(--bone); font-family: 'JetBrains Mono', monospace;" onkeydown="if(event.key==='Enter') quickAddWatchdog()" />
+          <button type="button" onclick="quickAddWatchdog()" class="btn-xs-outline" style="border-color: var(--ember); color: var(--ember); flex-shrink: 0; white-space: nowrap;" title="Add Trigger">+ TRACK</button>
         </div>
         <div id="quick-watchdog-list" style="display: flex; flex-wrap: wrap; gap: 4px; max-height: 80px; overflow-y: auto;">
           <span style="font-size: 10px; color: var(--muted);">No active keyword triggers. Add above.</span>
@@ -8212,7 +8212,7 @@ body.theme-light input[type="checkbox"]:checked {
             <!-- Timezone selector -->
             <div style="display: flex; flex-direction: column; gap: 4px;">
               <label for="recon-sched-tz-select" style="font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em;">Timezone</label>
-              <select id="recon-sched-tz-select" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); height: 28px; max-width: 170px;">
+              <select id="recon-sched-tz-select" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); min-height: 28px; height: auto; max-width: 100%; white-space: nowrap;">
                 <option value="UTC">UTC (Universal Time)</option>
                 <option value="America/New_York">America/New_York (EST/EDT)</option>
                 <option value="America/Los_Angeles">America/Los_Angeles (PST/PDT)</option>
@@ -8232,7 +8232,7 @@ body.theme-light input[type="checkbox"]:checked {
             <!-- Frequency -->
             <div style="display: flex; flex-direction: column; gap: 4px;">
               <label for="recon-sched-freq-select" style="font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em;">Frequency</label>
-              <select id="recon-sched-freq-select" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); height: 28px; width: 100px;">
+              <select id="recon-sched-freq-select" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); min-height: 28px; height: auto; min-width: 100px; white-space: nowrap;">
                 <option value="daily">Daily</option>
               </select>
             </div>
@@ -8240,7 +8240,7 @@ body.theme-light input[type="checkbox"]:checked {
             <!-- Target Limit -->
             <div style="display: flex; flex-direction: column; gap: 4px;">
               <label for="recon-sched-target-limit" style="font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em;">Target Messages</label>
-              <select id="recon-sched-target-limit" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); height: 28px; width: 110px;">
+              <select id="recon-sched-target-limit" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); min-height: 28px; height: auto; min-width: 120px; white-space: nowrap;">
                 <option value="100000" selected>100,000 msgs</option>
                 <option value="50000">50,000 msgs</option>
                 <option value="25000">25,000 msgs</option>
@@ -10495,6 +10495,7 @@ body.theme-light input[type="checkbox"]:checked {
 <!-- THREE.JS 3D SANCTUARY SCRIPT -->
 <script>
 (function() {
+  try {
   const canvas = document.getElementById('gl');
   if (!canvas || !window.THREE) return;
 
@@ -10761,6 +10762,9 @@ body.theme-light input[type="checkbox"]:checked {
   window.pauseSanctuary3D = pauseSanctuary3D;
 
   startSanctuary3D();
+  } catch (sanctuaryErr) {
+    console.warn("Optional 3D Sanctuary renderer disabled:", sanctuaryErr);
+  }
 })();
 </script>
 
@@ -11170,10 +11174,14 @@ body.theme-light input[type="checkbox"]:checked {
     });
   }
 
-  function initCharts() {
+  function initCharts(attempt = 0) {
     try {
       if (typeof Chart === 'undefined') {
-        setTimeout(initCharts, 400);
+        if (attempt < 15) {
+          setTimeout(() => initCharts(attempt + 1), 400);
+        } else {
+          console.warn("Chart.js CDN unavailable; continuing without velocity chart.");
+        }
         return;
       }
       const vCanvas = document.getElementById('velocityChart');
@@ -11716,10 +11724,36 @@ body.theme-light input[type="checkbox"]:checked {
     }
   }
 
+  function isValidGroupIdVal(val) {
+    if (val === null || val === undefined) return false;
+    const s = String(val).trim();
+    return /^-?\d+$/.test(s);
+  }
+
+  function formatApiDetail(detail, fallback = 'Request failed') {
+    if (!detail) return fallback;
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) {
+      const parts = detail.map(item => (item && typeof item === 'object') ? (item.msg || JSON.stringify(item)) : String(item));
+      return parts.filter(Boolean).join('; ') || fallback;
+    }
+    if (typeof detail === 'object') return detail.msg || detail.message || JSON.stringify(detail);
+    return String(detail);
+  }
+
   function syncGroupSelect(val) {
+    if (val === '__LINK_TG__') {
+      currentSelectedGroupId = '';
+      try { localStorage.removeItem('kage_selected_group_id'); } catch (_) {}
+      if (typeof openAuthModal === 'function') openAuthModal();
+      return;
+    }
+    if (!isValidGroupIdVal(val)) {
+      syncDefconStatus('');
+      return;
+    }
     syncDefconStatus(val);
-    if (!val) return;
-    currentSelectedGroupId = String(val);
+    currentSelectedGroupId = String(val).trim();
     localStorage.setItem('kage_selected_group_id', currentSelectedGroupId);
 
     const ids = ['group-select', 'hud-group-select', 'sentinel-group-select', 'leads-group-select', 'sweeper-group-select', 'chatters-group-select'];
@@ -11760,19 +11794,23 @@ body.theme-light input[type="checkbox"]:checked {
   }
 
   function getActiveGroupId() {
-    if (currentSelectedGroupId) return currentSelectedGroupId;
-    const saved = localStorage.getItem('kage_selected_group_id');
-    if (saved) {
-      currentSelectedGroupId = saved;
-      return saved;
-    }
+    if (isValidGroupIdVal(currentSelectedGroupId)) return String(currentSelectedGroupId).trim();
+    currentSelectedGroupId = '';
+    try {
+      const saved = localStorage.getItem('kage_selected_group_id');
+      if (isValidGroupIdVal(saved)) {
+        currentSelectedGroupId = String(saved).trim();
+        return currentSelectedGroupId;
+      }
+      if (saved) localStorage.removeItem('kage_selected_group_id');
+    } catch (_) {}
     const ids = ['group-select', 'hud-group-select', 'sentinel-group-select', 'leads-group-select', 'sweeper-group-select', 'chatters-group-select'];
     for (const id of ids) {
       const el = document.getElementById(id);
-      if (el && el.value) {
-        currentSelectedGroupId = String(el.value);
-        localStorage.setItem('kage_selected_group_id', currentSelectedGroupId);
-        return el.value;
+      if (el && isValidGroupIdVal(el.value)) {
+        currentSelectedGroupId = String(el.value).trim();
+        try { localStorage.setItem('kage_selected_group_id', currentSelectedGroupId); } catch (_) {}
+        return currentSelectedGroupId;
       }
     }
     return "";
@@ -11888,6 +11926,8 @@ body.theme-light input[type="checkbox"]:checked {
       }
 
       if (!isAuth) {
+        currentSelectedGroupId = '';
+        try { localStorage.removeItem('kage_selected_group_id'); } catch (_) {}
         showTelegramLinkBanner(true);
         ids.forEach(id => {
           const sel = document.getElementById(id);
@@ -12623,7 +12663,7 @@ body.theme-light input[type="checkbox"]:checked {
 
   async function previewServiceClutter() {
     const sel = document.getElementById('sweeper-group-select');
-    const gid = sel ? sel.value : getActiveGroupId();
+    const gid = (sel && isValidGroupIdVal(sel.value)) ? sel.value : getActiveGroupId();
     if (!gid) {
       showToast('Select a target group first', 'error');
       return;
@@ -12653,7 +12693,7 @@ body.theme-light input[type="checkbox"]:checked {
 
   async function cleanServiceMessages() {
     const sel = document.getElementById('sweeper-group-select');
-    const gid = sel ? sel.value : getActiveGroupId();
+    const gid = (sel && isValidGroupIdVal(sel.value)) ? sel.value : getActiveGroupId();
     if (!gid) {
       showToast('Select a target group first', 'error');
       return;
@@ -12807,12 +12847,30 @@ body.theme-light input[type="checkbox"]:checked {
   }
 
   let wsHeartbeatTimer = null;
+  let wsReconnectTimer = null;
   let wsMissedPongs = 0;
   let wsReconnectAttempts = 0;
   let lastWiretapActivityTime = Date.now();
 
+  function scheduleWsReconnect(baseDelayMs = null) {
+    if (!isOwnerVerified || wsReconnectTimer) return;
+    const expDelay = Math.min(500 * Math.pow(1.6, Math.min(wsReconnectAttempts, 10)), 20000);
+    const delay = (typeof baseDelayMs === 'number')
+      ? baseDelayMs
+      : Math.round(expDelay + Math.random() * 400);
+    wsReconnectAttempts++;
+    wsReconnectTimer = setTimeout(() => {
+      wsReconnectTimer = null;
+      initWebSocket();
+    }, delay);
+  }
+
   function initWebSocket() {
     if (!isOwnerVerified) return;
+    if (wsReconnectTimer) {
+      clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
     const token = (typeof getStoredOwnerToken === 'function' ? getStoredOwnerToken() : (sessionStorage.getItem('owner_token') || ''));
     const loc = window.location;
     const proto = loc.protocol === "https:" ? "wss://" : "ws://";
@@ -12829,9 +12887,14 @@ body.theme-light input[type="checkbox"]:checked {
     } catch (e) {
       console.warn("WebSocket init error:", e);
       if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+      scheduleWsReconnect();
       return;
     }
     ws.onopen = () => {
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = null;
+      }
       const wasReconnect = Boolean(wsHasConnectedOnce);
       wsHasConnectedOnce = true;
       wsMissedPongs = 0;
@@ -12851,12 +12914,16 @@ body.theme-light input[type="checkbox"]:checked {
       // Real-time keep-alive heartbeat: prevents mobile 5G/WiFi carrier NAT freeze
       if (wsHeartbeatTimer) clearInterval(wsHeartbeatTimer);
       wsHeartbeatTimer = setInterval(() => {
+        if (document.hidden) return;
         if (ws && ws.readyState === WebSocket.OPEN) {
           wsMissedPongs++;
           if (wsMissedPongs > 2) {
             console.warn("WebSocket heartbeat missing pongs — resetting frozen connection");
-            try { ws.close(); } catch (_) {}
-            initWebSocket();
+            if (wsHeartbeatTimer) {
+              clearInterval(wsHeartbeatTimer);
+              wsHeartbeatTimer = null;
+            }
+            try { ws.close(4000, "Heartbeat timeout"); } catch (_) {}
             return;
           }
           try { ws.send("ping"); } catch (_) {}
@@ -13003,13 +13070,16 @@ body.theme-light input[type="checkbox"]:checked {
       if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
       if (e.code === 1008 || e.code === 4001) {
         console.warn("WebSocket authorization clearance rejected (1008).");
+        if (wsReconnectTimer) {
+          clearTimeout(wsReconnectTimer);
+          wsReconnectTimer = null;
+        }
         return;
       }
       if (isOwnerVerified) {
-        // Fast reconnect with exponential jitter (starts at 300ms instead of 3000ms)
-        const delay = Math.min(300 + (wsReconnectAttempts * 300), 2500);
-        wsReconnectAttempts++;
-        setTimeout(initWebSocket, delay);
+        // Controlled exponential backoff with jitter (faster initial reconnect on graceful restart 1001)
+        const restartDelay = (e.code === 1001) ? 1200 : null;
+        scheduleWsReconnect(restartDelay);
       }
     };
   }
@@ -16264,18 +16334,28 @@ body.theme-light input[type="checkbox"]:checked {
   // Active Connection Wakeup: auto-reconnects WS and fetches missed delta messages when waking/returning
   function handleConnectionWakeup() {
     if (!isOwnerVerified) return;
+    if (typeof updateServiceConnectivityUI === 'function' && navigator.onLine) {
+      updateServiceConnectivityUI(false);
+    }
     const wasDead = !ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING;
     if (wasDead) {
+      wsReconnectAttempts = 0;
       initWebSocket();
     } else if (lastHiddenAt && (Date.now() - lastHiddenAt > 5000)) {
       syncWiretapCatchup();
     }
+    if (typeof pollSystemHealth === 'function') pollSystemHealth();
     lastHiddenAt = 0;
   }
 
   window.addEventListener('online', () => {
     handleConnectionWakeup();
     if (isOwnerVerified) syncWiretapCatchup();
+  });
+  window.addEventListener('offline', () => {
+    if (typeof updateServiceConnectivityUI === 'function') {
+      updateServiceConnectivityUI(true, 'Network offline — waiting for connection...');
+    }
   });
   window.addEventListener('focus', handleConnectionWakeup);
 
@@ -16293,10 +16373,10 @@ body.theme-light input[type="checkbox"]:checked {
     }
   });
 
-  // Zero-Batch Connection Watchdog: Reconnects WebSocket if dropped; NEVER polls or batch-uploads!
+  // Zero-Batch Connection Watchdog: Reconnects WebSocket if idle/dropped without overriding active backoff
   setInterval(() => {
     if (document.visibilityState === 'visible' && currentViewMode === 'warroom') {
-      if (isOwnerVerified && (!ws || ws.readyState === WebSocket.CLOSED)) {
+      if (isOwnerVerified && !wsReconnectTimer && (!ws || ws.readyState === WebSocket.CLOSED)) {
         initWebSocket();
       }
     }
@@ -18190,7 +18270,7 @@ body.theme-light input[type="checkbox"]:checked {
     try {
       const res = await fetch(`/api/intel/briefing?group_id=${gid}&limit=${limit}`);
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to synthesize intel');
+      if (!res.ok) throw new Error(formatApiDetail(data.detail, 'Failed to synthesize intel'));
 
       const s = data.sentiment || {};
       const influencers = data.top_influencers || [];
@@ -23158,6 +23238,7 @@ body.theme-light input[type="checkbox"]:checked {
   // ==========================================
   async function pollSystemHealth() {
     if (!isOwnerVerified) return;
+    if (document.hidden) return;
     try {
       const res = await fetch('/api/system/health');
       if (!res.ok) return;
@@ -23375,21 +23456,102 @@ body.theme-light input[type="checkbox"]:checked {
     } catch (e) {}
   }
 
-  // Global fetch interceptor to append X-Owner-Token & Bearer and handle 401/403
+  // Global Frontend Resilience: Connectivity Banner & Error Boundaries
+  let _kageConsecutiveFailures = 0;
+  function updateServiceConnectivityUI(isOfflineOrDegraded, reason = '') {
+    try {
+      let banner = document.getElementById('kage-connectivity-banner');
+      if (!isOfflineOrDegraded) {
+        _kageConsecutiveFailures = 0;
+        if (banner) banner.style.display = 'none';
+        return;
+      }
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'kage-connectivity-banner';
+        banner.style.cssText = [
+          'position:fixed', 'bottom:16px', 'left:16px', 'z-index:10020',
+          'background:rgba(18,12,14,0.92)', 'border:1px solid rgba(245,158,11,0.55)',
+          'color:#fde68a', 'padding:8px 14px', 'border-radius:999px',
+          'font-family:var(--font-mono)', 'font-size:11px', 'display:none',
+          'align-items:center', 'gap:10px', 'backdrop-filter:blur(12px)',
+          'box-shadow:0 8px 24px rgba(0,0,0,0.45)', 'max-width:calc(100vw - 32px)'
+        ].join(';');
+        document.body.appendChild(banner);
+      }
+      const msg = reason || 'Reconnecting to KAGE server...';
+      banner.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:#f59e0b;display:inline-block;flex-shrink:0;"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(msg)}</span><button type="button" onclick="this.parentElement.style.display='none'" style="background:none;border:none;color:#cbd5e1;cursor:pointer;font-size:12px;padding:0 2px;">✕</button>`;
+      banner.style.display = 'inline-flex';
+    } catch (_) {}
+  }
+
+  window.addEventListener('error', (event) => {
+    try {
+      console.warn('KAGE runtime boundary caught error:', event?.message || event);
+    } catch (_) {}
+  });
+  window.addEventListener('unhandledrejection', (event) => {
+    try {
+      const msg = event?.reason?.message || String(event?.reason || '');
+      if (msg && !msg.includes('AbortError')) {
+        console.warn('KAGE promise boundary caught rejection:', msg);
+      }
+    } catch (_) {}
+  });
+
+  // Global fetch interceptor: auth injection, bounded default timeout, outage detection & 401/403 clearance
   const _rawFetch = window.fetch;
   window.fetch = async function(url, options = {}) {
     const token = getStoredOwnerToken();
+    const nextOpts = { ...options };
     if (token) {
-      options.headers = options.headers || {};
-      if (options.headers instanceof Headers) {
-        if (!options.headers.has('X-Owner-Token')) options.headers.append('X-Owner-Token', token);
-        if (!options.headers.has('Authorization')) options.headers.append('Authorization', 'Bearer ' + token);
+      nextOpts.headers = nextOpts.headers || {};
+      if (nextOpts.headers instanceof Headers) {
+        if (!nextOpts.headers.has('X-Owner-Token')) nextOpts.headers.append('X-Owner-Token', token);
+        if (!nextOpts.headers.has('Authorization')) nextOpts.headers.append('Authorization', 'Bearer ' + token);
       } else {
-        if (!options.headers['X-Owner-Token']) options.headers['X-Owner-Token'] = token;
-        if (!options.headers['Authorization']) options.headers['Authorization'] = 'Bearer ' + token;
+        if (!nextOpts.headers['X-Owner-Token']) nextOpts.headers['X-Owner-Token'] = token;
+        if (!nextOpts.headers['Authorization']) nextOpts.headers['Authorization'] = 'Bearer ' + token;
       }
     }
-    const response = await _rawFetch(url, options);
+
+    const urlStr = typeof url === 'string' ? url : (url && url.url) || '';
+    const isLongRunning = urlStr.includes('/audio_stream') || urlStr.includes('/export/') || urlStr.includes('/recording/') || urlStr.includes('/upload_') || urlStr.includes('/scan') || urlStr.includes('/deep_scan');
+    let abortCtrl = null;
+    let timeoutTid = null;
+    if (!nextOpts.signal && !isLongRunning && typeof AbortController !== 'undefined') {
+      const timeoutMs = Number(nextOpts.timeoutMs || 20000);
+      abortCtrl = new AbortController();
+      nextOpts.signal = abortCtrl.signal;
+      timeoutTid = setTimeout(() => abortCtrl.abort(), timeoutMs);
+    }
+
+    let response;
+    try {
+      response = await _rawFetch(url, nextOpts);
+      if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/')) {
+        _kageConsecutiveFailures++;
+        if (_kageConsecutiveFailures >= 2) {
+          updateServiceConnectivityUI(true, 'Backend temporarily restarting — retrying...');
+        }
+      } else if (response.ok && urlStr.startsWith('/api/') && _kageConsecutiveFailures > 0) {
+        updateServiceConnectivityUI(false);
+      }
+    } catch (fetchErr) {
+      if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/')) {
+        _kageConsecutiveFailures++;
+        if (_kageConsecutiveFailures >= 2) {
+          const offlineMsg = navigator.onLine === false
+            ? 'Network offline — waiting for connection...'
+            : 'Server connection interrupted — reconnecting...';
+          updateServiceConnectivityUI(true, offlineMsg);
+        }
+      }
+      throw fetchErr;
+    } finally {
+      if (timeoutTid) clearTimeout(timeoutTid);
+    }
+
     if ((response.status === 401 || response.status === 403) && typeof url === 'string' && !url.includes('/api/owner/')) {
       // ONLY trigger the Master PIN lockscreen if the 401 is specifically from the Owner Guard Gatekeeper
       const isOwnerDenial = response.headers && response.headers.get('X-Owner-Required') === 'true';
