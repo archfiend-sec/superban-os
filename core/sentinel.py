@@ -555,13 +555,16 @@ class SentinelShield:
                     operator_count = 0
                     if self.db:
                         try:
-                            async with self.db.lock:
-                                self.db.cursor.execute("SELECT COUNT(*) FROM intercepted_messages")
-                                total_intercepted = self.db.cursor.fetchone()[0]
-                                self.db.cursor.execute("SELECT COUNT(*) FROM intercepted_messages WHERE is_deleted = 1")
-                                total_ghosts = self.db.cursor.fetchone()[0]
-                                self.db.cursor.execute("SELECT COUNT(*) FROM operator_clearances WHERE status = 'active'")
-                                operator_count = self.db.cursor.fetchone()[0]
+                            if hasattr(self.db, "get_sentinel_db_counts"):
+                                total_intercepted, total_ghosts, operator_count = await self.db.get_sentinel_db_counts()
+                            elif hasattr(self.db, "cursor") and self.db.cursor is not None:
+                                async with self.db.lock:
+                                    self.db.cursor.execute("SELECT COUNT(*) FROM intercepted_messages")
+                                    total_intercepted = self.db.cursor.fetchone()[0]
+                                    self.db.cursor.execute("SELECT COUNT(*) FROM intercepted_messages WHERE is_deleted = 1")
+                                    total_ghosts = self.db.cursor.fetchone()[0]
+                                    self.db.cursor.execute("SELECT COUNT(*) FROM operator_clearances WHERE status = 'active'")
+                                    operator_count = self.db.cursor.fetchone()[0]
                         except Exception as dbe:
                             logger.warning(f"Status DB query note: {dbe}")
                     
@@ -666,11 +669,14 @@ class SentinelShield:
                     recent_entities = []
                     if self.db:
                         try:
-                            async with self.db.lock:
-                                self.db.cursor.execute(
-                                    "SELECT entity_type, entity_value, group_title FROM extracted_entities ORDER BY id DESC LIMIT 6"
-                                )
-                                recent_entities = self.db.cursor.fetchall()
+                            if hasattr(self.db, "get_recent_entities_summary"):
+                                recent_entities = await self.db.get_recent_entities_summary(limit=6)
+                            elif hasattr(self.db, "cursor") and self.db.cursor is not None:
+                                async with self.db.lock:
+                                    self.db.cursor.execute(
+                                        "SELECT entity_type, entity_value, group_title FROM extracted_entities ORDER BY id DESC LIMIT 6"
+                                    )
+                                    recent_entities = self.db.cursor.fetchall()
                         except Exception:
                             pass
                     

@@ -1,4 +1,6 @@
 import asyncio
+import gc
+import inspect
 import time
 import logging
 import uuid
@@ -8,11 +10,12 @@ import re
 from collections import defaultdict, Counter
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional, Callable, Set, Tuple
-from telethon import TelegramClient, events, types
+from telethon import TelegramClient, events, types, utils as tl_utils
 from telethon.tl.functions.channels import EditBannedRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import GetFullChatRequest
 from telethon.tl.functions import phone
 from telethon.tl.types import (
+    Channel, Chat, User,
     ChatBannedRights, ChannelParticipantsAdmins,
     InputGroupCall, GroupCall, GroupCallDiscarded,
     DataJSON, InputPeerSelf, UpdateGroupCallConnection,
@@ -158,9 +161,11 @@ class SuperBanEngine:
         except Exception:
             pass
 
-        # 100k Deep Message Scan & Reputation Engine State
+        # Multi-Million Message Deep Scan & Reputation Engine State
         self.active_deep_scans: Dict[int, Dict[str, Any]] = {}
+        self._active_deep_scans_in_flight: Set[int] = set()
         self._cancel_deep_scans: Set[int] = set()
+        self._pause_deep_scans: Set[int] = set()
 
         # Native PyTgCalls WebRTC Engine
         self.call_py: Optional[Any] = None
@@ -727,51 +732,177 @@ class SuperBanEngine:
             return 0
 
     # ═══════════════════════════════════════════════════════
-    #   100,000 MESSAGE DEEP SCAN & REPUTATION ENGINE
+    #   10M HISTORICAL MESSAGE COLLECTION & REPUTATION ENGINE
     # ═══════════════════════════════════════════════════════
+    MAX_HISTORICAL_SCAN_LIMIT = 10_000_000
+
+    @staticmethod
+    def _classify_scan_job_type(limit_val: int) -> str:
+        if limit_val <= 10_000:
+            return "10k_quick"
+        if limit_val <= 100_000:
+            return "100k_reputation"
+        if limit_val <= 500_000:
+            return "500k_archive"
+        if limit_val <= 1_000_000:
+            return "1m_historical"
+        return "10m_historical"
+
+    def _canonical_storage_gid(self, group_entity, fallback_raw_gid: Any) -> int:
+        if isinstance(group_entity, (Channel, Chat, User)):
+            try:
+                return int(tl_utils.get_peer_id(group_entity))
+            except Exception:
+                pass
+        if str(fallback_raw_gid).lstrip("-").isdigit():
+            return int(fallback_raw_gid)
+        return abs(self.normalize_gid(fallback_raw_gid))
+
+    def _build_iter_messages_kwargs(self, limit_val: int, offset_id: int = 0, wait_time: Optional[float] = 0) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {"limit": int(limit_val)}
+        iter_fn = getattr(self.client, "iter_messages", None)
+        if not iter_fn:
+            return kwargs
+        try:
+            sig = inspect.signature(iter_fn)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if offset_id and offset_id > 0 and (accepts_kw or "offset_id" in params):
+                kwargs["offset_id"] = int(offset_id)
+            if wait_time is not None and (accepts_kw or "wait_time" in params):
+                kwargs["wait_time"] = wait_time
+        except Exception:
+            pass
+        return kwargs
+
     async def deep_scan_group_messages(
         self,
         group_entity,
         limit: int = 100000,
         job_id: Optional[str] = None,
-        job_type: Optional[str] = None
+        job_type: Optional[str] = None,
+        resume: bool = False,
+        resume_job_id: Optional[str] = None,
+        offset_id: int = 0,
+        batch_size: int = 1000,
     ) -> Dict[str, Any]:
-        """High-velocity 100,000 message deep scanner for group member reputation and behavioral profiling."""
+        """Bounded-memory, crash-resumable multi-million message collector & behavioral reputation pipeline."""
         raw_gid = getattr(group_entity, 'id', 0)
         if not raw_gid and isinstance(group_entity, (int, str)):
             raw_gid = group_entity
         norm_gid = self.normalize_gid(raw_gid)
         abs_gid = abs(int(raw_gid)) if str(raw_gid).lstrip("-").isdigit() else norm_gid
-        target_limit = max(100, min(int(limit), 100000))
-        group_title = getattr(group_entity, 'title', f"Group {raw_gid}")
+        storage_gid = self._canonical_storage_gid(group_entity, raw_gid)
+        target_limit = max(100, min(int(limit), self.MAX_HISTORICAL_SCAN_LIMIT))
+        group_title = getattr(group_entity, 'title', f"Group {raw_gid}") or f"Group {raw_gid}"
 
-        job_id = job_id or f"scan_{uuid.uuid4().hex[:12]}"
-        if not job_type:
-            job_type = "10k_quick" if target_limit <= 10000 else "100k_reputation"
+        if not hasattr(self, "_active_deep_scans_in_flight"):
+            self._active_deep_scans_in_flight = set()
+        if not hasattr(self, "_pause_deep_scans"):
+            self._pause_deep_scans = set()
 
+        # Prevent concurrent duplicate scan execution on the same canonical target group
+        if norm_gid in self._active_deep_scans_in_flight:
+            existing = self.active_deep_scans.get(norm_gid) or self.active_deep_scans.get(abs_gid) or {}
+            return {
+                "job_id": existing.get("job_id"),
+                "group_id": raw_gid,
+                "norm_group_id": norm_gid,
+                "status": existing.get("status", "PROCESSING"),
+                "error": "A historical scan is already in progress for this group",
+                "already_running": True,
+            }
+
+        self._active_deep_scans_in_flight.add(norm_gid)
         self._cancel_deep_scans.discard(norm_gid)
         self._cancel_deep_scans.discard(abs_gid)
+        self._pause_deep_scans.discard(norm_gid)
+        self._pause_deep_scans.discard(abs_gid)
+
+        # Resume recovery: load prior persistent job or cursor state
+        current_offset_id = int(offset_id or 0)
+        retrieved_total = 0
+        persisted_total = 0
+        newly_inserted_total = 0
+        analysed_total = 0
+        failed_total = 0
+        skipped_total = 0
+        min_msg_seen = 0
+        max_msg_seen = 0
+        batch_seq = 0
+        retry_count = 0
+        actual_available = 0
+        target_known = False
+
+        if resume and self.db:
+            prior_job = None
+            if resume_job_id and hasattr(self.db, "get_scan_job"):
+                prior_job = await self.db.get_scan_job(resume_job_id)
+            if not prior_job and hasattr(self.db, "get_resumable_scan_job_for_target"):
+                prior_job = await self.db.get_resumable_scan_job_for_target(raw_gid)
+            if prior_job:
+                job_id = job_id or prior_job.get("job_id")
+                target_limit = max(target_limit, int(prior_job.get("requested_limit") or target_limit))
+                current_offset_id = int(prior_job.get("cursor_offset_id") or current_offset_id or 0)
+                retrieved_total = int(prior_job.get("retrieved_count") or prior_job.get("processed_count") or 0)
+                persisted_total = int(prior_job.get("persisted_count") or prior_job.get("processed_count") or 0)
+                failed_total = int(prior_job.get("failed_count") or 0)
+                skipped_total = int(prior_job.get("skipped_count") or 0)
+                min_msg_seen = int(prior_job.get("min_msg_id") or 0)
+                max_msg_seen = int(prior_job.get("max_msg_id") or 0)
+                batch_seq = int(prior_job.get("last_committed_batch") or 0)
+                retry_count = int(prior_job.get("retry_count") or 0)
+                actual_available = int(prior_job.get("total_available") or 0)
+                target_known = bool(prior_job.get("target_known"))
+            elif current_offset_id == 0 and hasattr(self.db, "get_historical_group_cursor"):
+                grp_cur = await self.db.get_historical_group_cursor(norm_gid)
+                if grp_cur and int(grp_cur.get("cursor_offset_id") or 0) > 0:
+                    current_offset_id = int(grp_cur["cursor_offset_id"])
+
+        job_id = job_id or f"scan_{uuid.uuid4().hex[:12]}"
+        job_type = job_type or self._classify_scan_job_type(target_limit)
+        commit_batch_size = max(100, min(int(batch_size or (1000 if target_limit >= 5000 else 100)), 2000))
+        if target_limit < 5000 and batch_size == 1000:
+            commit_batch_size = 100
 
         start_t = time.time()
-        scan_info = {
+        scan_info: Dict[str, Any] = {
             "job_id": job_id,
             "job_type": job_type,
             "group_id": raw_gid,
             "norm_group_id": norm_gid,
+            "storage_group_id": storage_gid,
             "group_title": group_title,
             "target_limit": target_limit,
-            "scanned": 0,
+            "total_available": actual_available,
+            "target_known": target_known,
+            "scanned": retrieved_total,
+            "retrieved_count": retrieved_total,
+            "persisted_count": persisted_total,
+            "newly_inserted_count": newly_inserted_total,
+            "analysed_count": analysed_total,
+            "pending_analysis_count": max(0, persisted_total - analysed_total),
+            "failed_count": failed_total,
+            "skipped_count": skipped_total,
+            "cursor_offset_id": current_offset_id,
+            "min_msg_id": min_msg_seen,
+            "max_msg_id": max_msg_seen,
+            "last_committed_batch": batch_seq,
+            "retry_count": retry_count,
             "unique_members": 0,
             "status": "VALIDATING",
+            "phase": "VALIDATING",
             "start_time": start_t,
             "speed": 0.0,
             "eta_seconds": None,
-            "error": None
+            "percent": 0.0,
+            "error": None,
+            "resumed": bool(resume and current_offset_id > 0),
         }
         self.active_deep_scans[norm_gid] = scan_info
         self.active_deep_scans[abs_gid] = scan_info
 
-        # Persist to SQLite scan_jobs table
+        # Stage 0: Create / update persistent scan_jobs row
         if self.db and hasattr(self.db, "create_scan_job"):
             try:
                 await self.db.create_scan_job(
@@ -780,432 +911,1085 @@ class SuperBanEngine:
                     target_id=norm_gid,
                     target_title=group_title,
                     requested_limit=target_limit,
-                    batch_size=500,
-                    speed_mode="turbo"
+                    batch_size=commit_batch_size,
+                    speed_mode="turbo",
+                    cursor_offset_id=current_offset_id,
+                    phase="VALIDATING",
+                    status="VALIDATING",
+                    recovery_info={"resumed": bool(resume), "storage_gid": storage_gid},
                 )
             except Exception as e:
                 logger.error(f"Error persisting scan job init: {e}")
 
         await self.emit_telemetry("deep_scan_started", scan_info)
 
+        halted_status: Optional[str] = None
         member_aggregates: Dict[int, Dict[str, Any]] = {}
-        msg_sender_map: Dict[int, Tuple[int, str, str]] = {}
         social_edges: Dict[Tuple[int, int], Dict[str, Any]] = {}
         username_to_user: Dict[str, Tuple[int, str]] = {}
+        fallback_records: List[Dict[str, Any]] = []
+        supports_keyset = bool(self.db and hasattr(self.db, "get_historical_messages_keyset"))
+        last_emit_t = 0.0
+
+        async def _commit_batch(batch_rows: List[Dict[str, Any]], ret_cnt: int) -> bool:
+            nonlocal persisted_total, newly_inserted_total, current_offset_id, min_msg_seen, max_msg_seen, batch_seq, failed_total
+            if not batch_rows:
+                return True
+            b_mids = [int(x["message_id"]) for x in batch_rows if int(x.get("message_id") or 0) > 0]
+            b_min = min(b_mids) if b_mids else 0
+            b_max = max(b_mids) if b_mids else 0
+            inserted_now = len(batch_rows)
+            if self.db and hasattr(self.db, "batch_save_intercepted_messages"):
+                try:
+                    inserted_now = int(await self.db.batch_save_intercepted_messages(batch_rows) or 0)
+                except Exception as db_err:
+                    failed_total += len(batch_rows)
+                    scan_info["failed_count"] = failed_total
+                    if hasattr(self.db, "log_scan_failure"):
+                        await self.db.log_scan_failure(job_id, norm_gid, b_min or 0, "persistence", str(db_err), retry_count)
+                    logger.error(f"Stage C persistence error on batch for job {job_id}: {db_err}")
+                    return False
+
+            persisted_total += len(batch_rows)
+            newly_inserted_total += max(0, inserted_now)
+            batch_seq += 1
+            if b_min > 0:
+                current_offset_id = b_min if current_offset_id == 0 else min(current_offset_id, b_min)
+                min_msg_seen = b_min if min_msg_seen == 0 else min(min_msg_seen, b_min)
+            if b_max > 0:
+                max_msg_seen = max(max_msg_seen, b_max)
+
+            scan_info["persisted_count"] = persisted_total
+            scan_info["newly_inserted_count"] = newly_inserted_total
+            scan_info["pending_analysis_count"] = max(0, persisted_total - analysed_total)
+            scan_info["cursor_offset_id"] = current_offset_id
+            scan_info["min_msg_id"] = min_msg_seen
+            scan_info["max_msg_id"] = max_msg_seen
+            scan_info["last_committed_batch"] = batch_seq
+
+            elapsed = max(0.05, time.time() - start_t)
+            denom = min(target_limit, actual_available) if (target_known and actual_available > 0) else target_limit
+            pct = min(99.9, round((retrieved_total / max(1, denom)) * 100.0, 1))
+            spd = round(retrieved_total / elapsed, 1)
+            eta_val = max(0, int((denom - retrieved_total) / spd)) if (spd > 0 and denom > retrieved_total) else (0 if retrieved_total >= denom else None)
+            scan_info["speed"] = spd
+            scan_info["eta_seconds"] = eta_val
+            scan_info["percent"] = pct
+
+            now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+            if self.db and hasattr(self.db, "update_scan_job_progress"):
+                await self.db.update_scan_job_progress(
+                    job_id,
+                    status="PROCESSING",
+                    phase="RETRIEVING",
+                    processed_count=retrieved_total,
+                    retrieved_count=retrieved_total,
+                    persisted_count=persisted_total,
+                    analysed_count=analysed_total,
+                    pending_analysis_count=max(0, persisted_total - analysed_total),
+                    failed_count=failed_total,
+                    skipped_count=skipped_total,
+                    cursor_offset_id=current_offset_id,
+                    min_msg_id=min_msg_seen,
+                    max_msg_id=max_msg_seen,
+                    last_committed_batch=batch_seq,
+                    last_checkpoint_at=now_iso,
+                    retry_count=retry_count,
+                    total_available=actual_available,
+                    target_known=target_known,
+                    percent=pct,
+                    speed=spd,
+                    eta_seconds=eta_val if eta_val is not None else 0,
+                    unique_members=scan_info.get("unique_members", 0),
+                    recovery_info={"storage_gid": storage_gid, "newly_inserted": newly_inserted_total},
+                )
+            if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
+                await self.db.upsert_historical_group_cursor(
+                    norm_gid,
+                    group_title=group_title,
+                    cursor_offset_id=current_offset_id,
+                    highest_msg_id=max_msg_seen,
+                    lowest_msg_id=min_msg_seen,
+                    total_available=actual_available,
+                    retrieved_delta=ret_cnt,
+                    persisted_delta=max(0, inserted_now),
+                    failed_delta=0,
+                    scan_status="RUNNING",
+                )
+            return True
 
         try:
+            # Stage 1: Resolve Target & Connect
             scan_info["status"] = "CONNECTING"
+            scan_info["phase"] = "RESOLVING_TARGET"
             if self.db and hasattr(self.db, "update_scan_job_progress"):
-                await self.db.update_scan_job_progress(job_id, status="CONNECTING")
+                await self.db.update_scan_job_progress(job_id, status="CONNECTING", phase="RESOLVING_TARGET")
             await self.emit_telemetry("deep_scan_progress", {
                 "job_id": job_id,
                 "group_id": raw_gid,
                 "norm_group_id": norm_gid,
                 "group_title": group_title,
-                "scanned": 0,
+                "scanned": retrieved_total,
+                "retrieved_count": retrieved_total,
+                "persisted_count": persisted_total,
+                "analysed_count": analysed_total,
                 "total": target_limit,
+                "total_available": actual_available,
+                "target_known": target_known,
                 "percent": 0.0,
                 "unique_members": 0,
                 "speed": 0.0,
                 "eta_seconds": None,
-                "status": "CONNECTING"
+                "status": "CONNECTING",
+                "phase": "RESOLVING_TARGET",
+                "cursor_offset_id": current_offset_id,
             })
 
             await self.ensure_connected()
-            last_emit_t = 0.0
+
+            # Lightweight real message count probe (GetHistoryRequest limit=0) when supported
+            if not target_known and hasattr(self.client, "get_messages"):
+                try:
+                    probe = await asyncio.wait_for(self.client.get_messages(group_entity, limit=0), timeout=4.0)
+                    probe_tot = int(getattr(probe, "total", 0) or 0)
+                    if probe_tot > 0:
+                        actual_available = probe_tot
+                        target_known = True
+                        scan_info["total_available"] = actual_available
+                        scan_info["target_known"] = True
+                except Exception:
+                    pass
 
             scan_info["status"] = "PROCESSING"
+            scan_info["phase"] = "RETRIEVING"
             if self.db and hasattr(self.db, "update_scan_job_progress"):
-                await self.db.update_scan_job_progress(job_id, status="PROCESSING")
+                await self.db.update_scan_job_progress(
+                    job_id,
+                    status="PROCESSING",
+                    phase="RETRIEVING",
+                    total_available=actual_available,
+                    target_known=target_known,
+                )
 
-            # Turbocharged non-blocking stream: wait_time=0 bypasses Telethon's artificial 1.0s/chunk sleep
-            try:
-                msg_stream = self.client.iter_messages(group_entity, limit=target_limit, wait_time=0)
-            except TypeError:
-                msg_stream = self.client.iter_messages(group_entity, limit=target_limit)
+            # Stage A -> B -> C: Resumable Chunked Retrieval, Validation & Atomic Persistence
+            history_batch: List[Dict[str, Any]] = []
+            max_retries = 12
+            preview_members: Dict[int, Dict[str, Any]] = {}
 
-            history_batch = []
-            async for msg in msg_stream:
+            while retrieved_total < target_limit:
                 if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
-                    scan_info["status"] = "CANCELLED"
+                    halted_status = "CANCELLED"
+                    break
+                if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                    halted_status = "PAUSED"
+                    break
+
+                remaining = target_limit - retrieved_total
+                iter_kwargs = self._build_iter_messages_kwargs(
+                    limit_val=remaining,
+                    offset_id=current_offset_id,
+                    wait_time=0,
+                )
+                try:
+                    msg_stream = self.client.iter_messages(group_entity, **iter_kwargs)
+                except TypeError:
+                    msg_stream = self.client.iter_messages(group_entity, limit=remaining)
+
+                attempt_yielded = 0
+                iter_completed_cleanly = False
+                try:
+                    async for msg in msg_stream:
+                        if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                            halted_status = "CANCELLED"
+                            break
+                        if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                            halted_status = "PAUSED"
+                            break
+
+                        # Stage B: Validate message
+                        if msg is None or getattr(msg, 'id', None) is None:
+                            skipped_total += 1
+                            scan_info["skipped_count"] = skipped_total
+                            continue
+
+                        msg_id = int(msg.id)
+                        # Guard if a test mock doesn't implement offset_id cursor filtering
+                        if current_offset_id > 0 and msg_id >= current_offset_id and resume:
+                            skipped_total += 1
+                            continue
+
+                        attempt_yielded += 1
+                        retrieved_total += 1
+                        scan_info["scanned"] = retrieved_total
+                        scan_info["retrieved_count"] = retrieved_total
+
+                        sender = getattr(msg, 'sender', None)
+                        sender_id = int(getattr(msg, 'sender_id', 0) or getattr(sender, 'id', 0) or 0)
+                        raw_content_scan = getattr(msg, 'raw_text', '') or getattr(msg, 'message', '') or getattr(msg, 'text', '') or ''
+                        if not isinstance(raw_content_scan, str):
+                            raw_content_scan = str(raw_content_scan or '')
+                        reply_hdr_scan = getattr(msg, 'reply_to', None)
+                        r_mid_scan = getattr(reply_hdr_scan, 'reply_to_msg_id', None) if reply_hdr_scan else None
+                        fn_scan = (getattr(sender, 'first_name', '') or '') if sender else ''
+                        ln_scan = (getattr(sender, 'last_name', '') or '') if sender else ''
+                        full_name_scan = f"{fn_scan} {ln_scan}".strip() or "User"
+                        username_scan = (getattr(sender, 'username', '') or '') if sender else ''
+
+                        rx_total = 0
+                        if getattr(msg, 'reactions', None) and getattr(msg.reactions, 'results', None):
+                            rx_total = sum(int(getattr(r, 'count', 0) or 0) for r in msg.reactions.results)
+                        sender_flags: Dict[str, int] = {}
+                        if sender is not None:
+                            if getattr(sender, 'bot', None) is True:
+                                sender_flags["b"] = 1
+                            if getattr(sender, 'verified', None) is True:
+                                sender_flags["v"] = 1
+                            if getattr(sender, 'premium', None) is True:
+                                sender_flags["p"] = 1
+                            if not bool(getattr(sender, 'photo', None)):
+                                sender_flags["np"] = 1
+                            if getattr(sender, 'deleted', None) is True:
+                                sender_flags["d"] = 1
+                            if getattr(sender, 'scam', None) is True:
+                                sender_flags["s"] = 1
+                            if getattr(sender, 'fake', None) is True:
+                                sender_flags["f"] = 1
+                        mentions_meta: List[Any] = []
+                        ents = getattr(msg, 'entities', None)
+                        if ents:
+                            raw_txt_e = getattr(msg, 'message', '') or raw_content_scan
+                            for ent in ents[:10]:
+                                tu = getattr(ent, 'user_id', None)
+                                if tu and tu != sender_id:
+                                    mentions_meta.append(int(tu))
+                                elif hasattr(ent, 'offset') and hasattr(ent, 'length') and raw_txt_e:
+                                    tag = raw_txt_e[ent.offset:ent.offset + ent.length].lstrip('@').lower()
+                                    if tag and len(tag) <= 64:
+                                        mentions_meta.append(tag)
+                        meta_payload: Dict[str, Any] = {"origin": "TELEGRAM_HISTORICAL"}
+                        if rx_total:
+                            meta_payload["rx"] = rx_total
+                        if sender_flags:
+                            meta_payload["sf"] = sender_flags
+                        if mentions_meta:
+                            meta_payload["mn"] = mentions_meta
+                        if getattr(msg, 'out', None) is True:
+                            meta_payload["out"] = 1
+
+                        rec_dict = {
+                            "group_id": storage_gid,
+                            "group_title": group_title,
+                            "message_id": msg_id,
+                            "user_id": sender_id,
+                            "full_name": full_name_scan,
+                            "username": username_scan,
+                            "text": raw_content_scan,
+                            "media_type": "media" if getattr(msg, 'media', None) else "text",
+                            "date_sent": getattr(msg, 'date', None),
+                            "event_type": "historical",
+                            "processing_status": "completed",
+                            "processing_result": "ok",
+                            "reply_to_msg_id": r_mid_scan,
+                            "raw_metadata": meta_payload,
+                        }
+                        history_batch.append(rec_dict)
+                        if not supports_keyset and len(fallback_records) < 50000:
+                            fallback_records.append(rec_dict)
+
+                        # Keep lightweight early preview counter (< 2,500 members max) for responsive UI on small scans
+                        is_bot_self = sender_id and (
+                            getattr(msg, 'out', None) is True
+                            or (isinstance(getattr(self, '_me_id', None), int) and sender_id == self._me_id)
+                        )
+                        if sender_id and not is_bot_self and len(preview_members) < 2500:
+                            pm = preview_members.get(sender_id)
+                            if pm is None:
+                                preview_members[sender_id] = {
+                                    "user_id": sender_id,
+                                    "username": username_scan,
+                                    "full_name": full_name_scan,
+                                    "message_count": 1,
+                                    "media_count": 1 if getattr(msg, 'media', None) else 0,
+                                    "reactions_received": rx_total,
+                                    "replies_received": 1 if r_mid_scan else 0,
+                                    "char_count": len(raw_content_scan),
+                                    "first_seen": getattr(msg, 'date', None),
+                                    "last_seen": getattr(msg, 'date', None),
+                                    "is_bot": bool(sender_flags.get("b")),
+                                    "is_verified": bool(sender_flags.get("v")),
+                                    "is_premium": bool(sender_flags.get("p")),
+                                    "has_photo": not bool(sender_flags.get("np")),
+                                    "is_deleted": bool(sender_flags.get("d")),
+                                    "is_scam": bool(sender_flags.get("s")),
+                                    "is_fake": bool(sender_flags.get("f")),
+                                    "hourly_activity": [0] * 24,
+                                    "replied_to_counts": {},
+                                }
+                            else:
+                                pm["message_count"] += 1
+                                pm["char_count"] += len(raw_content_scan)
+                                pm["reactions_received"] += rx_total
+                            scan_info["unique_members"] = max(scan_info.get("unique_members", 0), len(preview_members))
+
+                        # Stage C: Commit bounded batch + persist checkpoint
+                        if len(history_batch) >= commit_batch_size:
+                            b_len = len(history_batch)
+                            await _commit_batch(history_batch, b_len)
+                            history_batch.clear()
+                            if retrieved_total % 5000 == 0:
+                                gc.collect(0)
+                            # Yield to live Sentinel ingestion & HTTP loop (non-blocking)
+                            await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
+
+                        # Progress telemetry throttling
+                        now_t = time.time()
+                        if (
+                            retrieved_total in (1, 10, 25, 50, 100, 250, 500)
+                            or (retrieved_total % 500 == 0)
+                            or (now_t - last_emit_t >= 0.4)
+                        ):
+                            last_emit_t = now_t
+                            elapsed = max(0.05, now_t - start_t)
+                            denom = min(target_limit, actual_available) if (target_known and actual_available > 0) else target_limit
+                            pct = min(99.9, round((retrieved_total / max(1, denom)) * 100.0, 1))
+                            spd = round(retrieved_total / elapsed, 1)
+                            eta_val = max(0, int((denom - retrieved_total) / spd)) if (spd > 0 and denom > retrieved_total) else None
+                            scan_info["speed"] = spd
+                            scan_info["eta_seconds"] = eta_val
+                            scan_info["percent"] = pct
+
+                            # Early preview flush to Recon table at 500 & 2500 msgs
+                            if retrieved_total in (500, 2500) and preview_members and self.db and hasattr(self.db, "batch_upsert_member_reputation"):
+                                pv_payload = self._build_member_reputation_payload(norm_gid, preview_members)
+                                asyncio.create_task(self.db.batch_upsert_member_reputation(norm_gid, pv_payload))
+
+                            await self.emit_telemetry("deep_scan_progress", {
+                                "job_id": job_id,
+                                "group_id": raw_gid,
+                                "norm_group_id": norm_gid,
+                                "group_title": group_title,
+                                "scanned": retrieved_total,
+                                "retrieved_count": retrieved_total,
+                                "persisted_count": persisted_total,
+                                "newly_inserted_count": newly_inserted_total,
+                                "analysed_count": analysed_total,
+                                "pending_analysis_count": max(0, persisted_total - analysed_total),
+                                "failed_count": failed_total,
+                                "skipped_count": skipped_total,
+                                "total": denom if target_known else target_limit,
+                                "target_limit": target_limit,
+                                "total_available": actual_available,
+                                "target_known": target_known,
+                                "percent": pct,
+                                "unique_members": scan_info.get("unique_members", 0),
+                                "speed": spd,
+                                "eta_seconds": eta_val,
+                                "status": "PROCESSING",
+                                "phase": "RETRIEVING",
+                                "cursor_offset_id": current_offset_id,
+                                "retry_count": retry_count,
+                            })
+                            await asyncio.sleep(0)
+                    else:
+                        iter_completed_cleanly = True
+
+                except FloodWaitError as fwe:
+                    # Flush whatever was already retrieved before FloodWait so zero messages are lost
+                    if history_batch:
+                        b_len = len(history_batch)
+                        await _commit_batch(history_batch, b_len)
+                        history_batch.clear()
+
+                    retry_count += 1
+                    scan_info["retry_count"] = retry_count
+                    wait_sec = min(int(getattr(fwe, "seconds", 30) or 30) + 1, 900)
+                    if retry_count > max_retries:
+                        halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                        scan_info["error"] = f"Telegram FloodWait limit exceeded after {retry_count} retries ({wait_sec}s)"
+                        if self.db and hasattr(self.db, "log_scan_failure"):
+                            await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "retrieval", scan_info["error"], retry_count)
+                        break
+
+                    logger.warning(f"FloodWait during deep scan {job_id}: sleeping {wait_sec}s and resuming from cursor #{current_offset_id}")
+                    scan_info["status"] = "RETRYING"
+                    scan_info["phase"] = "RETRYING"
                     if self.db and hasattr(self.db, "update_scan_job_progress"):
                         await self.db.update_scan_job_progress(
                             job_id,
-                            status="CANCELLED",
-                            cancellation_status="User cancelled scan",
-                            processed_count=scan_info["scanned"],
-                            percent=scan_info.get("percent", 0.0),
-                            unique_members=len(member_aggregates)
+                            status="RETRYING",
+                            phase="RETRYING",
+                            cursor_offset_id=current_offset_id,
+                            retry_count=retry_count,
+                            error_info=f"FloodWait ({wait_sec}s) — resuming automatically from cursor #{current_offset_id}",
                         )
-                    logger.info(f"Deep scan for group {raw_gid} (job {job_id}) cancelled by user.")
-                    break
-
-                scan_info["scanned"] += 1
-                sender = getattr(msg, 'sender', None)
-                sender_id = getattr(msg, 'sender_id', 0) or getattr(sender, 'id', 0)
-
-                # Buffer for complete persistent historical message ingestion
-                raw_content_scan = getattr(msg, 'raw_text', '') or getattr(msg, 'message', '') or ''
-                reply_hdr_scan = getattr(msg, 'reply_to', None)
-                r_mid_scan = getattr(reply_hdr_scan, 'reply_to_msg_id', None) if reply_hdr_scan else None
-                fn_scan = getattr(sender, 'first_name', '') or ''
-                ln_scan = getattr(sender, 'last_name', '') or ''
-                full_name_scan = f"{fn_scan} {ln_scan}".strip() or "User"
-                username_scan = getattr(sender, 'username', '') or ''
-                history_batch.append({
-                    "group_id": abs_gid,
-                    "group_title": group_title or str(abs_gid),
-                    "message_id": msg.id,
-                    "user_id": sender_id or 0,
-                    "full_name": full_name_scan,
-                    "username": username_scan,
-                    "text": raw_content_scan,
-                    "media_type": "media" if getattr(msg, 'media', None) else "text",
-                    "date_sent": getattr(msg, 'date', None),
-                    "event_type": "historical",
-                    "processing_status": "completed",
-                    "processing_result": "ok",
-                    "reply_to_msg_id": r_mid_scan
-                })
-                if len(history_batch) >= 100:
-                    if self.db and hasattr(self.db, "batch_save_intercepted_messages"):
-                        await self.db.batch_save_intercepted_messages(history_batch)
-                    history_batch.clear()
-
-                # STRICT OPSEC: Never profile, score, or link userbot in member surveillance or social graph
-                if sender_id and (
-                    getattr(msg, 'out', None) is True or
-                    (isinstance(getattr(self, '_me_id', None), int) and isinstance(sender_id, int) and sender_id == self._me_id)
-                ):
+                    await self.emit_telemetry("deep_scan_progress", {
+                        "job_id": job_id,
+                        "group_id": raw_gid,
+                        "norm_group_id": norm_gid,
+                        "status": "RETRYING",
+                        "phase": "RETRYING",
+                        "sleep": wait_sec,
+                        "cursor_offset_id": current_offset_id,
+                        "retry_count": retry_count,
+                        "scanned": retrieved_total,
+                        "persisted_count": persisted_total,
+                    })
+                    for _ in range(wait_sec):
+                        if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                            halted_status = "CANCELLED"
+                            break
+                        if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                            halted_status = "PAUSED"
+                            break
+                        await asyncio.sleep(1)
+                    if halted_status:
+                        break
+                    scan_info["status"] = "PROCESSING"
+                    scan_info["phase"] = "RETRIEVING"
                     continue
 
-                if sender_id:
-                    m = member_aggregates.get(sender_id)
-                    fn = getattr(sender, 'first_name', '') or ''
-                    ln = getattr(sender, 'last_name', '') or ''
-                    full_name = f"{fn} {ln}".strip() or "User"
-                    username = getattr(sender, 'username', '') or ''
+                except (ChannelPrivateError, ChatAdminRequiredError, UserBannedInChannelError) as perm_err:
+                    if history_batch:
+                        b_len = len(history_batch)
+                        await _commit_batch(history_batch, b_len)
+                        history_batch.clear()
+                    scan_info["error"] = f"Telegram permission restriction: {perm_err}"
+                    failed_total += 1
+                    halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "PERMISSION_DENIED"
+                    if self.db and hasattr(self.db, "log_scan_failure"):
+                        await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "retrieval", scan_info["error"], retry_count)
+                    break
 
-                    if not m:
-                        is_bot = (getattr(sender, 'bot', None) is True)
-                        is_verified = (getattr(sender, 'verified', None) is True)
-                        is_premium = (getattr(sender, 'premium', None) is True)
-                        has_photo = bool(getattr(sender, 'photo', None))
-                        is_deleted = (getattr(sender, 'deleted', None) is True)
-                        is_scam = (getattr(sender, 'scam', None) is True)
-                        is_fake = (getattr(sender, 'fake', None) is True)
+                except (ConnectionError, TimeoutError, OSError, RPCError) as net_err:
+                    if history_batch:
+                        b_len = len(history_batch)
+                        await _commit_batch(history_batch, b_len)
+                        history_batch.clear()
+                    retry_count += 1
+                    scan_info["retry_count"] = retry_count
+                    if self.db and hasattr(self.db, "log_scan_failure"):
+                        await self.db.log_scan_failure(job_id, norm_gid, current_offset_id, "retrieval", str(net_err), retry_count)
+                    if retry_count <= 5 and attempt_yielded > 0:
+                        backoff = min(30, 2 ** retry_count)
+                        scan_info["status"] = "RETRYING"
+                        if self.db and hasattr(self.db, "update_scan_job_progress"):
+                            await self.db.update_scan_job_progress(
+                                job_id,
+                                status="RETRYING",
+                                phase="RETRYING",
+                                retry_count=retry_count,
+                                cursor_offset_id=current_offset_id,
+                                error_info=f"Transient RPC/network error ({net_err}) — retrying in {backoff}s",
+                            )
+                        await asyncio.sleep(backoff)
+                        try:
+                            await self.ensure_connected()
+                        except Exception:
+                            pass
+                        scan_info["status"] = "PROCESSING"
+                        continue
+                    scan_info["error"] = str(net_err)
+                    failed_total += 1
+                    halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+                    break
+
+                # Commit trailing batch after stream pass completes or halts
+                if history_batch:
+                    b_len = len(history_batch)
+                    await _commit_batch(history_batch, b_len)
+                    history_batch.clear()
+
+                if halted_status:
+                    break
+
+                # Exit cleanly once stream yields fewer messages than requested (history exhausted) or completes
+                if iter_completed_cleanly and (attempt_yielded < remaining or attempt_yielded == 0 or retrieved_total >= target_limit):
+                    break
+
+            # Handle explicit Cancel or Pause before running full Stage D analysis
+            if halted_status == "CANCELLED":
+                scan_info["status"] = "CANCELLED"
+                scan_info["phase"] = "CANCELLED"
+                if self.db and hasattr(self.db, "update_scan_job_progress"):
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        status="CANCELLED",
+                        phase="CANCELLED",
+                        cancellation_status="User cancelled scan",
+                        processed_count=retrieved_total,
+                        retrieved_count=retrieved_total,
+                        persisted_count=persisted_total,
+                        cursor_offset_id=current_offset_id,
+                        min_msg_id=min_msg_seen,
+                        max_msg_id=max_msg_seen,
+                        percent=scan_info.get("percent", 0.0),
+                        unique_members=scan_info.get("unique_members", 0),
+                    )
+                if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
+                    await self.db.upsert_historical_group_cursor(norm_gid, cursor_offset_id=current_offset_id, scan_status="CANCELLED")
+            elif halted_status == "PAUSED":
+                scan_info["status"] = "PAUSED"
+                scan_info["phase"] = "PAUSED"
+                if self.db and hasattr(self.db, "update_scan_job_progress"):
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        status="PAUSED",
+                        phase="PAUSED",
+                        cancellation_status="User paused scan (Resume ready from committed cursor)",
+                        processed_count=retrieved_total,
+                        retrieved_count=retrieved_total,
+                        persisted_count=persisted_total,
+                        cursor_offset_id=current_offset_id,
+                        min_msg_id=min_msg_seen,
+                        max_msg_id=max_msg_seen,
+                        percent=scan_info.get("percent", 0.0),
+                        unique_members=scan_info.get("unique_members", 0),
+                    )
+                if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
+                    await self.db.upsert_historical_group_cursor(norm_gid, cursor_offset_id=current_offset_id, scan_status="PAUSED")
+            elif halted_status == "PERMISSION_DENIED":
+                scan_info["status"] = "FAILED"
+                scan_info["phase"] = "PERMISSION_DENIED"
+                if self.db and hasattr(self.db, "update_scan_job_progress"):
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        status="FAILED",
+                        phase="PERMISSION_DENIED",
+                        error_info=scan_info.get("error"),
+                        processed_count=retrieved_total,
+                        retrieved_count=retrieved_total,
+                        persisted_count=persisted_total,
+                    )
+            else:
+                # ═══════════════════════════════════════════════════════
+                #  STAGE D -> E: BOUNDED-MEMORY KEYSET STREAMING ANALYSIS
+                # ═══════════════════════════════════════════════════════
+                scan_info["status"] = "PROCESSING" if halted_status is None else halted_status
+                scan_info["phase"] = "ANALYSING"
+                if self.db and hasattr(self.db, "update_scan_job_progress"):
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        status="PROCESSING",
+                        phase="ANALYSING",
+                        retrieved_count=retrieved_total,
+                        persisted_count=persisted_total,
+                        pending_analysis_count=persisted_total,
+                    )
+                await self.emit_telemetry("deep_scan_progress", {
+                    "job_id": job_id,
+                    "group_id": raw_gid,
+                    "norm_group_id": norm_gid,
+                    "group_title": group_title,
+                    "scanned": retrieved_total,
+                    "retrieved_count": retrieved_total,
+                    "persisted_count": persisted_total,
+                    "analysed_count": analysed_total,
+                    "pending_analysis_count": persisted_total,
+                    "total": min(target_limit, actual_available) if target_known else target_limit,
+                    "status": "PROCESSING",
+                    "phase": "ANALYSING",
+                    "cursor_offset_id": current_offset_id,
+                })
+
+                preview_members.clear()
+                after_row_id = 0
+                analysis_batch_size = 5000
+                MAX_INMEM_MEMBERS = 65000
+
+                def _ingest_row_into_aggregates(
+                    r_msg_id: int,
+                    r_uid: int,
+                    r_fname: str,
+                    r_uname: str,
+                    r_dt_raw: Any,
+                    r_text: str,
+                    r_reply_to: Optional[int],
+                    r_media_type: str,
+                    r_meta_raw: Any,
+                    reply_lookup: Dict[int, int],
+                ):
+                    nonlocal analysed_total
+                    analysed_total += 1
+                    meta_obj: Dict[str, Any] = {}
+                    if isinstance(r_meta_raw, dict):
+                        meta_obj = r_meta_raw
+                    elif isinstance(r_meta_raw, str) and r_meta_raw.strip().startswith("{"):
+                        try:
+                            meta_obj = json.loads(r_meta_raw)
+                        except Exception:
+                            meta_obj = {}
+
+                    if r_uid and (
+                        meta_obj.get("out") == 1
+                        or (isinstance(getattr(self, '_me_id', None), int) and r_uid == self._me_id)
+                    ):
+                        return
+
+                    if not r_uid:
+                        return
+
+                    r_dt = None
+                    if isinstance(r_dt_raw, datetime):
+                        r_dt = r_dt_raw.replace(tzinfo=None)
+                    elif isinstance(r_dt_raw, str) and r_dt_raw.strip():
+                        try:
+                            r_dt = datetime.fromisoformat(r_dt_raw.replace("Z", "+00:00")).replace(tzinfo=None)
+                        except Exception:
+                            r_dt = None
+
+                    rx_cnt = int(meta_obj.get("rx") or 0)
+                    sf = meta_obj.get("sf") or {}
+                    m = member_aggregates.get(r_uid)
+                    if m is None:
                         m = {
-                            "user_id": sender_id,
-                            "username": username,
-                            "full_name": full_name,
+                            "user_id": r_uid,
+                            "username": r_uname or "",
+                            "full_name": r_fname or "User",
                             "message_count": 0,
                             "media_count": 0,
                             "reactions_received": 0,
                             "replies_received": 0,
                             "char_count": 0,
-                            "first_seen": msg.date,
-                            "last_seen": msg.date,
-                            "is_bot": is_bot,
-                            "is_verified": is_verified,
-                            "is_premium": is_premium,
-                            "has_photo": has_photo,
-                            "is_deleted": is_deleted,
-                            "is_scam": is_scam,
-                            "is_fake": is_fake,
+                            "first_seen": r_dt,
+                            "last_seen": r_dt,
+                            "is_bot": bool(sf.get("b")),
+                            "is_verified": bool(sf.get("v")),
+                            "is_premium": bool(sf.get("p")),
+                            "has_photo": not bool(sf.get("np")),
+                            "is_deleted": bool(sf.get("d")),
+                            "is_scam": bool(sf.get("s")),
+                            "is_fake": bool(sf.get("f")),
                             "risk_flags": [],
                             "hourly_activity": [0] * 24,
-                            "replied_to_counts": {}
+                            "replied_to_counts": {},
                         }
-                        member_aggregates[sender_id] = m
+                        member_aggregates[r_uid] = m
 
                     m["message_count"] += 1
-                    raw_content = getattr(msg, 'raw_text', '') or getattr(msg, 'message', '') or ''
-                    m["char_count"] += len(raw_content)
-                    if getattr(msg, 'media', None):
+                    m["char_count"] += len(r_text or "")
+                    if r_media_type and r_media_type not in ("text", ""):
                         m["media_count"] += 1
-
-                    if getattr(msg, 'date', None):
-                        if not m["first_seen"] or msg.date < m["first_seen"]:
-                            m["first_seen"] = msg.date
-                        if not m["last_seen"] or msg.date > m["last_seen"]:
-                            m["last_seen"] = msg.date
+                    if r_dt:
+                        if not m["first_seen"] or r_dt < m["first_seen"]:
+                            m["first_seen"] = r_dt
+                        if not m["last_seen"] or r_dt > m["last_seen"]:
+                            m["last_seen"] = r_dt
                         try:
-                            m["hourly_activity"][msg.date.hour] += 1
+                            m["hourly_activity"][r_dt.hour] += 1
                         except Exception:
                             pass
+                    if rx_cnt:
+                        m["reactions_received"] += rx_cnt
+                    if r_uname and len(username_to_user) < 20000:
+                        username_to_user[r_uname.lower()] = (r_uid, r_fname or "User")
 
-                    if getattr(msg, 'reactions', None) and getattr(msg.reactions, 'results', None):
-                        total_rx = sum(getattr(r, 'count', 0) for r in msg.reactions.results)
-                        m["reactions_received"] += total_rx
-
-                    # Map message author for instant reply lookups
-                    msg_sender_map[msg.id] = (sender_id, full_name, username)
-                    if username:
-                        username_to_user[username.lower()] = (sender_id, full_name)
-
-                    # ═══════════════════════════════════════════════════════
-                    #  SOCIAL INFLUENCE GRAPH TOPOLOGY MAPPING (100K SCAN)
-                    # ═══════════════════════════════════════════════════════
-                    reply_to = getattr(msg, 'reply_to', None)
-                    if reply_to:
+                    if r_reply_to:
                         m["replies_received"] += 1
-                        r_mid = getattr(reply_to, 'reply_to_msg_id', None)
-                        if r_mid and r_mid in msg_sender_map:
-                            t_uid, t_name, _ = msg_sender_map[r_mid]
-                            if t_uid and t_uid != sender_id:
+                        t_uid = reply_lookup.get(int(r_reply_to), 0)
+                        if t_uid and t_uid != r_uid:
+                            if len(m["replied_to_counts"]) < 200 or t_uid in m["replied_to_counts"]:
                                 m["replied_to_counts"][t_uid] = m["replied_to_counts"].get(t_uid, 0) + 1
-                                edge_key = (sender_id, t_uid)
-                                if edge_key not in social_edges:
-                                    social_edges[edge_key] = {
-                                        "group_id": norm_gid,
-                                        "source_user_id": sender_id,
-                                        "source_name": full_name,
-                                        "target_user_id": t_uid,
-                                        "target_name": t_name,
-                                        "interaction_type": "reply",
-                                        "message_id": msg.id,
-                                        "timestamp": str(msg.date or datetime.now().isoformat()),
-                                        "weight": 0
-                                    }
-                                social_edges[edge_key]["weight"] += 2
+                            edge_key = (r_uid, t_uid)
+                            if edge_key not in social_edges:
+                                t_info = member_aggregates.get(t_uid)
+                                social_edges[edge_key] = {
+                                    "group_id": norm_gid,
+                                    "source_user_id": r_uid,
+                                    "source_name": r_fname or "User",
+                                    "target_user_id": t_uid,
+                                    "target_name": (t_info.get("full_name") if t_info else f"User #{t_uid}"),
+                                    "interaction_type": "reply",
+                                    "message_id": r_msg_id,
+                                    "timestamp": str(r_dt or datetime.now(timezone.utc).isoformat()),
+                                    "weight": 0,
+                                }
+                            social_edges[edge_key]["weight"] += 2
 
-                    # Detect direct mentions for Social Graph
-                    entities = getattr(msg, 'entities', None)
-                    if entities:
-                        for ent in entities:
-                            t_uid = getattr(ent, 'user_id', None)
-                            if t_uid and t_uid != sender_id:
-                                t_name = member_aggregates.get(t_uid, {}).get("full_name") or f"User #{t_uid}"
-                                edge_key = (sender_id, t_uid)
-                                if edge_key not in social_edges:
-                                    social_edges[edge_key] = {
-                                        "group_id": norm_gid,
-                                        "source_user_id": sender_id,
-                                        "source_name": full_name,
-                                        "target_user_id": t_uid,
-                                        "target_name": t_name,
-                                        "interaction_type": "mention",
-                                        "message_id": msg.id,
-                                        "timestamp": str(msg.date or datetime.now().isoformat()),
-                                        "weight": 0
-                                    }
-                                social_edges[edge_key]["weight"] += 1
-                            elif hasattr(ent, 'offset') and hasattr(ent, 'length'):
-                                raw_txt = getattr(msg, 'message', '') or ''
-                                raw_tag = raw_txt[ent.offset:ent.offset+ent.length].lstrip('@').lower()
-                                if raw_tag in username_to_user:
-                                    t_uid, t_name = username_to_user[raw_tag]
-                                    if t_uid != sender_id:
-                                        edge_key = (sender_id, t_uid)
-                                        if edge_key not in social_edges:
-                                            social_edges[edge_key] = {
-                                                "group_id": norm_gid,
-                                                "source_user_id": sender_id,
-                                                "source_name": full_name,
-                                                "target_user_id": t_uid,
-                                                "target_name": t_name,
-                                                "interaction_type": "mention",
-                                                "message_id": msg.id,
-                                                "timestamp": str(msg.date or datetime.now().isoformat()),
-                                                "weight": 0
-                                            }
-                                        social_edges[edge_key]["weight"] += 1
+                    mentions = meta_obj.get("mn") or []
+                    for m_ref in mentions:
+                        t_uid = 0
+                        t_name = ""
+                        if isinstance(m_ref, int) and m_ref != r_uid:
+                            t_uid = m_ref
+                            t_name = member_aggregates.get(t_uid, {}).get("full_name") or f"User #{t_uid}"
+                        elif isinstance(m_ref, str) and m_ref in username_to_user:
+                            cand_uid, cand_name = username_to_user[m_ref]
+                            if cand_uid != r_uid:
+                                t_uid, t_name = cand_uid, cand_name
+                        if t_uid:
+                            edge_key = (r_uid, t_uid)
+                            if edge_key not in social_edges:
+                                social_edges[edge_key] = {
+                                    "group_id": norm_gid,
+                                    "source_user_id": r_uid,
+                                    "source_name": r_fname or "User",
+                                    "target_user_id": t_uid,
+                                    "target_name": t_name,
+                                    "interaction_type": "mention",
+                                    "message_id": r_msg_id,
+                                    "timestamp": str(r_dt or datetime.now(timezone.utc).isoformat()),
+                                    "weight": 0,
+                                }
+                            social_edges[edge_key]["weight"] += 1
 
-                # High-velocity WebSocket telemetry every 500 msgs or >= 0.4s
-                scanned_now = scan_info["scanned"]
-                now_t = time.time()
-                is_milestone = (
-                    scanned_now in (1, 10, 25, 50, 100, 250, 500)
-                    or (scanned_now % 500 == 0)
-                    or (now_t - last_emit_t >= 0.4)
-                )
+                if supports_keyset and persisted_total > 0:
+                    while True:
+                        if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                            halted_status = "CANCELLED"
+                            break
+                        if norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans:
+                            halted_status = "PAUSED"
+                            break
 
-                if is_milestone:
-                    last_emit_t = now_t
-                    elapsed = max(0.05, now_t - start_t)
-                    speed = scanned_now / elapsed
-                    eta = max(0, int((target_limit - scanned_now) / speed)) if speed > 0 else None
-                    pct = round((scanned_now / target_limit) * 100, 1)
-                    scan_info["speed"] = round(speed, 1)
-                    scan_info["eta_seconds"] = eta
-                    scan_info["unique_members"] = len(member_aggregates)
-                    scan_info["percent"] = pct
-                    scan_info["status"] = "PROCESSING"
+                        rows = await self.db.get_historical_messages_keyset(
+                            storage_gid,
+                            after_id=after_row_id,
+                            limit=analysis_batch_size,
+                            min_msg_id=min_msg_seen,
+                            max_msg_id=max_msg_seen,
+                        )
+                        if not rows:
+                            break
 
-                    # Progressive Checkpoint flush to SQLite for real-time member table ingestion:
-                    # Flush early at 500, 1000, 2500, and every 2500 messages thereafter
-                    should_flush = (
-                        scanned_now in (500, 1000, 2500)
-                        or (scanned_now % 2500 == 0)
-                    )
-                    if should_flush and self.db and hasattr(self.db, "batch_upsert_member_reputation"):
-                        member_payload = self._build_member_reputation_payload(norm_gid, member_aggregates)
-                        asyncio.create_task(self.db.batch_upsert_member_reputation(norm_gid, member_payload))
+                        reply_ids = [int(r[8]) for r in rows if r[8]]
+                        reply_lookup = await self.db.get_reply_sender_map_for_ids(storage_gid, reply_ids)
 
-                    # Update persistent SQLite scan_jobs table
-                    if self.db and hasattr(self.db, "update_scan_job_progress"):
-                        asyncio.create_task(self.db.update_scan_job_progress(
-                            job_id,
-                            status="PROCESSING",
-                            processed_count=scanned_now,
-                            percent=pct,
-                            speed=round(speed, 1),
-                            eta_seconds=eta if eta is not None else 0,
-                            unique_members=len(member_aggregates)
-                        ))
+                        for row in rows:
+                            after_row_id = int(row[0])
+                            _ingest_row_into_aggregates(
+                                r_msg_id=int(row[1]),
+                                r_uid=int(row[2] or 0),
+                                r_fname=str(row[3] or "User"),
+                                r_uname=str(row[4] or ""),
+                                r_dt_raw=row[5],
+                                r_text=str(row[6] or ""),
+                                r_reply_to=row[8],
+                                r_media_type=str(row[9] or "text"),
+                                r_meta_raw=row[10] if len(row) > 10 else "{}",
+                                reply_lookup=reply_lookup,
+                            )
 
-                    await self.emit_telemetry("deep_scan_progress", {
-                        "job_id": job_id,
-                        "group_id": raw_gid,
-                        "norm_group_id": norm_gid,
-                        "group_title": group_title,
-                        "scanned": scanned_now,
-                        "total": target_limit,
-                        "percent": pct,
-                        "unique_members": len(member_aggregates),
-                        "speed": scan_info["speed"],
-                        "eta_seconds": eta,
-                        "status": "PROCESSING"
-                    })
-                    # Yield event loop without delay
-                    await asyncio.sleep(0)
+                        rows.clear()
+                        reply_lookup.clear()
 
-            # Flush any remaining scanned messages into persistent SQLite storage
-            if history_batch and self.db and hasattr(self.db, "batch_save_intercepted_messages"):
-                await self.db.batch_save_intercepted_messages(history_batch)
-                history_batch.clear()
+                        # Keep social_edges memory strictly bounded by flushing incrementally at 25,000 edges
+                        if len(social_edges) >= 25000 and hasattr(self.db, "batch_record_social_interactions"):
+                            edge_tuples = [
+                                (
+                                    e["group_id"], e["source_user_id"], e["source_name"],
+                                    e["target_user_id"], e["target_name"], e["interaction_type"],
+                                    e["message_id"], e["timestamp"],
+                                )
+                                for e in social_edges.values()
+                            ]
+                            await self.db.batch_record_social_interactions(edge_tuples)
+                            social_edges.clear()
+
+                        # Memory ceiling guard if unique senders ever exceed 65,000
+                        if len(member_aggregates) > MAX_INMEM_MEMBERS:
+                            one_timers = [uid for uid, mv in member_aggregates.items() if mv["message_count"] <= 1]
+                            if one_timers:
+                                flush_subset = {uid: member_aggregates.pop(uid) for uid in one_timers[:MAX_INMEM_MEMBERS // 3]}
+                                flush_payload = self._build_member_reputation_payload(norm_gid, flush_subset)
+                                if hasattr(self.db, "batch_upsert_member_reputation"):
+                                    await self.db.batch_upsert_member_reputation(norm_gid, flush_payload)
+                                flush_subset.clear()
+
+                        scan_info["analysed_count"] = analysed_total
+                        scan_info["pending_analysis_count"] = max(0, persisted_total - analysed_total)
+                        scan_info["unique_members"] = len(member_aggregates)
+                        if self.db and hasattr(self.db, "update_scan_job_progress"):
+                            await self.db.update_scan_job_progress(
+                                job_id,
+                                status="PROCESSING",
+                                phase="ANALYSING",
+                                analysed_count=analysed_total,
+                                pending_analysis_count=max(0, persisted_total - analysed_total),
+                                analysis_cursor_id=after_row_id,
+                                unique_members=len(member_aggregates),
+                            )
+                        await self.emit_telemetry("deep_scan_progress", {
+                            "job_id": job_id,
+                            "group_id": raw_gid,
+                            "norm_group_id": norm_gid,
+                            "group_title": group_title,
+                            "scanned": retrieved_total,
+                            "retrieved_count": retrieved_total,
+                            "persisted_count": persisted_total,
+                            "analysed_count": analysed_total,
+                            "pending_analysis_count": max(0, persisted_total - analysed_total),
+                            "total": min(target_limit, actual_available) if target_known else target_limit,
+                            "percent": 99.0 if persisted_total and analysed_total >= persisted_total else scan_info.get("percent", 50.0),
+                            "unique_members": len(member_aggregates),
+                            "status": "PROCESSING",
+                            "phase": "ANALYSING",
+                            "cursor_offset_id": current_offset_id,
+                        })
+                        await asyncio.sleep(0)
+                elif fallback_records:
+                    # Fallback path only for unit test mocks lacking keyset DB queries
+                    local_reply_map = {int(rec["message_id"]): int(rec.get("user_id") or 0) for rec in fallback_records if rec.get("user_id")}
+                    for rec in fallback_records:
+                        _ingest_row_into_aggregates(
+                            r_msg_id=int(rec["message_id"]),
+                            r_uid=int(rec.get("user_id") or 0),
+                            r_fname=str(rec.get("full_name") or "User"),
+                            r_uname=str(rec.get("username") or ""),
+                            r_dt_raw=rec.get("date_sent"),
+                            r_text=str(rec.get("text") or ""),
+                            r_reply_to=rec.get("reply_to_msg_id"),
+                            r_media_type=str(rec.get("media_type") or "text"),
+                            r_meta_raw=rec.get("raw_metadata") or {},
+                            reply_lookup=local_reply_map,
+                        )
+                    fallback_records.clear()
 
         except asyncio.CancelledError:
+            halted_status = "CANCELLED"
             scan_info["status"] = "CANCELLED"
+            scan_info["phase"] = "CANCELLED"
             if self.db and hasattr(self.db, "update_scan_job_progress"):
                 try:
                     await self.db.update_scan_job_progress(
                         job_id,
                         status="CANCELLED",
+                        phase="CANCELLED",
                         error_info="Scan task cancelled during shutdown/abort",
-                        processed_count=scan_info["scanned"]
+                        processed_count=retrieved_total,
+                        retrieved_count=retrieved_total,
+                        persisted_count=persisted_total,
+                        analysed_count=analysed_total,
+                        cursor_offset_id=current_offset_id,
                     )
                 except Exception:
                     pass
             member_aggregates.clear()
-            msg_sender_map.clear()
             social_edges.clear()
             username_to_user.clear()
+            self._active_deep_scans_in_flight.discard(norm_gid)
             raise
-        except FloodWaitError as fwe:
-            logger.warning(f"FloodWait during deep scan: Sleeping {fwe.seconds}s...")
-            scan_info["status"] = f"FLOOD_WAIT ({fwe.seconds}s)"
-            if self.db and hasattr(self.db, "update_scan_job_progress"):
-                await self.db.update_scan_job_progress(job_id, status=scan_info["status"])
-            await self.emit_telemetry("deep_scan_progress", {
-                "job_id": job_id,
-                "group_id": raw_gid,
-                "norm_group_id": norm_gid,
-                "status": scan_info["status"],
-                "sleep": fwe.seconds
-            })
-            await asyncio.sleep(fwe.seconds + 1)
         except Exception as e:
-            logger.error(f"Error in deep scan for group {raw_gid}: {e}")
+            logger.error(f"Error in deep scan pipeline for group {raw_gid}: {e}", exc_info=True)
             scan_info["error"] = str(e)
-            scan_info["status"] = "FAILED"
+            halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
+            scan_info["status"] = halted_status
+            scan_info["phase"] = "FAILED"
             if self.db and hasattr(self.db, "update_scan_job_progress"):
                 await self.db.update_scan_job_progress(
                     job_id,
-                    status="FAILED",
+                    status=halted_status,
+                    phase="FAILED",
                     error_info=str(e),
-                    processed_count=scan_info["scanned"]
+                    processed_count=retrieved_total,
+                    retrieved_count=retrieved_total,
+                    persisted_count=persisted_total,
+                    analysed_count=analysed_total,
+                    cursor_offset_id=current_offset_id,
                 )
             await self.emit_telemetry("deep_scan_error", {
                 "job_id": job_id,
                 "group_id": raw_gid,
                 "norm_group_id": norm_gid,
                 "error": str(e),
-                "scanned": scan_info["scanned"],
-                "status": "FAILED"
+                "scanned": retrieved_total,
+                "persisted_count": persisted_total,
+                "cursor_offset_id": current_offset_id,
+                "status": halted_status,
             })
 
-        # Final pass: Compute final AI archetypes and persist to SQLite
-        if scan_info["status"] not in ("CANCELLED", "FAILED"):
-            scan_info["status"] = "COMPLETED"
+        try:
+            # ═══════════════════════════════════════════════════════
+            #  STAGE E & F: AGGREGATION & VERIFICATION
+            # ═══════════════════════════════════════════════════════
+            final_members: List[Dict[str, Any]] = []
+            if member_aggregates and halted_status not in ("CANCELLED", "PAUSED"):
+                scan_info["phase"] = "AGGREGATING"
+                final_members = self._build_member_reputation_payload(norm_gid, member_aggregates)
+                if self.db and hasattr(self.db, "batch_upsert_member_reputation") and final_members:
+                    for i in range(0, len(final_members), 2000):
+                        await self.db.batch_upsert_member_reputation(norm_gid, final_members[i:i + 2000])
+                if self.db and hasattr(self.db, "batch_update_user_cross_profiles") and final_members:
+                    for i in range(0, len(final_members), 2000):
+                        await self.db.batch_update_user_cross_profiles(norm_gid, group_title, final_members[i:i + 2000])
+                if self.db and hasattr(self.db, "batch_record_social_interactions") and social_edges:
+                    interaction_tuples = [
+                        (
+                            e["group_id"], e["source_user_id"], e["source_name"],
+                            e["target_user_id"], e["target_name"], e["interaction_type"],
+                            e["message_id"], e["timestamp"],
+                        )
+                        for e in social_edges.values()
+                    ]
+                    for i in range(0, len(interaction_tuples), 2000):
+                        await self.db.batch_record_social_interactions(interaction_tuples[i:i + 2000])
 
-        scan_info["unique_members"] = len(member_aggregates)
-        final_members = self._build_member_reputation_payload(norm_gid, member_aggregates)
+            # Stage F: Reconcile counts & assign truthful terminal state
+            pending_analysis = max(0, persisted_total - analysed_total)
+            if halted_status == "CANCELLED":
+                final_status = "CANCELLED"
+            elif halted_status == "PAUSED":
+                final_status = "PAUSED"
+            elif halted_status == "PERMISSION_DENIED":
+                final_status = "FAILED"
+            elif halted_status == "FAILED":
+                final_status = "FAILED"
+            elif halted_status == "PARTIALLY_COMPLETED" or (failed_total > 0 and pending_analysis > 0):
+                final_status = "PARTIALLY_COMPLETED"
+            else:
+                final_status = "COMPLETED"
 
-        # 1. Persist 100k Member Reputation & AI Archetypes
-        if self.db and hasattr(self.db, "batch_upsert_member_reputation") and final_members:
-            await self.db.batch_upsert_member_reputation(norm_gid, final_members)
+            scan_info["status"] = final_status
+            scan_info["phase"] = final_status
+            scan_info["analysed_count"] = analysed_total
+            scan_info["pending_analysis_count"] = pending_analysis
+            scan_info["unique_members"] = max(scan_info.get("unique_members", 0), len(member_aggregates))
 
-        # 2. Enrich User Cross-Group OSINT Profiles with 100k Intelligence
-        if self.db and hasattr(self.db, "batch_update_user_cross_profiles") and final_members:
-            await self.db.batch_update_user_cross_profiles(norm_gid, group_title, final_members)
+            if self.db and hasattr(self.db, "get_group_reputation_summary") and final_status == "COMPLETED":
+                try:
+                    grp_sum = await self.db.get_group_reputation_summary(norm_gid)
+                    scan_info["unique_members"] = max(
+                        scan_info["unique_members"],
+                        int(grp_sum.get("total_members_profiled") or 0),
+                    )
+                except Exception:
+                    pass
 
-        # 3. Persist 100k Social Influence Graph Topology
-        if self.db and hasattr(self.db, "batch_record_social_interactions") and social_edges:
-            interaction_tuples = [
-                (
-                    e["group_id"],
-                    e["source_user_id"],
-                    e["source_name"],
-                    e["target_user_id"],
-                    e["target_name"],
-                    e["interaction_type"],
-                    e["message_id"],
-                    e["timestamp"]
+            denom = min(target_limit, actual_available) if (target_known and actual_available > 0) else target_limit
+            fin_pct = 100.0 if final_status == "COMPLETED" else (round((retrieved_total / max(1, denom)) * 100, 1))
+            scan_info["percent"] = fin_pct
+
+            if self.db and hasattr(self.db, "update_scan_job_progress"):
+                await self.db.update_scan_job_progress(
+                    job_id,
+                    status=final_status,
+                    phase=final_status,
+                    processed_count=retrieved_total,
+                    retrieved_count=retrieved_total,
+                    persisted_count=persisted_total,
+                    analysed_count=analysed_total,
+                    pending_analysis_count=pending_analysis,
+                    failed_count=failed_total,
+                    skipped_count=skipped_total,
+                    cursor_offset_id=current_offset_id,
+                    min_msg_id=min_msg_seen,
+                    max_msg_id=max_msg_seen,
+                    last_committed_batch=batch_seq,
+                    percent=fin_pct,
+                    unique_members=scan_info["unique_members"],
+                    error_info=scan_info.get("error"),
                 )
-                for e in social_edges.values()
+            if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
+                await self.db.upsert_historical_group_cursor(
+                    norm_gid,
+                    group_title=group_title,
+                    cursor_offset_id=current_offset_id,
+                    highest_msg_id=max_msg_seen,
+                    lowest_msg_id=min_msg_seen,
+                    total_available=actual_available,
+                    analysed_delta=analysed_total,
+                    failed_delta=failed_total,
+                    skipped_delta=skipped_total,
+                    scan_status=final_status,
+                )
+
+            top_chatters = sorted(final_members, key=lambda x: x["message_count"], reverse=True)[:10] if final_members else []
+
+            summary = {
+                "job_id": job_id,
+                "job_type": job_type,
+                "group_id": raw_gid,
+                "norm_group_id": norm_gid,
+                "storage_group_id": storage_gid,
+                "group_title": group_title,
+                "scanned": retrieved_total,
+                "total_scanned": retrieved_total,
+                "retrieved_count": retrieved_total,
+                "persisted_count": persisted_total,
+                "newly_inserted_count": newly_inserted_total,
+                "analysed_count": analysed_total,
+                "pending_analysis_count": pending_analysis,
+                "failed_count": failed_total,
+                "skipped_count": skipped_total,
+                "cursor_offset_id": current_offset_id,
+                "target_limit": target_limit,
+                "total_available": actual_available,
+                "target_known": target_known,
+                "unique_members": scan_info["unique_members"],
+                "social_edges_count": len(social_edges),
+                "status": final_status,
+                "phase": final_status,
+                "elapsed_seconds": round(time.time() - start_t, 1),
+                "top_chatters": top_chatters,
+                "error": scan_info.get("error"),
+            }
+            await self.emit_telemetry("deep_scan_complete", summary)
+            if final_status == "COMPLETED" and final_members and self.db and not getattr(self.db, "_closed", False):
+                async def _guarded_saved_sync():
+                    try:
+                        if self.db and not getattr(self.db, "_closed", False):
+                            await self.sync_deep_scan_to_saved_chat(raw_gid, note=f"Autonomous {job_type} completion backup")
+                    except Exception:
+                        pass
+                asyncio.create_task(_guarded_saved_sync())
+
+            return summary
+        finally:
+            member_aggregates.clear()
+            social_edges.clear()
+            username_to_user.clear()
+            fallback_records.clear()
+            self._active_deep_scans_in_flight.discard(norm_gid)
+            completed_keys = [
+                k for k, v in list(self.active_deep_scans.items())
+                if isinstance(v, dict) and v.get("status") in ("COMPLETED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED", "PAUSED")
             ]
-            await self.db.batch_record_social_interactions(interaction_tuples)
+            if len(completed_keys) > 20:
+                for old_k in completed_keys[:-20]:
+                    self.active_deep_scans.pop(old_k, None)
 
-        # 4. Final update in SQLite scan_jobs table
-        if self.db and hasattr(self.db, "update_scan_job_progress"):
-            fin_pct = round((scan_info["scanned"] / target_limit) * 100, 1) if target_limit else 100.0
-            if scan_info["status"] == "COMPLETED":
-                fin_pct = 100.0
-            await self.db.update_scan_job_progress(
-                job_id,
-                status=scan_info["status"],
-                processed_count=scan_info["scanned"],
-                percent=fin_pct,
-                unique_members=len(member_aggregates)
-            )
+    async def pause_deep_scan(self, group_id: int) -> Dict[str, Any]:
+        """Pause an active historical message scan preserving its latest committed cursor for resume."""
+        norm_gid = self.normalize_gid(group_id)
+        abs_gid = abs(int(group_id)) if str(group_id).lstrip("-").isdigit() else norm_gid
+        if not hasattr(self, "_pause_deep_scans"):
+            self._pause_deep_scans = set()
+        self._pause_deep_scans.add(norm_gid)
+        self._pause_deep_scans.add(abs_gid)
+        paused_jobs = []
+        for k in (norm_gid, abs_gid):
+            if k in self.active_deep_scans:
+                self.active_deep_scans[k]["status"] = "PAUSED"
+                self.active_deep_scans[k]["phase"] = "PAUSED"
+                jid = self.active_deep_scans[k].get("job_id")
+                if jid:
+                    paused_jobs.append(jid)
+        if self.db and hasattr(self.db, "get_active_scan_job_for_target"):
+            active_job = await self.db.get_active_scan_job_for_target(group_id)
+            if active_job and hasattr(self.db, "pause_scan_job"):
+                await self.db.pause_scan_job(active_job["job_id"], reason="User paused scan")
+                paused_jobs.append(active_job["job_id"])
+        return {"paused": True, "group_id": group_id, "jobs": list(set(paused_jobs))}
 
-        # Sort top chatters for summary
-        top_chatters = sorted(final_members, key=lambda x: x["message_count"], reverse=True)[:10]
+    async def resume_deep_scan(self, group_id: int, job_id: Optional[str] = None, limit: Optional[int] = None) -> Dict[str, Any]:
+        """Resume a paused/partial/failed historical scan strictly from its last committed cursor."""
+        prior_job = None
+        if self.db:
+            if job_id and hasattr(self.db, "get_scan_job"):
+                prior_job = await self.db.get_scan_job(job_id)
+            if not prior_job and hasattr(self.db, "get_resumable_scan_job_for_target"):
+                prior_job = await self.db.get_resumable_scan_job_for_target(group_id)
 
-        summary = {
-            "job_id": job_id,
-            "job_type": job_type,
-            "group_id": raw_gid,
-            "norm_group_id": norm_gid,
-            "group_title": group_title,
-            "scanned": scan_info["scanned"],
-            "total_scanned": scan_info["scanned"],
-            "target_limit": target_limit,
-            "unique_members": len(member_aggregates),
-            "social_edges_count": len(social_edges),
-            "status": scan_info["status"],
-            "elapsed_seconds": round(time.time() - start_t, 1),
-            "top_chatters": top_chatters
-        }
-        await self.emit_telemetry("deep_scan_complete", summary)
-        if scan_info["status"] == "COMPLETED" and final_members:
-            asyncio.create_task(self.sync_deep_scan_to_saved_chat(raw_gid, note="Autonomous 100k scan completion backup"))
-
-        # Explicitly release large temporary 100K message/member structures for low-RAM containers
-        member_aggregates.clear()
-        msg_sender_map.clear()
-        social_edges.clear()
-        username_to_user.clear()
-        final_members.clear()
-        completed_keys = [
-            k for k, v in list(self.active_deep_scans.items())
-            if isinstance(v, dict) and v.get("status") in ("COMPLETED", "FAILED", "CANCELLED")
-        ]
-        if len(completed_keys) > 20:
-            for old_k in completed_keys[:-20]:
-                self.active_deep_scans.pop(old_k, None)
-        return summary
+        target_limit = int(limit or (prior_job.get("requested_limit") if prior_job else 100000) or 100000)
+        entity = await self.get_group_entity(group_id)
+        if not entity:
+            return {"error": f"Unable to resolve Telegram target {group_id}", "status": "FAILED"}
+        return await self.deep_scan_group_messages(
+            entity,
+            limit=target_limit,
+            job_id=prior_job.get("job_id") if prior_job else job_id,
+            resume=True,
+            resume_job_id=prior_job.get("job_id") if prior_job else job_id,
+        )
 
     def _build_member_reputation_payload(self, group_id: int, aggregates: Dict[int, Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Compute scientific multi-factor reputation scores and AI behavioral archetypes from 100k aggregates."""
@@ -1316,15 +2100,23 @@ class SuperBanEngine:
         return {"cancelled": True, "group_id": group_id, "jobs": list(set(cancelled_jobs))}
 
     async def get_deep_scan_status(self, group_id: int) -> Dict[str, Any]:
-        """Retrieve progress and telemetry for an active or completed deep scan."""
+        """Retrieve progress, pipeline stage counts, cursor position, and resumability for a group scan."""
         norm_gid = self.normalize_gid(group_id)
         abs_gid = abs(int(group_id)) if str(group_id).lstrip("-").isdigit() else norm_gid
         mem_info = self.active_deep_scans.get(norm_gid) or self.active_deep_scans.get(abs_gid)
-        if mem_info and mem_info.get("status") in ("VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "CANCELLED", "FAILED"):
-            # Ensure unified metrics contract
+        if mem_info and mem_info.get("status") in (
+            "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING",
+            "ANALYSING", "VERIFYING", "RETRYING", "PAUSED", "PARTIALLY_COMPLETED",
+            "CANCELLED", "FAILED"
+        ):
             target_tot = mem_info.get("target_limit") or mem_info.get("total") or 100000
             scanned_cnt = mem_info.get("scanned", 0)
-            calc_pct = round((scanned_cnt / target_tot) * 100, 1) if target_tot > 0 else 0.0
+            t_known = bool(mem_info.get("target_known"))
+            t_avail = int(mem_info.get("total_available") or 0)
+            denom = min(target_tot, t_avail) if (t_known and t_avail > 0) else target_tot
+            calc_pct = round((scanned_cnt / denom) * 100, 1) if denom > 0 else 0.0
+            cur_id = int(mem_info.get("cursor_offset_id") or 0)
+            st = mem_info.get("status", "PROCESSING")
             return {
                 "job_id": mem_info.get("job_id"),
                 "job_type": mem_info.get("job_type", "reputation_scan"),
@@ -1332,69 +2124,82 @@ class SuperBanEngine:
                 "norm_group_id": norm_gid,
                 "group_title": mem_info.get("group_title", f"Group {group_id}"),
                 "scanned": scanned_cnt,
-                "total": target_tot,
+                "retrieved_count": mem_info.get("retrieved_count", scanned_cnt),
+                "persisted_count": mem_info.get("persisted_count", scanned_cnt),
+                "newly_inserted_count": mem_info.get("newly_inserted_count", 0),
+                "analysed_count": mem_info.get("analysed_count", 0),
+                "pending_analysis_count": mem_info.get("pending_analysis_count", 0),
+                "failed_count": mem_info.get("failed_count", 0),
+                "skipped_count": mem_info.get("skipped_count", 0),
+                "cursor_offset_id": cur_id,
+                "retry_count": mem_info.get("retry_count", 0),
+                "total": denom if t_known else target_tot,
                 "target_limit": target_tot,
+                "total_available": t_avail,
+                "target_known": t_known,
                 "percent": mem_info.get("percent", calc_pct),
                 "speed": mem_info.get("speed", 0.0),
                 "eta_seconds": mem_info.get("eta_seconds"),
                 "unique_members": mem_info.get("unique_members", 0),
-                "status": mem_info.get("status", "PROCESSING"),
+                "status": st,
+                "phase": mem_info.get("phase", st),
+                "resumable": bool(cur_id > 0 and st in ("PAUSED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED")),
                 "start_time": mem_info.get("start_time"),
                 "last_activity": time.time(),
-                "error": mem_info.get("error")
+                "error": mem_info.get("error"),
             }
 
-        # Check SQLite scan_jobs for active job
+        def _format_db_job(db_job: Dict[str, Any], default_status: str) -> Dict[str, Any]:
+            tot = int(db_job.get("requested_limit") or 100000)
+            t_known = bool(db_job.get("target_known"))
+            t_avail = int(db_job.get("total_available") or 0)
+            denom = min(tot, t_avail) if (t_known and t_avail > 0) else tot
+            scanned_cnt = int(db_job.get("retrieved_count") or db_job.get("processed_count") or 0)
+            calc_pct = round((scanned_cnt / denom) * 100, 1) if denom > 0 else 0.0
+            cur_id = int(db_job.get("cursor_offset_id") or 0)
+            st = db_job.get("status", default_status)
+            rec_info = db_job.get("recovery_info") if isinstance(db_job.get("recovery_info"), dict) else {}
+            return {
+                "job_id": db_job["job_id"],
+                "job_type": db_job["job_type"],
+                "group_id": group_id,
+                "norm_group_id": norm_gid,
+                "group_title": db_job.get("target_title", f"Group {group_id}"),
+                "scanned": scanned_cnt,
+                "retrieved_count": int(db_job.get("retrieved_count") or scanned_cnt),
+                "persisted_count": int(db_job.get("persisted_count") or scanned_cnt),
+                "newly_inserted_count": int(rec_info.get("newly_inserted") or 0),
+                "analysed_count": int(db_job.get("analysed_count") or 0),
+                "pending_analysis_count": int(db_job.get("pending_analysis_count") or 0),
+                "failed_count": int(db_job.get("failed_count") or 0),
+                "skipped_count": int(db_job.get("skipped_count") or 0),
+                "cursor_offset_id": cur_id,
+                "retry_count": int(db_job.get("retry_count") or 0),
+                "total": denom if t_known else tot,
+                "target_limit": tot,
+                "total_available": t_avail,
+                "target_known": t_known,
+                "percent": db_job.get("percent", calc_pct),
+                "speed": db_job.get("speed", 0.0),
+                "eta_seconds": db_job.get("eta_seconds"),
+                "unique_members": db_job.get("unique_members", 0),
+                "status": st,
+                "phase": db_job.get("phase", st),
+                "resumable": bool((cur_id > 0 or int(db_job.get("persisted_count") or 0) > 0) and st in ("PAUSED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED")),
+                "start_time": db_job.get("started_at"),
+                "last_activity": db_job.get("last_checkpoint_at") or db_job.get("completed_at") or db_job.get("heartbeat_at") or db_job.get("updated_at"),
+                "error": db_job.get("error_info"),
+            }
+
         if self.db and hasattr(self.db, "get_active_scan_job_for_target"):
             active_db_job = await self.db.get_active_scan_job_for_target(group_id)
             if active_db_job:
-                tot = active_db_job.get("requested_limit", 100000)
-                scanned_cnt = active_db_job.get("processed_count", 0)
-                calc_pct = round((scanned_cnt / tot) * 100, 1) if tot > 0 else 0.0
-                return {
-                    "job_id": active_db_job["job_id"],
-                    "job_type": active_db_job["job_type"],
-                    "group_id": group_id,
-                    "norm_group_id": norm_gid,
-                    "group_title": active_db_job.get("target_title", f"Group {group_id}"),
-                    "scanned": scanned_cnt,
-                    "total": tot,
-                    "target_limit": tot,
-                    "percent": active_db_job.get("percent", calc_pct),
-                    "speed": active_db_job.get("speed", 0.0),
-                    "eta_seconds": active_db_job.get("eta_seconds"),
-                    "unique_members": active_db_job.get("unique_members", 0),
-                    "status": active_db_job.get("status", "PROCESSING"),
-                    "start_time": active_db_job.get("started_at"),
-                    "last_activity": active_db_job.get("heartbeat_at") or active_db_job.get("updated_at"),
-                    "error": active_db_job.get("error_info")
-                }
+                return _format_db_job(active_db_job, "PROCESSING")
 
-        # Check latest completed/failed/cancelled job from DB if memory is empty
         if self.db and hasattr(self.db, "get_latest_scan_job_for_target"):
             latest_db_job = await self.db.get_latest_scan_job_for_target(group_id)
             if latest_db_job:
-                tot = latest_db_job.get("requested_limit", 100000)
-                scanned_cnt = latest_db_job.get("processed_count", 0)
-                calc_pct = round((scanned_cnt / tot) * 100, 1) if tot > 0 else 0.0
-                return {
-                    "job_id": latest_db_job["job_id"],
-                    "job_type": latest_db_job["job_type"],
-                    "group_id": group_id,
-                    "norm_group_id": norm_gid,
-                    "group_title": latest_db_job.get("target_title", f"Group {group_id}"),
-                    "scanned": scanned_cnt,
-                    "total": tot,
-                    "target_limit": tot,
-                    "percent": latest_db_job.get("percent", calc_pct),
-                    "speed": latest_db_job.get("speed", 0.0),
-                    "eta_seconds": latest_db_job.get("eta_seconds"),
-                    "unique_members": latest_db_job.get("unique_members", 0),
-                    "status": latest_db_job.get("status", "IDLE"),
-                    "start_time": latest_db_job.get("started_at"),
-                    "last_activity": latest_db_job.get("completed_at") or latest_db_job.get("updated_at"),
-                    "error": latest_db_job.get("error_info")
-                }
+                return _format_db_job(latest_db_job, "IDLE")
 
         if mem_info:
             target_tot = mem_info.get("target_limit") or mem_info.get("total") or 100000
@@ -1407,25 +2212,48 @@ class SuperBanEngine:
                 "norm_group_id": norm_gid,
                 "group_title": mem_info.get("group_title", f"Group {group_id}"),
                 "scanned": scanned_cnt,
+                "retrieved_count": mem_info.get("retrieved_count", scanned_cnt),
+                "persisted_count": mem_info.get("persisted_count", scanned_cnt),
+                "analysed_count": mem_info.get("analysed_count", 0),
+                "pending_analysis_count": mem_info.get("pending_analysis_count", 0),
+                "failed_count": mem_info.get("failed_count", 0),
+                "skipped_count": mem_info.get("skipped_count", 0),
+                "cursor_offset_id": mem_info.get("cursor_offset_id", 0),
                 "total": target_tot,
                 "target_limit": target_tot,
+                "total_available": mem_info.get("total_available", 0),
+                "target_known": bool(mem_info.get("target_known")),
                 "percent": mem_info.get("percent", calc_pct),
                 "speed": mem_info.get("speed", 0.0),
                 "eta_seconds": mem_info.get("eta_seconds"),
                 "unique_members": mem_info.get("unique_members", 0),
                 "status": mem_info.get("status", "IDLE"),
+                "phase": mem_info.get("phase", mem_info.get("status", "IDLE")),
+                "resumable": False,
                 "start_time": mem_info.get("start_time"),
                 "last_activity": time.time(),
-                "error": mem_info.get("error")
+                "error": mem_info.get("error"),
             }
 
         return {
             "job_id": None,
             "status": "IDLE",
+            "phase": "IDLE",
             "group_id": group_id,
+            "norm_group_id": norm_gid,
             "scanned": 0,
+            "retrieved_count": 0,
+            "persisted_count": 0,
+            "analysed_count": 0,
+            "pending_analysis_count": 0,
+            "failed_count": 0,
+            "skipped_count": 0,
+            "cursor_offset_id": 0,
             "total": 100000,
             "target_limit": 100000,
+            "total_available": 0,
+            "target_known": False,
+            "resumable": False,
             "percent": 0.0,
             "speed": 0.0,
             "eta_seconds": None,
@@ -1440,7 +2268,14 @@ class SuperBanEngine:
     # ═══════════════════════════════════════════════════════
     async def sync_deep_scan_to_saved_chat(self, group_id: int, note: Optional[str] = None) -> Dict[str, Any]:
         """Serialize complete group intelligence, member reputations, and social graph into Telegram Saved Messages ('me') as a cloud database."""
-        await self.ensure_connected()
+        if not self.db or getattr(self.db, "_closed", False):
+            return {"success": False, "skipped": "database_closed"}
+        try:
+            await self.ensure_connected()
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+        if not self.db or getattr(self.db, "_closed", False):
+            return {"success": False, "skipped": "database_closed"}
         norm_gid = self.normalize_gid(group_id)
         
         # 1. Fetch group metadata
@@ -1452,37 +2287,45 @@ class SuperBanEngine:
         except Exception:
             pass
 
-        # 2. Fetch all profiled members from SQLite
+        # 2. Fetch ranked members slice + full database summary totals (avoid misleading truncation counts)
         members = []
         if self.db and hasattr(self.db, "get_group_members_ranked"):
-            members = await self.db.get_group_members_ranked(norm_gid, limit=3000)
-            
-        if not members and self.db:
-            members = await self.db.get_group_members_ranked(group_id, limit=3000)
+            members = await self.db.get_group_members_ranked(norm_gid, limit=1000)
+
+        if not members and self.db and hasattr(self.db, "get_group_members_ranked"):
+            members = await self.db.get_group_members_ranked(group_id, limit=1000)
+
+        rep_summary: Dict[str, Any] = {}
+        if self.db and hasattr(self.db, "get_group_reputation_summary"):
+            try:
+                rep_summary = await self.db.get_group_reputation_summary(norm_gid) or {}
+            except Exception:
+                rep_summary = {}
 
         # 3. Fetch social graph
         social_graph = {}
         if self.db and hasattr(self.db, "get_social_graph"):
             social_graph = await self.db.get_social_graph(norm_gid, limit=200)
 
-        total_members = len(members)
-        total_msgs = sum(m.get("message_count", 0) for m in members)
+        total_members = max(len(members), int(rep_summary.get("total_members_profiled") or 0))
+        total_msgs = max(sum(m.get("message_count", 0) for m in members), int(rep_summary.get("total_messages_indexed") or 0))
         high_rep_count = sum(1 for m in members if m.get("reputation_score", 0) >= 80)
         suspicious_count = sum(1 for m in members if m.get("reputation_score", 100) < 40 or m.get("is_bot"))
         top_chatters = sorted(members, key=lambda x: x.get("message_count", 0), reverse=True)[:5]
-        
+
         timestamp_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
         file_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         # 4. Construct JSON Database Payload
         db_payload = {
             "schema": "KAGE_SOVEREIGN_INTEL_DB",
-            "version": "2.0",
+            "version": "2.1",
             "export_timestamp": timestamp_str,
             "group_id": norm_gid,
             "raw_group_id": group_id,
             "group_title": group_title,
             "total_profiled_members": total_members,
+            "exported_members_count": len(members),
             "total_messages_indexed": total_msgs,
             "note": note or "Autonomous deep scan synchronization",
             "top_chatters": [

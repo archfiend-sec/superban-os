@@ -8129,8 +8129,16 @@ body.theme-light input[type="checkbox"]:checked {
             <h3 style="font-size: 16px; color: var(--bone); font-weight: 500; margin-top: 2px; font-family: 'Onest', sans-serif;">Target Member Surveillance Grid</h3>
           </div>
           <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center;">
-            <button type="button" onclick="start100kScan(100000)" id="btn-deep-scan-100k" class="kage-action-btn" style="background: linear-gradient(135deg, #059669, #10b981) !important; color: #fff; border: 1px solid #34d399 !important; font-weight: 700;">
-              <i data-lucide="zap" style="width: 13px; height: 13px;"></i> ⚡ 100K REPUTATION SCAN
+            <select id="deep-scan-scope-select" class="kage-select font-mono" style="padding: 7px 11px; font-size: 11px; border-radius: var(--radius-pill, 999px);" title="Historical Telegram collection depth (10K to 10M)">
+              <option value="10000">10K Msgs</option>
+              <option value="100000" selected>100K Msgs</option>
+              <option value="500000">500K Msgs</option>
+              <option value="1000000">1M Msgs</option>
+              <option value="5000000">5M Msgs</option>
+              <option value="10000000">10M Full History</option>
+            </select>
+            <button type="button" onclick="start100kScan()" id="btn-deep-scan-100k" class="kage-action-btn" style="background: linear-gradient(135deg, #059669, #10b981) !important; color: #fff; border: 1px solid #34d399 !important; font-weight: 700;">
+              <i data-lucide="zap" style="width: 13px; height: 13px;"></i> ⚡ HISTORICAL SCAN
             </button>
             <button type="button" onclick="start100kScan(10000)" id="btn-deep-scan-10k" class="kage-sub-btn" title="Quick scan of recent 10,000 messages">
               ⚡ 10K QUICK
@@ -8150,25 +8158,37 @@ body.theme-light input[type="checkbox"]:checked {
           </div>
         </div>
 
-        <!-- 100K DEEP SCAN REAL-TIME TELEMETRY PANEL -->
+        <!-- HISTORICAL MESSAGE COLLECTION REAL-TIME TELEMETRY PANEL -->
         <div id="deep-scan-progress-panel" class="deep-scan-box" style="display: none; background: var(--deep-carbon); border: 1px solid var(--hairline); box-shadow: inset 3px 0 0 var(--signal-red); border-radius: var(--radius-card); padding: 11px 14px; margin-bottom: 10px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; flex-wrap: wrap; gap: 8px;">
             <div style="display: flex; align-items: center; gap: 10px;">
-              <span class="loading-spin" style="width: 13px; height: 13px; border: 2px solid var(--signal-red); border-top-color: transparent;"></span>
-              <span id="deep-scan-status-title" style="font-size: 11px; font-weight: 600; color: var(--warm-white); letter-spacing: 0.14em; font-family: var(--font-mono);">DEEP REPUTATION SCAN IN PROGRESS</span>
+              <span class="loading-spin" id="deep-scan-spinner" style="width: 13px; height: 13px; border: 2px solid var(--signal-red); border-top-color: transparent;"></span>
+              <span id="deep-scan-status-title" style="font-size: 11px; font-weight: 600; color: var(--warm-white); letter-spacing: 0.14em; font-family: var(--font-mono);">HISTORICAL COLLECTION IN PROGRESS</span>
+              <span id="deep-scan-phase-badge" class="badge" style="font-size: 9px; padding: 2px 8px; border-radius: var(--radius-pill, 999px); background: rgba(56, 189, 248, 0.14); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35);">VALIDATING</span>
             </div>
-            <div style="display: flex; align-items: center; gap: 12px; font-family: var(--font-mono);">
+            <div style="display: flex; align-items: center; gap: 8px; font-family: var(--font-mono); flex-wrap: wrap;">
               <span id="deep-scan-speed-label" style="font-size: 11px; color: var(--intel-cyan); font-weight: 500;">Connecting...</span>
               <span id="deep-scan-eta-label" style="font-size: 11px; color: var(--steel-grey);">ETA: calculating...</span>
-              <button type="button" id="btn-abort-deep-scan" onclick="cancel100kScan()" class="btn-xs-outline" style="border-color: var(--signal-red); color: var(--signal-red); font-size: 9px; padding: 2px 8px;">ABORT</button>
+              <button type="button" id="btn-pause-deep-scan" onclick="pause100kScan()" class="btn-xs-outline" style="border-color: #f59e0b; color: #fbbf24; font-size: 9px; padding: 2px 10px; border-radius: var(--radius-pill, 999px);">PAUSE</button>
+              <button type="button" id="btn-resume-deep-scan" onclick="resumeDeepScan()" class="btn-xs-outline" style="display: none; border-color: #10b981; color: #34d399; font-size: 9px; padding: 2px 10px; border-radius: var(--radius-pill, 999px);">RESUME</button>
+              <button type="button" id="btn-abort-deep-scan" onclick="cancel100kScan()" class="btn-xs-outline" style="border-color: var(--signal-red); color: var(--signal-red); font-size: 9px; padding: 2px 10px; border-radius: var(--radius-pill, 999px);">ABORT</button>
             </div>
           </div>
           <div style="width: 100%; height: 5px; background: rgba(255,255,255,0.06); border-radius: var(--radius-pill); overflow: hidden; position: relative;">
             <div id="deep-scan-progress-fill" style="width: 0%; height: 100%; background: linear-gradient(90deg, var(--signal-red), var(--burnt-orange)); transition: width 0.3s ease;"></div>
           </div>
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 10.5px; font-family: var(--font-mono); color: var(--steel-grey);">
-            <span id="deep-scan-counts-label" style="color: var(--warm-white);">Starting deep scan...</span>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 10.5px; font-family: var(--font-mono); color: var(--steel-grey); flex-wrap: wrap; gap: 6px;">
+            <span id="deep-scan-counts-label" style="color: var(--warm-white);">Starting historical collection...</span>
             <span id="deep-scan-members-label" style="color: var(--op-green);">0 unique members profiled</span>
+          </div>
+          <div id="deep-scan-stage-metrics" style="display: flex; gap: 12px; flex-wrap: wrap; margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,0.06); font-size: 9.5px; font-family: var(--font-mono); color: var(--muted);">
+            <span>Retrieved: <b id="ds-m-retrieved" style="color: var(--bone);">0</b></span>
+            <span>Persisted: <b id="ds-m-persisted" style="color: #34d399;">0</b></span>
+            <span>Analysed: <b id="ds-m-analysed" style="color: #38bdf8;">0</b></span>
+            <span>Pending: <b id="ds-m-pending" style="color: #fbbf24;">0</b></span>
+            <span>Failed/Skip: <b id="ds-m-failed" style="color: #f87171;">0</b></span>
+            <span>Cursor: <b id="ds-m-cursor" style="color: var(--bone);">#0</b></span>
+            <span>History Target: <b id="ds-m-avail" style="color: var(--bone);">Unknown</b></span>
           </div>
         </div>
 
@@ -8240,7 +8260,11 @@ body.theme-light input[type="checkbox"]:checked {
             <!-- Target Limit -->
             <div style="display: flex; flex-direction: column; gap: 4px;">
               <label for="recon-sched-target-limit" style="font-size: 9px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em;">Target Messages</label>
-              <select id="recon-sched-target-limit" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); min-height: 28px; height: auto; min-width: 120px; white-space: nowrap;">
+              <select id="recon-sched-target-limit" onchange="onReconScheduleFormChange()" style="background: rgba(0,0,0,0.6); border: 1px solid var(--line-soft); border-radius: var(--radius-control); padding: 4px 8px; font-size: 11px; color: var(--bone); min-height: 28px; height: auto; min-width: 140px; white-space: nowrap;">
+                <option value="10000000">10,000,000 msgs</option>
+                <option value="5000000">5,000,000 msgs</option>
+                <option value="1000000">1,000,000 msgs</option>
+                <option value="500000">500,000 msgs</option>
                 <option value="100000" selected>100,000 msgs</option>
                 <option value="50000">50,000 msgs</option>
                 <option value="25000">25,000 msgs</option>
@@ -18380,11 +18404,12 @@ body.theme-light input[type="checkbox"]:checked {
     if (!status) return 'IDLE';
     const s = String(status).toUpperCase();
     if (['STARTING', 'INITIALIZING'].includes(s)) return 'STARTING';
-    if (['RUNNING', 'PROCESSING', 'CONNECTING', 'VALIDATING', 'QUEUED'].includes(s)) return 'RUNNING';
+    if (['RUNNING', 'PROCESSING', 'CONNECTING', 'VALIDATING', 'QUEUED', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING'].includes(s)) return 'RUNNING';
     if (['PAUSED', 'PAUSE'].includes(s)) return 'PAUSED';
+    if (['PARTIALLY_COMPLETED'].includes(s)) return 'PARTIAL';
     if (['STOPPING', 'CANCELING', 'ABORTING'].includes(s)) return 'STOPPING';
     if (['COMPLETED', 'FINISHED', 'DONE', 'SUCCESS'].includes(s)) return 'COMPLETED';
-    if (['FAILED', 'ERROR', 'CRASHED'].includes(s)) return 'FAILED';
+    if (['FAILED', 'ERROR', 'CRASHED', 'PERMISSION_DENIED'].includes(s)) return 'FAILED';
     if (['CANCELLED', 'ABORTED'].includes(s)) return 'IDLE';
     return 'IDLE';
   }
@@ -18403,8 +18428,13 @@ body.theme-light input[type="checkbox"]:checked {
 
     const btn100k = document.getElementById('btn-deep-scan-100k');
     const btn10k = document.getElementById('btn-deep-scan-10k');
+    const scopeSel = document.getElementById('deep-scan-scope-select');
     const panel = document.getElementById('deep-scan-progress-panel');
     const titleEl = document.getElementById('deep-scan-status-title');
+    const phaseBadge = document.getElementById('deep-scan-phase-badge');
+    const spinner = document.getElementById('deep-scan-spinner');
+    const pauseBtn = document.getElementById('btn-pause-deep-scan');
+    const resumeBtn = document.getElementById('btn-resume-deep-scan');
     const abortBtn = document.getElementById('btn-abort-deep-scan');
     const placeholders = document.querySelectorAll('.btn-placeholder-100k');
 
@@ -18415,6 +18445,23 @@ body.theme-light input[type="checkbox"]:checked {
       (total > 0 ? Math.round((scanned / total) * 1000) / 10 : 0);
     const clampedPct = Math.min(100, Math.max(0, pct));
     const formattedPct = clampedPct.toFixed(clampedPct % 1 === 0 ? 0 : 1);
+    const isResumable = Boolean(data.resumable || (Number(data.cursor_offset_id || 0) > 0 && ['PAUSED', 'PARTIAL', 'FAILED'].includes(unifiedState)));
+    if (phaseBadge && (data.phase || data.status)) {
+      phaseBadge.innerText = String(data.phase || data.status).toUpperCase();
+    }
+    if (spinner) {
+      spinner.style.display = (unifiedState === 'STARTING' || unifiedState === 'RUNNING') ? 'inline-block' : 'none';
+    }
+    if (pauseBtn) {
+      pauseBtn.style.display = unifiedState === 'RUNNING' ? 'inline-flex' : 'none';
+      pauseBtn.disabled = unifiedState !== 'RUNNING';
+    }
+    if (resumeBtn) {
+      resumeBtn.style.display = (isResumable && unifiedState !== 'RUNNING' && unifiedState !== 'STARTING') ? 'inline-flex' : 'none';
+    }
+    if (scopeSel) {
+      scopeSel.disabled = (unifiedState === 'STARTING' || unifiedState === 'RUNNING' || unifiedState === 'STOPPING');
+    }
 
     switch (unifiedState) {
       case 'IDLE':
@@ -18422,11 +18469,11 @@ body.theme-light input[type="checkbox"]:checked {
           btn100k.disabled = false;
           btn100k.removeAttribute('aria-busy');
           btn100k.classList.remove('btn-locked-busy');
-          btn100k.innerHTML = '<i data-lucide="zap" style="width: 14px; height: 14px;"></i> ⚡ 100K REPUTATION SCAN';
+          btn100k.innerHTML = '<i data-lucide="zap" style="width: 14px; height: 14px;"></i> ⚡ HISTORICAL SCAN';
           btn100k.style.background = 'linear-gradient(135deg, #059669, #10b981)';
           btn100k.style.borderColor = '#34d399';
           btn100k.style.boxShadow = '0 0 14px rgba(16, 185, 129, 0.35)';
-          btn100k.title = 'Start full 100,000 message deep reputation scan';
+          btn100k.title = 'Start bounded-memory historical message collection & reputation analysis (up to 10M)';
         }
         if (btn10k) {
           btn10k.disabled = false;
@@ -18504,13 +18551,29 @@ body.theme-light input[type="checkbox"]:checked {
           btn100k.style.background = 'linear-gradient(135deg, #d97706, #f59e0b)';
           btn100k.style.borderColor = '#fbbf24';
           btn100k.style.boxShadow = '0 0 14px rgba(245, 158, 11, 0.35)';
-          btn100k.title = 'Resume paused reputation scan';
+          btn100k.title = 'Resume paused reputation scan from last committed cursor';
         }
         if (btn10k) {
-          btn10k.disabled = true;
+          btn10k.disabled = false;
         }
         if (panel) panel.style.display = 'block';
-        if (titleEl) titleEl.innerText = 'REPUTATION SCAN PAUSED';
+        if (titleEl) titleEl.innerText = 'HISTORICAL SCAN PAUSED (CURSOR SAVED)';
+        if (abortBtn) abortBtn.disabled = false;
+        break;
+
+      case 'PARTIAL':
+        if (btn100k) {
+          btn100k.disabled = false;
+          btn100k.removeAttribute('aria-busy');
+          btn100k.classList.remove('btn-locked-busy');
+          btn100k.innerHTML = '▶️ RESUME PARTIAL SCAN';
+          btn100k.style.background = 'linear-gradient(135deg, #d97706, #ea580c)';
+          btn100k.style.borderColor = '#fb923c';
+          btn100k.title = 'Scan partially completed — resume remaining messages from cursor';
+        }
+        if (btn10k) btn10k.disabled = false;
+        if (panel) panel.style.display = 'block';
+        if (titleEl) titleEl.innerText = 'PARTIALLY COMPLETED (RESUME AVAILABLE)';
         break;
 
       case 'STOPPING':
@@ -18608,13 +18671,22 @@ body.theme-light input[type="checkbox"]:checked {
       if (unified === 'RUNNING') {
         handleDeepScanProgress(data);
         startDeepScanPolling(gid);
+      } else if (unified === 'PAUSED' || unified === 'PARTIAL') {
+        handleDeepScanProgress(data);
       } else if (unified === 'STOPPING') {
         updateScanButtonsState('STOPPING', data);
         startDeepScanPolling(gid);
       } else if (unified === 'COMPLETED' && currentScanState === 'RUNNING') {
         handleDeepScanComplete(data);
-      } else if (unified === 'FAILED' && currentScanState === 'RUNNING') {
-        handleDeepScanError(data);
+      } else if (unified === 'FAILED') {
+        if (currentScanState === 'RUNNING') {
+          handleDeepScanError(data);
+        } else if (data.resumable) {
+          handleDeepScanProgress(data);
+          updateScanButtonsState('FAILED', data);
+        } else if (currentScanState !== 'STARTING') {
+          updateScanButtonsState('IDLE', { hide_panel: true });
+        }
       } else if (currentScanState !== 'STARTING' && currentScanState !== 'RUNNING') {
         updateScanButtonsState('IDLE', { hide_panel: true });
       }
@@ -18638,14 +18710,14 @@ body.theme-light input[type="checkbox"]:checked {
         const unified = mapBackendStatusToUnifiedScanState(data.status);
         if (unified === 'RUNNING') {
           handleDeepScanProgress(data);
+        } else if (unified === 'PAUSED' || unified === 'PARTIAL') {
+          clearInterval(deepScanPollInterval);
+          deepScanPollInterval = null;
+          handleDeepScanProgress(data);
         } else if (unified === 'COMPLETED') {
           clearInterval(deepScanPollInterval);
           deepScanPollInterval = null;
-          handleDeepScanComplete({
-            job_id: data.job_id,
-            unique_members: data.unique_members || 0,
-            total_scanned: data.scanned || data.processed_count || 0
-          });
+          handleDeepScanComplete(data);
         } else if (unified === 'STOPPING') {
           updateScanButtonsState('STOPPING', data);
         } else if (unified === 'FAILED') {
@@ -18672,10 +18744,18 @@ body.theme-light input[type="checkbox"]:checked {
     showToast("⚠️ Deep scan error: " + (data && data.error ? data.error : "Failed to complete scan"), "error");
   }
 
-  async function start100kScan(limit = 100000) {
+  async function start100kScan(explicitLimit = null) {
+    if (currentScanState === 'PAUSED' && explicitLimit === null) {
+      return resumeDeepScan();
+    }
     if (isDeepScanStarting || currentScanState === 'RUNNING' || currentScanState === 'STARTING' || currentScanState === 'STOPPING') {
       showToast("A deep reputation scan is already active.", "info");
       return;
+    }
+    let limit = explicitLimit;
+    if (limit === null || limit === undefined) {
+      const sel = document.getElementById('deep-scan-scope-select');
+      limit = sel ? (parseInt(sel.value, 10) || 100000) : 100000;
     }
     const gid = getActiveGroupId();
     if (!gid) {
@@ -18728,6 +18808,57 @@ body.theme-light input[type="checkbox"]:checked {
     } catch (e) {
       showToast("Deep scan error: " + e.message, "error");
       updateScanButtonsState('FAILED', { error: e.message });
+    } finally {
+      isDeepScanStarting = false;
+    }
+  }
+
+  async function pause100kScan() {
+    const gid = getActiveGroupId();
+    if (!gid) return;
+    try {
+      const res = await fetch('/api/messages/deep_scan/pause', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ group_id: parseInt(gid), limit: currentScanActiveTargetLimit || 100000 })
+      });
+      if (res.ok) {
+        showToast("⏸ Historical scan pause requested. Saving committed cursor...", "info");
+      }
+    } catch (e) {
+      showToast("Pause error: " + e.message, "error");
+    }
+  }
+
+  async function resumeDeepScan() {
+    if (isDeepScanStarting || currentScanState === 'RUNNING' || currentScanState === 'STARTING') return;
+    const gid = getActiveGroupId();
+    if (!gid) {
+      showToast("Select a target group first", "error");
+      return;
+    }
+    isDeepScanStarting = true;
+    updateScanButtonsState('STARTING', { target_limit: currentScanActiveTargetLimit || 100000, resumable: true });
+    try {
+      const res = await fetch('/api/messages/deep_scan/resume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          group_id: parseInt(gid),
+          limit: currentScanActiveTargetLimit || 100000,
+          job_id: currentScanActiveJobId || null,
+          resume: true
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Resume failed");
+      if (data.job_id) currentScanActiveJobId = data.job_id;
+      showToast(`▶️ Resuming scan from cursor #${Number(data.cursor_offset_id || 0).toLocaleString()}...`, "success");
+      updateScanButtonsState('RUNNING', data);
+      startDeepScanPolling(gid);
+    } catch (e) {
+      showToast("Resume error: " + e.message, "error");
+      updateScanButtonsState('FAILED', { error: e.message, resumable: true });
     } finally {
       isDeepScanStarting = false;
     }
@@ -18852,16 +18983,41 @@ body.theme-light input[type="checkbox"]:checked {
 
     const countLbl = document.getElementById('deep-scan-counts-label');
     if (countLbl) {
+      const phaseUpper = String(data.phase || data.status || '').toUpperCase();
       if (data.status === 'VALIDATING') {
         countLbl.innerText = 'Validating channel permissions & MTProto entity...';
       } else if (data.status === 'CONNECTING') {
-        countLbl.innerText = 'Connecting to Telegram cluster & preparing stream...';
+        countLbl.innerText = 'Connecting to Telegram cluster & probing total history...';
+      } else if (phaseUpper === 'ANALYSING' || phaseUpper === 'AGGREGATING') {
+        const ana = Number(data.analysed_count || 0);
+        const per = Number(data.persisted_count || scanned || 0);
+        countLbl.innerText = `Stage D Analysis: ${ana.toLocaleString()} / ${per.toLocaleString()} persisted messages processed...`;
+      } else if (phaseUpper === 'RETRYING' && data.sleep) {
+        countLbl.innerText = `Telegram FloodWait (${data.sleep}s) — auto-resuming safely from cursor #${Number(data.cursor_offset_id || 0).toLocaleString()}`;
       } else if (scanned === 0) {
-        countLbl.innerText = `Ingesting MTProto stream for ${total.toLocaleString()} messages...`;
+        countLbl.innerText = `Ingesting MTProto stream (target limit ${total.toLocaleString()} msgs)...`;
       } else {
         const formattedPct = clampedPct.toFixed(clampedPct % 1 === 0 ? 0 : 1);
-        countLbl.innerText = `Scanned ${scanned.toLocaleString()} / ${total.toLocaleString()} messages (${formattedPct}%)`;
+        countLbl.innerText = `Retrieved ${scanned.toLocaleString()} / ${total.toLocaleString()} messages (${formattedPct}%)`;
       }
+    }
+
+    const rEl = document.getElementById('ds-m-retrieved');
+    const pEl = document.getElementById('ds-m-persisted');
+    const aEl = document.getElementById('ds-m-analysed');
+    const pendEl = document.getElementById('ds-m-pending');
+    const fEl = document.getElementById('ds-m-failed');
+    const cEl = document.getElementById('ds-m-cursor');
+    const avEl = document.getElementById('ds-m-avail');
+    if (rEl) rEl.innerText = Number(data.retrieved_count ?? scanned).toLocaleString();
+    if (pEl) pEl.innerText = Number(data.persisted_count ?? scanned).toLocaleString();
+    if (aEl) aEl.innerText = Number(data.analysed_count ?? 0).toLocaleString();
+    if (pendEl) pendEl.innerText = Number(data.pending_analysis_count ?? 0).toLocaleString();
+    if (fEl) fEl.innerText = `${Number(data.failed_count || 0).toLocaleString()} / ${Number(data.skipped_count || 0).toLocaleString()}`;
+    if (cEl) cEl.innerText = `#${Number(data.cursor_offset_id || 0).toLocaleString()}`;
+    if (avEl) {
+      const av = Number(data.total_available || 0);
+      avEl.innerText = (data.target_known && av > 0) ? av.toLocaleString() : 'Unknown (live total unconfirmed)';
     }
 
     const memLbl = document.getElementById('deep-scan-members-label');
@@ -18885,6 +19041,8 @@ body.theme-light input[type="checkbox"]:checked {
       const eta = data.eta_seconds;
       if (data.status === 'VALIDATING' || data.status === 'CONNECTING') {
         etaLbl.innerText = 'ETA: calculating...';
+      } else if (!data.target_known && Number(data.target_limit || 0) >= 500000) {
+        etaLbl.innerText = 'ETA: Unknown (history depth unconfirmed)';
       } else if (eta !== null && eta !== undefined && eta > 0) {
         etaLbl.innerText = eta > 60 ? `ETA: ~${Math.ceil(eta / 60)} min` : `ETA: ~${eta}s`;
       } else if (data.speed && data.speed > 0) {
@@ -18902,8 +19060,18 @@ body.theme-light input[type="checkbox"]:checked {
     }
     updateScanButtonsState('COMPLETED', data);
     const scanned = data.total_scanned || data.scanned || data.processed_count || 0;
+    const analysed = data.analysed_count ?? scanned;
+    const persisted = data.persisted_count ?? scanned;
     const members = data.unique_members || 0;
-    showToast(`🏆 100K Deep Scan Complete! Profiled ${members.toLocaleString()} members across ${scanned.toLocaleString()} messages.`, "success");
+    const rEl = document.getElementById('ds-m-retrieved');
+    const pEl = document.getElementById('ds-m-persisted');
+    const aEl = document.getElementById('ds-m-analysed');
+    const pendEl = document.getElementById('ds-m-pending');
+    if (rEl) rEl.innerText = Number(data.retrieved_count ?? scanned).toLocaleString();
+    if (pEl) pEl.innerText = Number(persisted).toLocaleString();
+    if (aEl) aEl.innerText = Number(analysed).toLocaleString();
+    if (pendEl) pendEl.innerText = Number(data.pending_analysis_count || 0).toLocaleString();
+    showToast(`🏆 Historical Scan Complete! Analysed ${Number(analysed).toLocaleString()} msgs across ${Number(members).toLocaleString()} members.`, "success");
     await loadGroupReputationGrid();
   }
 

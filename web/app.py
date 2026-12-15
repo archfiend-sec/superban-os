@@ -201,6 +201,12 @@ def create_app(engine: SuperBanEngine):
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        db_obj = getattr(engine, "db", None)
+        if db_obj and hasattr(db_obj, "ainit"):
+            try:
+                await db_obj.ainit()
+            except Exception as db_init_err:
+                logger.warning(f"Database async startup init note: {db_init_err}")
         if hasattr(engine, "recon_scheduler") and engine.recon_scheduler:
             try:
                 engine.recon_scheduler.start()
@@ -253,7 +259,12 @@ def create_app(engine: SuperBanEngine):
                         await res
                 except Exception:
                     pass
-            if db_obj and hasattr(db_obj, "close"):
+            if db_obj and hasattr(db_obj, "aclose"):
+                try:
+                    await db_obj.aclose()
+                except Exception:
+                    pass
+            elif db_obj and hasattr(db_obj, "close"):
                 try:
                     db_obj.close()
                 except Exception:
@@ -1727,20 +1738,24 @@ def create_app(engine: SuperBanEngine):
             _active_roster_scans.pop(req.group_id, None)
 
     # ═══════════════════════════════════════════════════════
-    #   100,000 MESSAGE DEEP SCAN & REPUTATION SUITE
+    #   10M HISTORICAL MESSAGE DEEP SCAN & REPUTATION SUITE
     # ═══════════════════════════════════════════════════════
     class DeepScanReq(BaseModel):
         group_id: int
         limit: int = 100000
+        resume: bool = False
+        job_id: Optional[str] = None
+        offset_id: int = 0
+        batch_size: int = 1000
 
     @app.post("/api/messages/deep_scan")
     async def start_deep_scan(req: DeepScanReq):
-        """Initiate background deep scan with concurrency protection against button mashing."""
+        """Initiate or resume bounded-memory historical message collection & analysis (up to 10M)."""
         entity = await engine.get_group_entity(req.group_id)
         if not entity:
             raise HTTPException(status_code=404, detail="Target group not found")
 
-        clamped_limit = max(100, min(int(req.limit), 100000))
+        clamped_limit = max(100, min(int(req.limit), 10000000))
         norm_gid = engine.normalize_gid(req.group_id) if hasattr(engine, "normalize_gid") else req.group_id
         abs_gid = abs(int(req.group_id)) if str(req.group_id).lstrip("-").isdigit() else norm_gid
 
@@ -1756,7 +1771,10 @@ def create_app(engine: SuperBanEngine):
         if not active_scan and engine.db and hasattr(engine.db, "get_active_scan_job_for_target"):
             active_scan = await engine.db.get_active_scan_job_for_target(req.group_id)
 
-        if active_scan and active_scan.get("status") in ("VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "QUEUED"):
+        if active_scan and active_scan.get("status") in (
+            "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "QUEUED",
+            "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"
+        ):
             return {
                 "status": "already_running",
                 "group_id": req.group_id,
@@ -1766,12 +1784,22 @@ def create_app(engine: SuperBanEngine):
                 "message": f"Scan is already actively running for this target ({active_scan.get('status')}). Duplicate tap ignored."
             }
 
-        job_id = f"scan_{uuid.uuid4().hex[:12]}"
+        job_id = req.job_id or f"scan_{uuid.uuid4().hex[:12]}"
         _active_deep_scans_in_flight.add(norm_gid)
 
         async def _run_deep_scan_guarded():
             try:
-                await engine.deep_scan_group_messages(entity, limit=clamped_limit, job_id=job_id)
+                sig = inspect.signature(engine.deep_scan_group_messages)
+                kw: Dict[str, Any] = {"limit": clamped_limit, "job_id": job_id}
+                if "resume" in sig.parameters:
+                    kw["resume"] = bool(req.resume)
+                if "resume_job_id" in sig.parameters and req.job_id:
+                    kw["resume_job_id"] = req.job_id
+                if "offset_id" in sig.parameters and req.offset_id:
+                    kw["offset_id"] = int(req.offset_id)
+                if "batch_size" in sig.parameters:
+                    kw["batch_size"] = int(req.batch_size or 1000)
+                await engine.deep_scan_group_messages(entity, **kw)
             finally:
                 _active_deep_scans_in_flight.discard(norm_gid)
 
@@ -1781,7 +1809,8 @@ def create_app(engine: SuperBanEngine):
             "job_id": job_id,
             "group_id": req.group_id,
             "target_limit": clamped_limit,
-            "message": f"Deep message scan initialized for {clamped_limit:,} messages."
+            "resumed": bool(req.resume),
+            "message": f"Deep message scan {'resumed' if req.resume else 'initialized'} for up to {clamped_limit:,} messages."
         }
 
     @app.get("/api/messages/deep_scan/status")
@@ -1805,6 +1834,79 @@ def create_app(engine: SuperBanEngine):
             if asyncio.iscoroutine(res):
                 await res
         return {"status": "scan_cancelled", "group_id": req.group_id}
+
+    @app.post("/api/messages/deep_scan/pause")
+    async def pause_deep_scan_endpoint(req: DeepScanReq):
+        res: Dict[str, Any] = {"paused": True, "group_id": req.group_id}
+        if hasattr(engine, "pause_deep_scan"):
+            r = engine.pause_deep_scan(req.group_id)
+            res = await r if asyncio.iscoroutine(r) else (r or res)
+        return {"status": "scan_paused", **res}
+
+    @app.post("/api/messages/deep_scan/resume")
+    async def resume_deep_scan_endpoint(req: DeepScanReq):
+        entity = await engine.get_group_entity(req.group_id)
+        if not entity:
+            raise HTTPException(status_code=404, detail="Target group not found")
+
+        norm_gid = engine.normalize_gid(req.group_id) if hasattr(engine, "normalize_gid") else req.group_id
+        if norm_gid in _active_deep_scans_in_flight or norm_gid in getattr(engine, "_active_deep_scans_in_flight", set()):
+            return {"status": "already_running", "group_id": req.group_id}
+
+        prior = None
+        if engine.db:
+            if req.job_id and hasattr(engine.db, "get_scan_job"):
+                prior = await engine.db.get_scan_job(req.job_id)
+            if not prior and hasattr(engine.db, "get_resumable_scan_job_for_target"):
+                prior = await engine.db.get_resumable_scan_job_for_target(req.group_id)
+
+        target_limit = max(100, min(int(req.limit or (prior.get("requested_limit") if prior else 100000) or 100000), 10000000))
+        resume_jid = (prior.get("job_id") if prior else req.job_id) or f"scan_{uuid.uuid4().hex[:12]}"
+        _active_deep_scans_in_flight.add(norm_gid)
+
+        async def _run_resume_guarded():
+            try:
+                if hasattr(engine, "resume_deep_scan"):
+                    await engine.resume_deep_scan(req.group_id, job_id=resume_jid, limit=target_limit)
+                else:
+                    await engine.deep_scan_group_messages(entity, limit=target_limit, job_id=resume_jid)
+            finally:
+                _active_deep_scans_in_flight.discard(norm_gid)
+
+        asyncio.create_task(_run_resume_guarded())
+        return {
+            "status": "started",
+            "resumed": True,
+            "job_id": resume_jid,
+            "group_id": req.group_id,
+            "target_limit": target_limit,
+            "cursor_offset_id": prior.get("cursor_offset_id", 0) if prior else 0,
+            "message": "Historical scan resumed from committed cursor.",
+        }
+
+    @app.post("/api/messages/deep_scan/retry_failed")
+    async def retry_failed_deep_scan_endpoint(req: DeepScanReq):
+        if engine.db and req.job_id and hasattr(engine.db, "mark_scan_failures_resolved"):
+            await engine.db.mark_scan_failures_resolved(req.job_id)
+        return await resume_deep_scan_endpoint(req)
+
+    @app.get("/api/messages/deep_scan/history")
+    async def get_deep_scan_history(group_id: Optional[int] = None, limit: int = 20):
+        jobs: List[Dict[str, Any]] = []
+        if engine.db and hasattr(engine.db, "list_scan_jobs"):
+            jobs = await engine.db.list_scan_jobs(target_id=group_id, limit=limit)
+        return {"jobs": jobs, "count": len(jobs)}
+
+    @app.get("/api/messages/deep_scan/cursors")
+    async def get_deep_scan_cursors(group_id: Optional[int] = None, limit: int = 100):
+        if not engine.db:
+            return {"cursors": []}
+        if group_id is not None and hasattr(engine.db, "get_historical_group_cursor"):
+            cur = await engine.db.get_historical_group_cursor(group_id)
+            return {"cursors": [cur] if cur else []}
+        if hasattr(engine.db, "list_historical_group_cursors"):
+            return {"cursors": await engine.db.list_historical_group_cursors(limit=limit)}
+        return {"cursors": []}
 
     class SavedChatDbReq(BaseModel):
         group_id: int
@@ -1938,7 +2040,7 @@ def create_app(engine: SuperBanEngine):
         if not ReconScheduler.validate_timezone(req.timezone):
             raise HTTPException(status_code=400, detail=f"Invalid IANA timezone '{req.timezone}'.")
 
-        clamped_limit = max(100, min(int(req.target_limit or 100000), 100000))
+        clamped_limit = max(100, min(int(req.target_limit or 100000), 10000000))
         clean_freq = (req.frequency or "daily").strip().lower()
 
         group_title = ""

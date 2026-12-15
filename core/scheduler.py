@@ -182,12 +182,12 @@ class ReconScheduler:
         slot: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Execute an automated deep reputation scan reusing the existing 100K engine.
+        Execute an automated deep reputation scan reusing the existing 100K-10M engine.
         Applies overlapping protection, Telegram availability verification, and execution history logging.
         """
         group_id = sched["group_id"]
         group_title = sched.get("group_title") or f"Group {group_id}"
-        target_limit = max(100, min(int(sched.get("target_limit") or 100000), 100000))
+        target_limit = max(100, min(int(sched.get("target_limit") or 100000), 10000000))
         sched_time = sched.get("schedule_time", "04:00")
         tz_str = sched.get("timezone", "UTC")
 
@@ -219,12 +219,12 @@ class ReconScheduler:
             is_scan_active = True
         elif hasattr(self.engine, "active_deep_scans"):
             scan_obj = self.engine.active_deep_scans.get(norm_gid) or self.engine.active_deep_scans.get(abs_gid)
-            if scan_obj and scan_obj.get("status") in ("VALIDATING", "CONNECTING", "PROCESSING", "RUNNING"):
+            if scan_obj and scan_obj.get("status") in ("VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"):
                 is_scan_active = True
 
         if not is_scan_active and self.db and hasattr(self.db, "get_active_scan_job_for_target"):
             db_active = await self.db.get_active_scan_job_for_target(group_id)
-            if db_active and db_active.get("status") in ("VALIDATING", "CONNECTING", "PROCESSING", "RUNNING"):
+            if db_active and db_active.get("status") in ("VALIDATING", "QUEUED", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"):
                 is_scan_active = True
 
         if is_scan_active:

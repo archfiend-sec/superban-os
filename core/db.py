@@ -5,21 +5,30 @@ import sqlite3
 import json
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import List, Dict, Any, Set, Optional, Tuple
+
+from core.config import Config
+from core.pg_adapter import (
+    PostgresPoolWrapper,
+    is_postgres_url,
+    translate_sqlite_to_pg,
+)
 
 logger = logging.getLogger("DatabaseManager")
 
 DB_FILE = Path(__file__).resolve().parent.parent / "ultimate_manager.db"
 
+
 class DatabaseManager:
-    """Async-safe, high-concurrency SQLite persistence layer with WAL mode."""
-    
-    def __init__(self, db_path: Optional[Path] = None):
-        self.db_path = str(db_path or DB_FILE)
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
-        self.cursor = self.conn.cursor()
+    """Async-safe, dual-backend persistence layer (SQLite WAL default + PostgreSQL via DATABASE_URL)."""
+
+    def __init__(self, db_path: Optional[Path] = None, database_url: Optional[str] = None):
+        env_url = database_url if database_url is not None else (Config.get_database_url() if db_path is None else "")
+        self.database_url = (env_url or "").strip()
+        self.backend = "postgres" if is_postgres_url(self.database_url) else "sqlite"
+
         self._closed = False
         self._failed_transactions = 0
         try:
@@ -31,17 +40,93 @@ class DatabaseManager:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
         self.lock = asyncio.Lock()
-        
-        # Enable Write-Ahead Logging (WAL) & bounded cache pragmas for container stability
-        self.cursor.execute("PRAGMA journal_mode=WAL;")
-        self.cursor.execute("PRAGMA synchronous=NORMAL;")
-        self.cursor.execute("PRAGMA busy_timeout=10000;")
-        self.cursor.execute("PRAGMA cache_size=-16000;")
-        self.cursor.execute("PRAGMA temp_store=MEMORY;")
-        self.cursor.execute("PRAGMA wal_autocheckpoint=1000;")
+
+        if self.backend == "postgres":
+            self.db_path = "postgresql"
+            self.pg: Optional[PostgresPoolWrapper] = PostgresPoolWrapper(self.database_url)
+            self.conn = None
+            self.cursor = None
+        else:
+            resolved_path = db_path if db_path is not None else Config.get_sqlite_db_path()
+            self.db_path = str(resolved_path or DB_FILE)
+            self.pg = None
+            self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
+            self.cursor = self.conn.cursor()
+
+            # Enable Write-Ahead Logging (WAL) & bounded cache pragmas for container stability
+            self.cursor.execute("PRAGMA journal_mode=WAL;")
+            self.cursor.execute("PRAGMA synchronous=NORMAL;")
+            self.cursor.execute("PRAGMA busy_timeout=10000;")
+            self.cursor.execute("PRAGMA cache_size=-16000;")
+            self.cursor.execute("PRAGMA temp_store=MEMORY;")
+            self.cursor.execute("PRAGMA wal_autocheckpoint=1000;")
+            self.conn.commit()
+
+            self.init_schema()
+
+    async def ainit(self):
+        """Asynchronous backend initialization (required for PostgreSQL pool/schema + startup recovery)."""
+        if self._closed:
+            return
+        if self.backend == "postgres" and self.pg is not None:
+            await self.pg.init_schema()
+            await self.recover_stalled_jobs_on_startup()
+            await self.sync_owner_clearances()
+
+    async def _ensure_ready(self):
+        if self.backend == "postgres" and self.pg is not None and not self.pg._schema_initialized:
+            await self.ainit()
+
+    @staticmethod
+    def _sqlite_execute_sync(cur, conn, sql: str, params: Tuple = (), commit: bool = True) -> int:
+        cur.execute(sql, params)
+        if commit:
+            conn.commit()
+        return cur.rowcount
+
+    async def _db_execute(self, sql: str, params: Tuple = (), commit: bool = True) -> int:
+        if self.backend == "postgres" and self.pg is not None:
+            await self._ensure_ready()
+            pg_sql = translate_sqlite_to_pg(sql)
+            return await self.pg.execute(pg_sql, params)
+        return self._sqlite_execute_sync(self.cursor, self.conn, sql, params, commit=commit)
+
+    async def _db_executemany(self, sql: str, seq_of_params: List[Tuple], commit: bool = True) -> int:
+        if not seq_of_params:
+            return 0
+        if self.backend == "postgres" and self.pg is not None:
+            await self._ensure_ready()
+            pg_sql = translate_sqlite_to_pg(sql)
+            return await self.pg.executemany(pg_sql, seq_of_params)
+        self.cursor.executemany(sql, seq_of_params)
+        if commit:
+            self.conn.commit()
+        return self.cursor.rowcount
+
+    async def _db_insert_id(self, sql: str, params: Tuple = ()) -> int:
+        if self.backend == "postgres" and self.pg is not None:
+            await self._ensure_ready()
+            pg_sql = translate_sqlite_to_pg(sql, return_id=True)
+            return await self.pg.insert_returning_id(pg_sql, params)
+        self.cursor.execute(sql, params)
         self.conn.commit()
-        
-        self.init_schema()
+        return int(self.cursor.lastrowid or 0)
+
+    async def _db_fetchone(self, sql: str, params: Tuple = ()) -> Optional[Tuple]:
+        if self.backend == "postgres" and self.pg is not None:
+            await self._ensure_ready()
+            pg_sql = translate_sqlite_to_pg(sql)
+            return await self.pg.fetchone(pg_sql, params)
+        self.cursor.execute(sql, params)
+        return self.cursor.fetchone()
+
+    async def _db_fetchall(self, sql: str, params: Tuple = ()) -> List[Tuple]:
+        if self.backend == "postgres" and self.pg is not None:
+            await self._ensure_ready()
+            pg_sql = translate_sqlite_to_pg(sql)
+            return await self.pg.fetchall(pg_sql, params)
+        self.cursor.execute(sql, params)
+        return self.cursor.fetchall()
 
     def init_schema(self):
         self.cursor.executescript('''
@@ -183,10 +268,41 @@ class DatabaseManager:
                 raw_metadata TEXT DEFAULT '{}',
                 UNIQUE(group_id, message_id)
             );
-            CREATE INDEX IF NOT EXISTS idx_intercepted_grp_msg ON intercepted_messages(group_id, message_id);
             CREATE INDEX IF NOT EXISTS idx_intercepted_user ON intercepted_messages(user_id);
             CREATE INDEX IF NOT EXISTS idx_intercepted_sent ON intercepted_messages(date_sent);
             CREATE INDEX IF NOT EXISTS idx_intercepted_grp_date ON intercepted_messages(group_id, date_sent);
+            CREATE INDEX IF NOT EXISTS idx_intercepted_deleted ON intercepted_messages(group_id, id) WHERE is_deleted = 1;
+            CREATE INDEX IF NOT EXISTS idx_intercepted_edited ON intercepted_messages(group_id, id) WHERE is_edited = 1;
+
+            CREATE TABLE IF NOT EXISTS historical_group_cursors (
+                group_id INTEGER PRIMARY KEY,
+                group_title TEXT,
+                cursor_offset_id INTEGER DEFAULT 0,
+                highest_msg_id INTEGER DEFAULT 0,
+                lowest_msg_id INTEGER DEFAULT 0,
+                total_available INTEGER DEFAULT 0,
+                retrieved_count INTEGER DEFAULT 0,
+                persisted_count INTEGER DEFAULT 0,
+                analysed_count INTEGER DEFAULT 0,
+                failed_count INTEGER DEFAULT 0,
+                skipped_count INTEGER DEFAULT 0,
+                last_successful_at TIMESTAMP,
+                scan_status TEXT DEFAULT 'IDLE',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS scan_job_failures (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                group_id INTEGER NOT NULL,
+                message_id INTEGER DEFAULT 0,
+                stage TEXT DEFAULT 'retrieval',
+                error_message TEXT,
+                retry_count INTEGER DEFAULT 0,
+                resolved INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_scan_fail_job ON scan_job_failures(job_id, resolved);
 
             CREATE TABLE IF NOT EXISTS message_ingestion_audit (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -582,14 +698,46 @@ class DatabaseManager:
 
         # Auto-recover stalled scan jobs and scheduled executions from previous server crash/restart
         try:
+            self.cursor.execute("DROP INDEX IF EXISTS idx_intercepted_grp_msg;")
+            self.conn.commit()
+        except Exception:
+            pass
+
+        # Idempotent additive migration for 10M checkpoint/stage tracking columns on scan_jobs
+        for col_name, col_type in [
+            ("phase", "TEXT DEFAULT 'IDLE'"),
+            ("cursor_offset_id", "INTEGER DEFAULT 0"),
+            ("min_msg_id", "INTEGER DEFAULT 0"),
+            ("max_msg_id", "INTEGER DEFAULT 0"),
+            ("last_committed_batch", "INTEGER DEFAULT 0"),
+            ("retrieved_count", "INTEGER DEFAULT 0"),
+            ("persisted_count", "INTEGER DEFAULT 0"),
+            ("analysed_count", "INTEGER DEFAULT 0"),
+            ("pending_analysis_count", "INTEGER DEFAULT 0"),
+            ("failed_count", "INTEGER DEFAULT 0"),
+            ("skipped_count", "INTEGER DEFAULT 0"),
+            ("retry_count", "INTEGER DEFAULT 0"),
+            ("last_checkpoint_at", "TIMESTAMP"),
+            ("analysis_cursor_id", "INTEGER DEFAULT 0"),
+            ("target_known", "INTEGER DEFAULT 0"),
+            ("recovery_info", "TEXT DEFAULT '{}'"),
+        ]:
+            try:
+                self.cursor.execute(f"ALTER TABLE scan_jobs ADD COLUMN {col_name} {col_type};")
+                self.conn.commit()
+            except Exception:
+                pass
+
+        try:
             now_iso = datetime.now().isoformat()
             self.cursor.execute('''
                 UPDATE scan_jobs
                 SET status = 'FAILED',
-                    error_info = 'Server restarted during processing',
+                    phase = 'FAILED',
+                    error_info = 'Server restarted during processing (Resume available from cursor)',
                     completed_at = ?,
                     updated_at = ?
-                WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED')
+                WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED', 'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')
             ''', (now_iso, now_iso))
             self.cursor.execute('''
                 UPDATE recon_schedule_executions
@@ -782,185 +930,202 @@ class DatabaseManager:
                 res.append(x)
         return res
 
-    async def log_action(self, user_id: int, username: str, first_name: str, group_id: int, 
+    async def log_action(self, user_id: int, username: str, first_name: str, group_id: int,
                          group_name: str, action: str, success: bool, reason: str = "", duration: int = 0):
         async with self.lock:
             try:
-                self.cursor.execute(
-                    '''INSERT OR REPLACE INTO banned_users 
-                    (user_id, username, first_name, group_id, group_name, action, success, reason, duration, banned_at) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (user_id, username or '', first_name or '', group_id, group_name or '', 
-                     action, success, reason, duration, datetime.now())
+                await self._db_execute(
+                    '''INSERT INTO banned_users
+                    (user_id, username, first_name, group_id, group_name, action, success, reason, duration, banned_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, group_id, action) DO UPDATE SET
+                        username = excluded.username,
+                        first_name = excluded.first_name,
+                        group_name = excluded.group_name,
+                        success = excluded.success,
+                        reason = excluded.reason,
+                        duration = excluded.duration,
+                        banned_at = excluded.banned_at''',
+                    (user_id, username or '', first_name or '', group_id, group_name or '',
+                     action, 1 if success else 0, reason, duration, datetime.now())
                 )
-                self.conn.commit()
             except Exception:
                 pass
 
     async def add_warning(self, user_id: int, group_id: int, reason: str = "Spam / Policy Violation") -> int:
         async with self.lock:
-            self.cursor.execute('SELECT strikes FROM warnings WHERE user_id = ? AND group_id = ?', (user_id, group_id))
-            row = self.cursor.fetchone()
+            row = await self._db_fetchone('SELECT strikes FROM warnings WHERE user_id = ? AND group_id = ?', (user_id, group_id))
             strikes = (row[0] + 1) if row else 1
-            self.cursor.execute(
-                '''INSERT OR REPLACE INTO warnings (user_id, group_id, reason, strikes, last_warned_at) 
-                VALUES (?, ?, ?, ?, ?)''',
+            await self._db_execute(
+                '''INSERT INTO warnings (user_id, group_id, reason, strikes, last_warned_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id, group_id) DO UPDATE SET
+                    reason = excluded.reason,
+                    strikes = excluded.strikes,
+                    last_warned_at = excluded.last_warned_at''',
                 (user_id, group_id, reason, strikes, datetime.now())
             )
-            self.conn.commit()
             return strikes
 
     async def get_warnings(self, group_id: int) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute('SELECT user_id, reason, strikes, last_warned_at FROM warnings WHERE group_id = ? ORDER BY strikes DESC', (group_id,))
-            rows = self.cursor.fetchall()
-            return [{"user_id": r[0], "reason": r[1], "strikes": r[2], "last_warned_at": r[3]} for r in rows]
+            rows = await self._db_fetchall('SELECT user_id, reason, strikes, last_warned_at FROM warnings WHERE group_id = ? ORDER BY strikes DESC', (group_id,))
+            return [{"user_id": r[0], "reason": r[1], "strikes": r[2], "last_warned_at": str(r[3]) if r[3] else None} for r in rows]
 
     async def clear_warning(self, user_id: int, group_id: int):
         async with self.lock:
-            self.cursor.execute('DELETE FROM warnings WHERE user_id = ? AND group_id = ?', (user_id, group_id))
-            self.conn.commit()
+            await self._db_execute('DELETE FROM warnings WHERE user_id = ? AND group_id = ?', (user_id, group_id))
 
     async def save_scraped_leads(self, leads: List[Dict[str, Any]], group_id: int, group_title: str) -> int:
         async with self.lock:
-            saved = 0
-            for l in leads:
-                try:
-                    self.cursor.execute(
-                        '''INSERT OR REPLACE INTO scraped_leads 
-                        (user_id, username, full_name, is_premium, last_seen, source_group_id, source_group_title, scraped_at) 
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                        (l["id"], l.get("username", ""), l.get("full_name", ""), l.get("is_premium", False), 
-                         l.get("last_seen", ""), group_id, group_title, datetime.now())
-                    )
-                    saved += 1
-                except Exception:
-                    pass
-            self.conn.commit()
-            return saved
+            now_dt = datetime.now()
+            tuples = [
+                (l["id"], l.get("username", ""), l.get("full_name", ""), 1 if l.get("is_premium", False) else 0,
+                 str(l.get("last_seen", "") or ""), group_id, group_title, now_dt)
+                for l in leads if l.get("id")
+            ]
+            if not tuples:
+                return 0
+            await self._db_executemany(
+                '''INSERT INTO scraped_leads
+                (user_id, username, full_name, is_premium, last_seen, source_group_id, source_group_title, scraped_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    full_name = excluded.full_name,
+                    is_premium = excluded.is_premium,
+                    last_seen = excluded.last_seen,
+                    source_group_id = excluded.source_group_id,
+                    source_group_title = excluded.source_group_title,
+                    scraped_at = excluded.scraped_at''',
+                tuples
+            )
+            return len(tuples)
 
     async def get_scraped_leads(self, limit: int = 200) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute('SELECT user_id, username, full_name, is_premium, last_seen, source_group_title, scraped_at FROM scraped_leads ORDER BY scraped_at DESC LIMIT ?', (limit,))
-            rows = self.cursor.fetchall()
+            rows = await self._db_fetchall('SELECT user_id, username, full_name, is_premium, last_seen, source_group_title, scraped_at FROM scraped_leads ORDER BY scraped_at DESC LIMIT ?', (limit,))
             return [{
                 "user_id": r[0], "username": r[1], "full_name": r[2],
-                "is_premium": bool(r[3]), "last_seen": r[4], "source_group": r[5], "scraped_at": r[6]
+                "is_premium": bool(r[3]), "last_seen": r[4], "source_group": r[5], "scraped_at": str(r[6]) if r[6] else None
             } for r in rows]
 
-    async def start_session(self, session_id: str, group_id: int, group_name: str, 
+    async def start_session(self, session_id: str, group_id: int, group_name: str,
                             total: int, mode: str, action: str = "ban"):
         async with self.lock:
             now = datetime.now()
-            self.cursor.execute(
-                '''INSERT OR REPLACE INTO sessions 
-                (session_id, group_id, group_name, action, total_members, status, mode, started_at, updated_at) 
-                VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?, ?)''',
+            await self._db_execute(
+                '''INSERT INTO sessions
+                (session_id, group_id, group_name, action, total_members, status, mode, started_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'in_progress', ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    group_id = excluded.group_id,
+                    group_name = excluded.group_name,
+                    action = excluded.action,
+                    total_members = excluded.total_members,
+                    status = excluded.status,
+                    mode = excluded.mode,
+                    started_at = excluded.started_at,
+                    updated_at = excluded.updated_at''',
                 (session_id, group_id, group_name, action, total, mode, now, now)
             )
-            self.conn.commit()
 
     async def update_session_progress(self, session_id: str, processed: int, success: int, failed: int, status: str = "in_progress"):
         async with self.lock:
-            self.cursor.execute(
-                '''UPDATE sessions 
-                SET processed = ?, success_count = ?, failed_count = ?, status = ?, updated_at = ? 
+            await self._db_execute(
+                '''UPDATE sessions
+                SET processed = ?, success_count = ?, failed_count = ?, status = ?, updated_at = ?
                 WHERE session_id = ?''',
                 (processed, success, failed, status, datetime.now(), session_id)
             )
-            self.conn.commit()
 
     async def complete_session(self, session_id: str, status: str = "completed"):
         async with self.lock:
-            self.cursor.execute(
-                '''UPDATE sessions 
-                SET status = ?, completed_at = ?, updated_at = ? 
+            now = datetime.now()
+            await self._db_execute(
+                '''UPDATE sessions
+                SET status = ?, completed_at = ?, updated_at = ?
                 WHERE session_id = ?''',
-                (status, datetime.now(), datetime.now(), session_id)
+                (status, now, now, session_id)
             )
-            self.conn.commit()
 
     async def get_processed_user_ids(self, group_id: int, action: str = "ban") -> Set[int]:
         async with self.lock:
-            self.cursor.execute('SELECT user_id FROM banned_users WHERE group_id = ? AND action = ?', (group_id, action))
-            return {r[0] for r in self.cursor.fetchall()}
+            rows = await self._db_fetchall('SELECT user_id FROM banned_users WHERE group_id = ? AND action = ?', (group_id, action))
+            return {r[0] for r in rows}
 
     async def get_incomplete_sessions(self) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute(
-                'SELECT session_id, group_id, group_name, action, total_members, processed, success_count, failed_count, status, mode, started_at '
-                'FROM sessions WHERE status IN ("in_progress", "paused") ORDER BY updated_at DESC'
+            rows = await self._db_fetchall(
+                "SELECT session_id, group_id, group_name, action, total_members, processed, success_count, failed_count, status, mode, started_at "
+                "FROM sessions WHERE status IN ('in_progress', 'paused') ORDER BY updated_at DESC"
             )
-            columns = [c[0] for c in self.cursor.description]
-            return [dict(zip(columns, row)) for row in self.cursor.fetchall()]
+            columns = ["session_id", "group_id", "group_name", "action", "total_members", "processed", "success_count", "failed_count", "status", "mode", "started_at"]
+            return [dict(zip(columns, row)) for row in rows]
 
     async def get_whitelist(self) -> Set[int]:
         async with self.lock:
-            self.cursor.execute('SELECT user_id FROM whitelist')
-            return {r[0] for r in self.cursor.fetchall()}
+            rows = await self._db_fetchall('SELECT user_id FROM whitelist')
+            return {r[0] for r in rows}
 
     async def add_to_whitelist(self, user_id: int, username: str = "", note: str = ""):
         async with self.lock:
-            self.cursor.execute(
-                'INSERT OR REPLACE INTO whitelist (user_id, username, note) VALUES (?, ?, ?)',
+            await self._db_execute(
+                '''INSERT INTO whitelist (user_id, username, note) VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET username = excluded.username, note = excluded.note''',
                 (user_id, username, note)
             )
-            self.conn.commit()
 
     async def remove_from_whitelist(self, user_id: int):
         async with self.lock:
-            self.cursor.execute('DELETE FROM whitelist WHERE user_id = ?', (user_id,))
-            self.conn.commit()
+            await self._db_execute('DELETE FROM whitelist WHERE user_id = ?', (user_id,))
 
     async def get_stats(self) -> Dict[str, Any]:
         async with self.lock:
-            self.cursor.execute('SELECT COUNT(*), SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) FROM banned_users')
-            total, success = self.cursor.fetchone()
-            self.cursor.execute('SELECT COUNT(*) FROM sessions WHERE status="completed"')
-            completed_sessions = self.cursor.fetchone()[0]
-            self.cursor.execute('SELECT COUNT(*) FROM whitelist')
-            whitelist_count = self.cursor.fetchone()[0]
-            self.cursor.execute('SELECT COUNT(*) FROM scraped_leads')
-            scraped_leads_count = self.cursor.fetchone()[0]
-            
+            row = await self._db_fetchone('SELECT COUNT(*), SUM(CASE WHEN success=1 THEN 1 ELSE 0 END) FROM banned_users')
+            total, success = row if row else (0, 0)
+            row_s = await self._db_fetchone("SELECT COUNT(*) FROM sessions WHERE status = 'completed'")
+            completed_sessions = row_s[0] if row_s else 0
+            row_w = await self._db_fetchone('SELECT COUNT(*) FROM whitelist')
+            whitelist_count = row_w[0] if row_w else 0
+            row_l = await self._db_fetchone('SELECT COUNT(*) FROM scraped_leads')
+            scraped_leads_count = row_l[0] if row_l else 0
+
             return {
                 "total_actions": total or 0,
                 "successful_actions": success or 0,
                 "failed_actions": (total or 0) - (success or 0),
-                "completed_sessions": completed_sessions,
-                "whitelisted_users": whitelist_count,
-                "scraped_leads": scraped_leads_count
+                "completed_sessions": completed_sessions or 0,
+                "whitelisted_users": whitelist_count or 0,
+                "scraped_leads": scraped_leads_count or 0
             }
 
     async def log_audit(self, group_id: int, level: str, message: str):
         async with self.lock:
             try:
-                self.cursor.execute(
+                await self._db_execute(
                     'INSERT INTO audit_log (group_id, level, message) VALUES (?, ?, ?)',
                     (group_id, level, message)
                 )
-                self.conn.commit()
             except Exception:
                 pass
 
     async def set_defcon(self, group_id: int, level: int, slowmode_seconds: int = 0) -> int:
         async with self.lock:
-            self.cursor.execute(
-                '''INSERT INTO defcon_config (group_id, level, slowmode_seconds, updated_at) 
+            await self._db_execute(
+                '''INSERT INTO defcon_config (group_id, level, slowmode_seconds, updated_at)
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT(group_id) DO UPDATE SET 
-                    level=excluded.level, 
-                    slowmode_seconds=excluded.slowmode_seconds, 
+                ON CONFLICT(group_id) DO UPDATE SET
+                    level=excluded.level,
+                    slowmode_seconds=excluded.slowmode_seconds,
                     updated_at=excluded.updated_at''',
                 (group_id, level, slowmode_seconds, datetime.now())
             )
-            self.conn.commit()
             return level
 
     async def get_defcon(self, group_id: int) -> Dict[str, Any]:
         async with self.lock:
-            self.cursor.execute('SELECT level, slowmode_seconds, auto_captcha, auto_kick_spammers, updated_at FROM defcon_config WHERE group_id = ?', (group_id,))
-            row = self.cursor.fetchone()
+            row = await self._db_fetchone('SELECT level, slowmode_seconds, auto_captcha, auto_kick_spammers, updated_at FROM defcon_config WHERE group_id = ?', (group_id,))
             if row:
                 return {
                     "group_id": group_id, "level": row[0], "slowmode_seconds": row[1],
@@ -976,23 +1141,21 @@ class DatabaseManager:
     async def log_ai_threat(self, group_id: int, user_id: int, username: str, threat_type: str, confidence: int, reason: str, action: str):
         async with self.lock:
             try:
-                self.cursor.execute(
+                await self._db_execute(
                     '''INSERT INTO ai_threat_logs (group_id, user_id, username, threat_type, confidence, reason, action_taken, timestamp)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
                     (group_id, user_id, username or '', threat_type, confidence, reason, action, datetime.now())
                 )
-                self.conn.commit()
             except Exception:
                 pass
 
     async def get_ai_threat_logs(self, group_id: int, limit: int = 30) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute(
-                '''SELECT id, user_id, username, threat_type, confidence, reason, action_taken, timestamp 
+            rows = await self._db_fetchall(
+                '''SELECT id, user_id, username, threat_type, confidence, reason, action_taken, timestamp
                 FROM ai_threat_logs WHERE group_id = ? ORDER BY id DESC LIMIT ?''',
                 (group_id, limit)
             )
-            rows = self.cursor.fetchall()
             return [{
                 "id": r[0], "user_id": r[1], "username": r[2], "threat_type": r[3],
                 "confidence": r[4], "reason": r[5], "action_taken": r[6], "timestamp": str(r[7])
@@ -1001,54 +1164,56 @@ class DatabaseManager:
     async def record_activity(self, group_id: int, hour: int, day: int, increment: int = 1):
         async with self.lock:
             try:
-                self.cursor.execute(
+                await self._db_execute(
                     '''INSERT INTO activity_analytics (group_id, hour, day, message_count)
                     VALUES (?, ?, ?, ?)
-                    ON CONFLICT(group_id, hour, day) DO UPDATE SET message_count = message_count + ?''',
+                    ON CONFLICT(group_id, hour, day) DO UPDATE SET message_count = activity_analytics.message_count + ?''',
                     (group_id, hour, day, increment, increment)
                 )
-                self.conn.commit()
             except Exception:
                 pass
 
     async def get_activity_heatmap(self, group_id: int) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute(
+            rows = await self._db_fetchall(
                 'SELECT hour, day, message_count FROM activity_analytics WHERE group_id = ?',
                 (group_id,)
             )
-            rows = self.cursor.fetchall()
             return [{"hour": r[0], "day": r[1], "count": r[2]} for r in rows]
 
     async def create_broadcast(self, campaign_id: str, title: str, group_id: int, template: str, total: int):
         async with self.lock:
-            self.cursor.execute(
-                '''INSERT OR REPLACE INTO broadcast_campaigns 
+            await self._db_execute(
+                '''INSERT INTO broadcast_campaigns
                 (id, title, group_id, message_template, total_targets, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'running', ?)''',
+                VALUES (?, ?, ?, ?, ?, 'running', ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    group_id = excluded.group_id,
+                    message_template = excluded.message_template,
+                    total_targets = excluded.total_targets,
+                    status = excluded.status,
+                    created_at = excluded.created_at''',
                 (campaign_id, title, group_id, template, total, datetime.now())
             )
-            self.conn.commit()
 
     async def update_broadcast_progress(self, campaign_id: str, sent: int, failed: int, status: str = 'running'):
         async with self.lock:
             now = datetime.now() if status == 'completed' else None
-            self.cursor.execute(
-                '''UPDATE broadcast_campaigns 
+            await self._db_execute(
+                '''UPDATE broadcast_campaigns
                 SET sent_count = ?, failed_count = ?, status = ?, completed_at = COALESCE(?, completed_at)
                 WHERE id = ?''',
                 (sent, failed, status, now, campaign_id)
             )
-            self.conn.commit()
 
     async def get_broadcast_campaigns(self, limit: int = 20) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute(
+            rows = await self._db_fetchall(
                 '''SELECT id, title, group_id, total_targets, sent_count, failed_count, status, created_at, completed_at
                 FROM broadcast_campaigns ORDER BY created_at DESC LIMIT ?''',
                 (limit,)
             )
-            rows = self.cursor.fetchall()
             return [{
                 "id": r[0], "title": r[1], "group_id": r[2], "total": r[3],
                 "sent": r[4], "failed": r[5], "status": r[6], "created_at": str(r[7]), "completed_at": str(r[8])
@@ -1093,8 +1258,28 @@ class DatabaseManager:
         except Exception:
             return None
 
+    @staticmethod
+    def _to_naive_dt(val: Any) -> datetime:
+        """Normalize int/float/str/aware datetime to naive UTC datetime compatible with both SQLite and PostgreSQL."""
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+        if val is None:
+            return now_dt
+        if isinstance(val, datetime):
+            if val.tzinfo is not None:
+                return val.astimezone(timezone.utc).replace(tzinfo=None)
+            return val
+        if isinstance(val, (int, float)):
+            return datetime.fromtimestamp(val, tz=timezone.utc).replace(tzinfo=None)
+        try:
+            dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt
+        except Exception:
+            return now_dt
+
     async def save_intercepted_message(self, group_id: int, group_title: str, message_id: int,
-                                       user_id: int, full_name: str, username: str, 
+                                       user_id: int, full_name: str, username: str,
                                        text: str, media_type: str = "",
                                        media_path: str = "", file_name: str = "",
                                        file_size: int = 0, file_hash: str = "",
@@ -1126,26 +1311,15 @@ class DatabaseManager:
                 c_reply_to = self._clean_optional_int(reply_to_msg_id)
                 c_origin = self._clean_str(origin, "TELEGRAM_INBOUND")
 
-                if date_sent is None:
-                    event_ts = datetime.now()
-                elif isinstance(date_sent, datetime):
-                    event_ts = date_sent
-                elif isinstance(date_sent, (int, float)):
-                    event_ts = datetime.fromtimestamp(date_sent)
-                else:
-                    try:
-                        event_ts = datetime.fromisoformat(str(date_sent))
-                    except Exception:
-                        event_ts = datetime.now()
-
-                now_dt = datetime.now()
+                event_ts = self._to_naive_dt(date_sent)
+                now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
                 safe_meta = {"origin": c_origin}
                 if isinstance(raw_metadata, dict):
                     for mk, mv in raw_metadata.items():
                         safe_meta[str(mk)] = self._clean_str(mv) if not isinstance(mv, (int, float, bool, list, dict)) else mv
                 raw_meta_str = json.dumps(safe_meta)
 
-                self.cursor.execute(
+                rc = await self._db_execute(
                     '''INSERT OR IGNORE INTO intercepted_messages
                     (group_id, group_title, message_id, user_id, full_name, username, text, media_type,
                      media_path, file_name, file_size, file_hash, date_sent, event_type, ingestion_timestamp,
@@ -1155,17 +1329,17 @@ class DatabaseManager:
                      c_uname, c_text, c_mtype,
                      c_mpath, c_filename, c_fsize, c_fhash,
                      event_ts, c_event_type, now_dt, c_proc_status,
-                     c_proc_result, c_reply_to, raw_meta_str)
+                     c_proc_result, c_reply_to, raw_meta_str),
+                    commit=False,
                 )
-                inserted = (self.cursor.rowcount > 0)
+                inserted = (rc > 0)
 
                 # Checkpoint & Coverage Gap Tracking
                 if c_gid:
-                    self.cursor.execute(
+                    cp = await self._db_fetchone(
                         '''SELECT last_message_id, total_ingested, known_coverage_gaps FROM message_ingestion_checkpoints WHERE group_id = ?''',
                         (c_gid,)
                     )
-                    cp = self.cursor.fetchone()
                     if cp:
                         last_id, tot, gaps_str = cp[0] or 0, cp[1] or 0, cp[2] or '[]'
                         try:
@@ -1182,32 +1356,36 @@ class DatabaseManager:
                             if not any(g.get("start_id") == gap_entry["start_id"] and g.get("end_id") == gap_entry["end_id"] for g in gaps):
                                 gaps.append(gap_entry)
                         new_max = max(last_id, c_mid)
-                        self.cursor.execute(
+                        await self._db_execute(
                             '''UPDATE message_ingestion_checkpoints
                                SET last_message_id = ?, last_event_timestamp = ?, last_ingestion_timestamp = ?,
                                    total_ingested = total_ingested + ?, known_coverage_gaps = ?
                                WHERE group_id = ?''',
-                            (new_max, event_ts, now_dt, 1 if inserted else 0, json.dumps(gaps), c_gid)
+                            (new_max, event_ts, now_dt, 1 if inserted else 0, json.dumps(gaps), c_gid),
+                            commit=False,
                         )
                     else:
-                        self.cursor.execute(
+                        await self._db_execute(
                             '''INSERT INTO message_ingestion_checkpoints
                                (group_id, last_message_id, last_event_timestamp, last_ingestion_timestamp, total_ingested, known_coverage_gaps)
-                               VALUES (?, ?, ?, ?, 1, '[]')''',
-                            (c_gid, c_mid, event_ts, now_dt)
+                               VALUES (?, ?, ?, ?, ?, '[]')
+                               ON CONFLICT(group_id) DO UPDATE SET
+                                   last_message_id = CASE WHEN excluded.last_message_id > message_ingestion_checkpoints.last_message_id THEN excluded.last_message_id ELSE message_ingestion_checkpoints.last_message_id END,
+                                   total_ingested = message_ingestion_checkpoints.total_ingested + excluded.total_ingested''',
+                            (c_gid, c_mid, event_ts, now_dt, 1 if inserted else 0),
+                            commit=False,
                         )
 
                 # Audit Log
                 audit_status = "success" if inserted else "deduplicated"
                 audit_detail = f"Message #{c_mid} {'ingested' if inserted else 'deduplicated'} ({c_event_type})"
-                self.cursor.execute(
+                await self._db_execute(
                     '''INSERT INTO message_ingestion_audit
                     (event_type, group_id, group_title, message_id, status, detail, timestamp)
                     VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                    (c_event_type, c_gid, c_gtitle, c_mid, audit_status, audit_detail, now_dt)
+                    (c_event_type, c_gid, c_gtitle, c_mid, audit_status, audit_detail, now_dt),
+                    commit=True,
                 )
-
-                self.conn.commit()
             except Exception as e:
                 logger.error(f"save_intercepted_message error: {e}")
 
@@ -1220,29 +1398,28 @@ class DatabaseManager:
             try:
                 variants = self.get_group_id_variants(group_id) if group_id else [0]
                 placeholders = ",".join("?" for _ in variants)
-                self.cursor.execute(
+                await self._db_execute(
                     f'''UPDATE intercepted_messages
                     SET media_path = CASE WHEN ? != '' THEN ? ELSE media_path END,
                         file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
                         file_hash = CASE WHEN ? != '' THEN ? ELSE file_hash END
                     WHERE group_id IN ({placeholders}) AND message_id = ?''',
-                    [
+                    tuple([
                         self._clean_str(media_path), self._clean_str(media_path),
                         self._clean_int(file_size), self._clean_int(file_size),
                         self._clean_str(file_hash), self._clean_str(file_hash),
                         *variants, self._clean_int(message_id)
-                    ]
+                    ])
                 )
-                self.conn.commit()
             except Exception as e:
                 logger.debug(f"update_intercepted_message_media note: {e}")
 
     async def batch_save_intercepted_messages(self, records: List[Dict[str, Any]]) -> int:
-        """High-performance batch upsert for historical message scans with checkpoint updates."""
+        """High-performance batch upsert for historical message scans with accurate persistence accounting & checkpoints."""
         if not records:
             return 0
         inserted_count = 0
-        now_dt = datetime.now()
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
         async with self.lock:
             try:
                 val_tuples = []
@@ -1252,14 +1429,14 @@ class DatabaseManager:
                     mid = self._clean_int(r.get("message_id", 0))
                     if not gid or not mid:
                         continue
-                    d_sent = r.get("date_sent") or r.get("date") or now_dt
-                    if isinstance(d_sent, (int, float)):
-                        d_sent = datetime.fromtimestamp(d_sent)
-                    elif not isinstance(d_sent, datetime):
-                        try:
-                            d_sent = datetime.fromisoformat(str(d_sent))
-                        except Exception:
-                            d_sent = now_dt
+                    d_sent = self._to_naive_dt(r.get("date_sent") or r.get("date") or now_dt)
+                    meta_obj = r.get("raw_metadata")
+                    if isinstance(meta_obj, dict):
+                        meta_str = json.dumps(meta_obj)
+                    elif isinstance(meta_obj, str) and meta_obj.strip():
+                        meta_str = meta_obj
+                    else:
+                        meta_str = json.dumps({"origin": self._clean_str(r.get("origin", "TELEGRAM_INBOUND"), "TELEGRAM_INBOUND")})
 
                     val_tuples.append((
                         gid,
@@ -1280,52 +1457,68 @@ class DatabaseManager:
                         self._clean_str(r.get("processing_status", "completed"), "completed"),
                         self._clean_str(r.get("processing_result", "ok"), "ok"),
                         self._clean_optional_int(r.get("reply_to_msg_id")),
-                        json.dumps({})
+                        meta_str
                     ))
                     if gid not in group_stats:
-                        group_stats[gid] = {"max_mid": mid, "count": 1, "last_date": d_sent}
+                        group_stats[gid] = {"max_mid": mid, "min_mid": mid, "count": 1, "last_date": d_sent}
                     else:
                         group_stats[gid]["max_mid"] = max(group_stats[gid]["max_mid"], mid)
+                        group_stats[gid]["min_mid"] = min(group_stats[gid]["min_mid"], mid)
                         group_stats[gid]["count"] += 1
                         if d_sent > group_stats[gid]["last_date"]:
                             group_stats[gid]["last_date"] = d_sent
 
-                self.cursor.executemany(
-                    '''INSERT OR IGNORE INTO intercepted_messages
-                    (group_id, group_title, message_id, user_id, full_name, username, text, media_type,
-                     media_path, file_name, file_size, file_hash, date_sent, event_type, ingestion_timestamp,
-                     processing_status, processing_result, reply_to_msg_id, raw_metadata)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    val_tuples
-                )
-                inserted_count = self.cursor.rowcount
+                if not val_tuples:
+                    return 0
 
-                # Update checkpoints per group
+                if self.backend == "postgres" and self.pg is not None:
+                    await self._ensure_ready()
+                    inserted_count = await self.pg.bulk_insert_intercepted_messages(val_tuples)
+                else:
+                    inserted_count = await self._db_executemany(
+                        '''INSERT OR IGNORE INTO intercepted_messages
+                        (group_id, group_title, message_id, user_id, full_name, username, text, media_type,
+                         media_path, file_name, file_size, file_hash, date_sent, event_type, ingestion_timestamp,
+                         processing_status, processing_result, reply_to_msg_id, raw_metadata)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                        val_tuples,
+                        commit=False,
+                    )
+
+                # Update checkpoints per group using actual persisted count when single-group batch
+                single_gid = len(group_stats) == 1
                 for gid, stat in group_stats.items():
-                    self.cursor.execute(
+                    delta_inc = inserted_count if single_gid else stat["count"]
+                    chk = await self._db_fetchone(
                         '''SELECT last_message_id, total_ingested FROM message_ingestion_checkpoints WHERE group_id = ?''',
                         (gid,)
                     )
-                    chk = self.cursor.fetchone()
                     if chk:
                         new_max = max(chk[0] or 0, stat["max_mid"])
-                        self.cursor.execute(
+                        await self._db_execute(
                             '''UPDATE message_ingestion_checkpoints
                                SET last_message_id = ?, last_event_timestamp = ?, last_ingestion_timestamp = ?,
                                    total_ingested = total_ingested + ?
                                WHERE group_id = ?''',
-                            (new_max, stat["last_date"], now_dt, stat["count"], gid)
+                            (new_max, stat["last_date"], now_dt, max(0, int(delta_inc)), gid),
+                            commit=(self.backend == "postgres"),
                         )
                     else:
-                        self.cursor.execute(
+                        await self._db_execute(
                             '''INSERT INTO message_ingestion_checkpoints
                                (group_id, last_message_id, last_event_timestamp, last_ingestion_timestamp, total_ingested, known_coverage_gaps)
-                               VALUES (?, ?, ?, ?, ?, '[]')''',
-                            (gid, stat["max_mid"], stat["last_date"], now_dt, stat["count"])
+                               VALUES (?, ?, ?, ?, ?, '[]')
+                               ON CONFLICT(group_id) DO UPDATE SET
+                                   last_message_id = CASE WHEN excluded.last_message_id > message_ingestion_checkpoints.last_message_id THEN excluded.last_message_id ELSE message_ingestion_checkpoints.last_message_id END,
+                                   total_ingested = message_ingestion_checkpoints.total_ingested + excluded.total_ingested''',
+                            (gid, stat["max_mid"], stat["last_date"], now_dt, max(0, int(delta_inc))),
+                            commit=(self.backend == "postgres"),
                         )
 
-                self.conn.commit()
+                if self.backend == "sqlite" and self.conn is not None:
+                    self.conn.commit()
             except Exception as e:
+                self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
                 logger.error(f"batch_save_intercepted_messages error: {e}")
         return inserted_count
 
@@ -1333,11 +1526,10 @@ class DatabaseManager:
         """Mark a known coverage gap as resolved in checkpoints."""
         async with self.lock:
             try:
-                self.cursor.execute(
+                row = await self._db_fetchone(
                     '''SELECT known_coverage_gaps FROM message_ingestion_checkpoints WHERE group_id = ?''',
                     (group_id,)
                 )
-                row = self.cursor.fetchone()
                 if row and row[0]:
                     try:
                         gaps = json.loads(row[0])
@@ -1349,11 +1541,10 @@ class DatabaseManager:
                             g["status"] = "recovered"
                             g["recovered_at"] = datetime.now().isoformat()
                         new_gaps.append(g)
-                    self.cursor.execute(
+                    await self._db_execute(
                         '''UPDATE message_ingestion_checkpoints SET known_coverage_gaps = ? WHERE group_id = ?''',
                         (json.dumps(new_gaps), group_id)
                     )
-                    self.conn.commit()
             except Exception as e:
                 logger.debug(f"resolve_coverage_gap error: {e}")
 
@@ -1362,13 +1553,12 @@ class DatabaseManager:
         """Log auditable record of ingestion events, deduplications, failures, and recoveries."""
         async with self.lock:
             try:
-                self.cursor.execute(
+                await self._db_execute(
                     '''INSERT INTO message_ingestion_audit
                     (event_type, group_id, group_title, message_id, status, detail, timestamp)
                     VALUES (?, ?, ?, ?, ?, ?, ?)''',
                     (event_type, group_id, group_title or "", message_id, status, detail, datetime.now())
                 )
-                self.conn.commit()
             except Exception:
                 pass
 
@@ -1376,13 +1566,12 @@ class DatabaseManager:
         """Retrieve recent message ingestion audit logs."""
         async with self.lock:
             try:
-                self.cursor.execute(
+                rows = await self._db_fetchall(
                     '''SELECT id, event_type, group_id, group_title, message_id, status, detail, timestamp
                     FROM message_ingestion_audit
                     ORDER BY id DESC LIMIT ?''',
                     (limit,)
                 )
-                rows = self.cursor.fetchall()
                 return [{
                     "id": r[0], "event_type": r[1], "group_id": r[2], "group_title": r[3],
                     "message_id": r[4], "status": r[5], "detail": r[6], "timestamp": str(r[7])
@@ -1392,51 +1581,48 @@ class DatabaseManager:
                 return []
 
     async def get_ingestion_health(self, group_id: Optional[int] = None) -> Dict[str, Any]:
-        """Audit ingestion health, coverage status, backlog and gaps."""
+        """Audit ingestion health, coverage status, backlog and gaps using partial indexes."""
         async with self.lock:
             where_gid = ""
-            params = []
+            params: List[Any] = []
             gid_placeholders = ""
+            variants: List[int] = []
             if group_id:
                 variants = self.get_group_id_variants(group_id)
                 gid_placeholders = ",".join("?" for _ in variants)
                 where_gid = f" WHERE group_id IN ({gid_placeholders})"
                 params.extend(variants)
 
-            self.cursor.execute(f"SELECT COUNT(*) FROM intercepted_messages{where_gid}", params)
-            total_messages = self.cursor.fetchone()[0] or 0
+            row_m = await self._db_fetchone(f"SELECT COUNT(*) FROM intercepted_messages{where_gid}", tuple(params))
+            total_messages = (row_m[0] or 0) if row_m else 0
 
-            self.cursor.execute(f"SELECT COUNT(*) FROM intercepted_messages WHERE is_edited = 1" + (f" AND group_id IN ({gid_placeholders})" if group_id else ""), params if group_id else [])
-            total_edits = self.cursor.fetchone()[0] or 0
+            row_e = await self._db_fetchone("SELECT COUNT(*) FROM intercepted_messages WHERE is_edited = 1" + (f" AND group_id IN ({gid_placeholders})" if group_id else ""), tuple(params) if group_id else ())
+            total_edits = (row_e[0] or 0) if row_e else 0
 
-            self.cursor.execute(f"SELECT COUNT(*) FROM intercepted_messages WHERE is_deleted = 1" + (f" AND group_id IN ({gid_placeholders})" if group_id else ""), params if group_id else [])
-            total_deletions = self.cursor.fetchone()[0] or 0
+            row_d = await self._db_fetchone("SELECT COUNT(*) FROM intercepted_messages WHERE is_deleted = 1" + (f" AND group_id IN ({gid_placeholders})" if group_id else ""), tuple(params) if group_id else ())
+            total_deletions = (row_d[0] or 0) if row_d else 0
 
-            # Latest ingestion timestamp
-            self.cursor.execute(f"SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages{where_gid}", params)
-            last_ingestion = self.cursor.fetchone()[0]
+            row_l = await self._db_fetchone(f"SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages{where_gid}", tuple(params))
+            last_ingestion = row_l[0] if row_l else None
 
-            # Audit failures
-            self.cursor.execute("SELECT COUNT(*) FROM message_ingestion_audit WHERE status = 'failed'")
-            total_failures = self.cursor.fetchone()[0] or 0
+            row_f = await self._db_fetchone("SELECT COUNT(*) FROM message_ingestion_audit WHERE status = 'failed'")
+            total_failures = (row_f[0] or 0) if row_f else 0
 
-            # Recent failures
-            self.cursor.execute("SELECT id, event_type, group_id, message_id, status, detail, timestamp FROM message_ingestion_audit WHERE status = 'failed' ORDER BY id DESC LIMIT 10")
+            fail_rows = await self._db_fetchall("SELECT id, event_type, group_id, message_id, status, detail, timestamp FROM message_ingestion_audit WHERE status = 'failed' ORDER BY id DESC LIMIT 10")
             recent_failures = [{
                 "id": r[0], "event_type": r[1], "group_id": r[2], "message_id": r[3],
                 "status": r[4], "detail": r[5], "timestamp": str(r[6])
-            } for r in self.cursor.fetchall()]
+            } for r in fail_rows]
 
-            # Checkpoints & gaps
             cp_query = "SELECT group_id, last_message_id, last_event_timestamp, last_ingestion_timestamp, total_ingested, known_coverage_gaps FROM message_ingestion_checkpoints"
-            cp_params = []
+            cp_params: List[Any] = []
             if group_id:
                 cp_query += f" WHERE group_id IN ({gid_placeholders})"
                 cp_params.extend(variants)
-            self.cursor.execute(cp_query, cp_params)
+            cp_rows = await self._db_fetchall(cp_query, tuple(cp_params))
             checkpoints = []
             all_gaps = []
-            for r in self.cursor.fetchall():
+            for r in cp_rows:
                 try:
                     gaps = json.loads(r[5] or '[]')
                 except Exception:
@@ -1473,33 +1659,72 @@ class DatabaseManager:
                 "disclaimer": "Deleted messages are preserved when intercepted prior to deletion; historical messages before account authorization cannot be retrieved by Telegram MTProto."
             }
 
-    async def get_stored_messages(self, group_id: Optional[int] = None, limit: int = 50, offset: int = 0, after_id: int = 0) -> List[Dict[str, Any]]:
-        """Retrieve persisted messages from local database for offline fallback, delta catch-up, and historical continuity."""
+    async def _resolve_active_group_variants(self, group_id: Any) -> List[int]:
+        """Resolve only group_id representations present in intercepted_messages (avoids IN + TEMP B-TREE sorts at 1M-10M scale)."""
+        variants = self.get_group_id_variants(group_id)
+        active: List[int] = []
+        for v in variants:
+            hit = await self._db_fetchone(
+                "SELECT 1 FROM intercepted_messages WHERE group_id = ? LIMIT 1",
+                (v,),
+            )
+            if hit:
+                active.append(v)
+        return active
+
+    async def get_stored_messages(self, group_id: Optional[int] = None, limit: int = 50, offset: int = 0, after_id: int = 0, before_id: int = 0) -> List[Dict[str, Any]]:
+        """Retrieve persisted messages with O(log N) keyset (after_id / before_id) or bounded offset pagination."""
+        clamped_limit = max(1, min(int(limit), 1000))
+        clamped_offset = max(0, int(offset))
         async with self.lock:
-            query = '''
+            select_prefix = '''
                 SELECT id, group_id, group_title, message_id, user_id, full_name, username, text,
                        media_type, media_path, file_name, file_size, file_hash, is_deleted, is_edited,
                        original_text, date_sent, date_deleted, date_edited, event_type,
                        reply_to_msg_id, processing_status, raw_metadata
                 FROM intercepted_messages
             '''
-            params = []
-            conds = []
-            if group_id:
-                variants = self.get_group_id_variants(group_id)
-                gid_placeholders = ",".join("?" for _ in variants)
-                conds.append(f"group_id IN ({gid_placeholders})")
-                params.extend(variants)
-            if after_id and int(after_id) > 0:
-                conds.append("message_id > ?")
-                params.append(int(after_id))
-            if conds:
-                query += " WHERE " + " AND ".join(conds)
-            query += " ORDER BY message_id DESC LIMIT ? OFFSET ?"
-            params.extend([limit, offset])
 
-            self.cursor.execute(query, params)
-            rows = self.cursor.fetchall()
+            async def _fetch_for_gid(single_gid: Optional[int], lim: int, off: int) -> List[Tuple[Any, ...]]:
+                params: List[Any] = []
+                conds = []
+                if single_gid is not None:
+                    conds.append("group_id = ?")
+                    params.append(single_gid)
+                if after_id and int(after_id) > 0:
+                    conds.append("message_id > ?")
+                    params.append(int(after_id))
+                if before_id and int(before_id) > 0:
+                    conds.append("message_id < ?")
+                    params.append(int(before_id))
+                q = select_prefix
+                if conds:
+                    q += " WHERE " + " AND ".join(conds)
+                if before_id and int(before_id) > 0:
+                    q += " ORDER BY message_id DESC LIMIT ?"
+                    params.append(lim)
+                else:
+                    q += " ORDER BY message_id DESC LIMIT ? OFFSET ?"
+                    params.extend([lim, off])
+                return await self._db_fetchall(q, tuple(params))
+
+            if group_id:
+                active_vars = await self._resolve_active_group_variants(group_id)
+                if not active_vars:
+                    rows = []
+                elif len(active_vars) == 1:
+                    rows = await _fetch_for_gid(active_vars[0], clamped_limit, clamped_offset)
+                else:
+                    merged: Dict[int, Tuple[Any, ...]] = {}
+                    per_lim = clamped_limit + clamped_offset
+                    for v in active_vars:
+                        for r in await _fetch_for_gid(v, per_lim, 0):
+                            mid_k = int(r[3] or 0)
+                            if mid_k not in merged:
+                                merged[mid_k] = r
+                    rows = sorted(merged.values(), key=lambda x: int(x[3] or 0), reverse=True)[clamped_offset:clamped_offset + clamped_limit]
+            else:
+                rows = await _fetch_for_gid(None, clamped_limit, clamped_offset)
             result = []
             for r in reversed(rows):
                 r_gid = r[1] or group_id or 0
@@ -1576,20 +1801,19 @@ class DatabaseManager:
                 if group_id:
                     variants = self.get_group_id_variants(group_id)
                     gid_placeholders = ','.join('?' for _ in variants)
-                    self.cursor.execute(
+                    rows = await self._db_fetchall(
                         f'''SELECT id, message_id, user_id, full_name, username, text, media_type,
                                    media_path, file_name, file_size, file_hash, date_sent, group_id, group_title
                         FROM intercepted_messages WHERE group_id IN ({gid_placeholders}) AND message_id IN ({placeholders})''',
-                        list(variants) + list(message_ids)
+                        tuple(list(variants) + list(message_ids))
                     )
                 else:
-                    self.cursor.execute(
+                    rows = await self._db_fetchall(
                         f'''SELECT id, message_id, user_id, full_name, username, text, media_type,
                                    media_path, file_name, file_size, file_hash, date_sent, group_id, group_title
                         FROM intercepted_messages WHERE message_id IN ({placeholders})''',
-                        list(message_ids)
+                        tuple(message_ids)
                     )
-                rows = self.cursor.fetchall()
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 matched_ids = []
                 for r in rows:
@@ -1619,24 +1843,29 @@ class DatabaseManager:
                         "is_deleted": True,
                         "is_edited": False
                     })
-                
+
                 if matched_ids:
                     id_placeholders = ','.join('?' * len(matched_ids))
-                    self.cursor.execute(
-                        f'''UPDATE intercepted_messages 
+                    now_dt = datetime.now()
+                    await self._db_execute(
+                        f'''UPDATE intercepted_messages
                         SET is_deleted = 1, date_deleted = ?, event_type = 'delete', processing_status = 'deleted'
                         WHERE id IN ({id_placeholders})''',
-                        [datetime.now()] + matched_ids
+                        tuple([now_dt] + matched_ids),
+                        commit=False,
                     )
-                    for rec in intercepted:
-                        self.cursor.execute(
-                            '''INSERT INTO message_ingestion_audit
-                            (event_type, group_id, group_title, message_id, status, detail, timestamp)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                            ("delete", rec.get("group_id", 0), rec.get("group_title", ""), rec.get("message_id", 0),
-                             "success", f"Marked deleted message #{rec.get('message_id')}", datetime.now())
-                        )
-                    self.conn.commit()
+                    audit_tuples = [
+                        ("delete", rec.get("group_id", 0), rec.get("group_title", ""), rec.get("message_id", 0),
+                         "success", f"Marked deleted message #{rec.get('message_id')}", now_dt)
+                        for rec in intercepted
+                    ]
+                    await self._db_executemany(
+                        '''INSERT INTO message_ingestion_audit
+                        (event_type, group_id, group_title, message_id, status, detail, timestamp)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                        audit_tuples,
+                        commit=True,
+                    )
             except Exception as e:
                 logger.debug(f"mark_messages_deleted error: {e}")
         return intercepted
@@ -1649,38 +1878,39 @@ class DatabaseManager:
                 if group_id:
                     variants = self.get_group_id_variants(group_id)
                     gid_placeholders = ','.join('?' for _ in variants)
-                    self.cursor.execute(
-                        f'''SELECT id, text, user_id, full_name, username, date_sent, group_id, group_title 
+                    row = await self._db_fetchone(
+                        f'''SELECT id, text, user_id, full_name, username, date_sent, group_id, group_title
                         FROM intercepted_messages WHERE group_id IN ({gid_placeholders}) AND message_id = ?''',
-                        list(variants) + [message_id]
+                        tuple(list(variants) + [message_id])
                     )
                 else:
-                    self.cursor.execute(
-                        '''SELECT id, text, user_id, full_name, username, date_sent, group_id, group_title 
+                    row = await self._db_fetchone(
+                        '''SELECT id, text, user_id, full_name, username, date_sent, group_id, group_title
                         FROM intercepted_messages WHERE message_id = ?''',
                         (message_id,)
                     )
-                row = self.cursor.fetchone()
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 if row:
                     db_id = row[0]
                     orig_text = row[1] or ""
                     eff_gid = row[6] or group_id
                     gtitle = row[7] or ""
-                    self.cursor.execute(
+                    now_dt = datetime.now()
+                    await self._db_execute(
                         '''UPDATE intercepted_messages
                         SET is_edited = 1, original_text = COALESCE(original_text, ?), text = ?, date_edited = ?,
                             event_type = 'edit', processing_status = 'edited'
                         WHERE id = ?''',
-                        (orig_text, new_text or "", datetime.now(), db_id)
+                        (orig_text, new_text or "", now_dt, db_id),
+                        commit=False,
                     )
-                    self.cursor.execute(
+                    await self._db_execute(
                         '''INSERT INTO message_ingestion_audit
                         (event_type, group_id, group_title, message_id, status, detail, timestamp)
                         VALUES (?, ?, ?, ?, ?, ?, ?)''',
-                        ("edit", eff_gid, gtitle, message_id, "success", f"Intercepted edited message #{message_id}", datetime.now())
+                        ("edit", eff_gid, gtitle, message_id, "success", f"Intercepted edited message #{message_id}", now_dt),
+                        commit=True,
                     )
-                    self.conn.commit()
                     result = {
                         "id": db_id,
                         "group_id": eff_gid,
@@ -1753,8 +1983,7 @@ class DatabaseManager:
             query += " ORDER BY COALESCE(date_deleted, date_edited, date_sent) DESC LIMIT ?"
             params.append(limit)
 
-            self.cursor.execute(query, params)
-            rows = self.cursor.fetchall()
+            rows = await self._db_fetchall(query, tuple(params))
             return [{
                 "id": r[0],
                 "group_id": r[1],
@@ -1788,8 +2017,7 @@ class DatabaseManager:
         """Retrieve a specific intercepted message by its database primary key ID or message_id."""
         async with self.lock:
             sql = "SELECT id, group_id, group_title, message_id, user_id, full_name, username, text, media_type, media_path, file_name, file_size, file_hash, is_deleted, is_edited, original_text, date_sent, date_deleted, date_edited FROM intercepted_messages WHERE id = ? OR message_id = ? ORDER BY id DESC LIMIT 1"
-            self.cursor.execute(sql, (ghost_id, ghost_id))
-            r = self.cursor.fetchone()
+            r = await self._db_fetchone(sql, (ghost_id, ghost_id))
             if not r:
                 return None
             return {
@@ -1832,20 +2060,19 @@ class DatabaseManager:
                 if group_id:
                     variants = self.get_group_id_variants(group_id)
                     gid_placeholders = ','.join('?' for _ in variants)
-                    self.cursor.execute(
+                    rows = await self._db_fetchall(
                         f'''SELECT id, message_id, is_deleted, is_edited, original_text, text, date_deleted, date_edited
-                        FROM intercepted_messages 
+                        FROM intercepted_messages
                         WHERE group_id IN ({gid_placeholders}) AND message_id IN ({placeholders}) AND (is_deleted = 1 OR is_edited = 1)''',
-                        list(variants) + list(message_ids)
+                        tuple(list(variants) + list(message_ids))
                     )
                 else:
-                    self.cursor.execute(
+                    rows = await self._db_fetchall(
                         f'''SELECT id, message_id, is_deleted, is_edited, original_text, text, date_deleted, date_edited
-                        FROM intercepted_messages 
+                        FROM intercepted_messages
                         WHERE message_id IN ({placeholders}) AND (is_deleted = 1 OR is_edited = 1)''',
-                        list(message_ids)
+                        tuple(message_ids)
                     )
-                rows = self.cursor.fetchall()
                 for r in rows:
                     result[r[1]] = {
                         "id": r[0],
@@ -1881,10 +2108,10 @@ class DatabaseManager:
                         ORDER BY id DESC
                         LIMIT 1500
                     )
-                    SELECT 
-                        m1.user_id AS u1_id, m1.full_name AS u1_name, m1.username AS u1_user,
-                        m2.user_id AS u2_id, m2.full_name AS u2_name, m2.username AS u2_user,
-                        m1.group_id, m1.group_title,
+                    SELECT
+                        m1.user_id AS u1_id, MAX(m1.full_name) AS u1_name, MAX(m1.username) AS u1_user,
+                        m2.user_id AS u2_id, MAX(m2.full_name) AS u2_name, MAX(m2.username) AS u2_user,
+                        m1.group_id, MAX(m1.group_title) AS group_title,
                         COUNT(*) AS co_count,
                         MIN(m1.date_sent) as first_seen,
                         MAX(m1.date_sent) as last_seen
@@ -1893,11 +2120,10 @@ class DatabaseManager:
                         AND m1.user_id < m2.user_id
                         AND abs(m1.ts_epoch - m2.ts_epoch) <= ?
                     GROUP BY m1.user_id, m2.user_id, m1.group_id
-                    HAVING co_count >= ?
+                    HAVING COUNT(*) >= ?
                     ORDER BY co_count DESC LIMIT 50
                 '''
-                self.cursor.execute(sql, (time_window_sec, min_cooccurrences))
-                rows = self.cursor.fetchall()
+                rows = await self._db_fetchall(sql, (time_window_sec, min_cooccurrences))
                 
                 pair_map = {}
                 for r in rows:
@@ -1921,14 +2147,14 @@ class DatabaseManager:
                     total_co = data["total_cooccurrences"]
                     score = min(99, int(35 + (grp_count * 20) + (total_co * 5)))
                     
-                    self.cursor.execute('''
+                    shared_rows = await self._db_fetchall('''
                         SELECT DISTINCT e1.entity_value, e1.entity_type
                         FROM extracted_entities e1
                         JOIN extracted_entities e2 ON e1.entity_value = e2.entity_value
                         WHERE e1.sender_id = ? AND e2.sender_id = ?
                         LIMIT 5
                     ''', (u1, u2))
-                    shared = [{"value": er[0], "type": er[1]} for er in self.cursor.fetchall()]
+                    shared = [{"value": er[0], "type": er[1]} for er in shared_rows]
                     if shared:
                         score = min(99, score + 15)
                     
@@ -1949,13 +2175,12 @@ class DatabaseManager:
         """Calculate circadian rhythm, hourly UTC message activity distribution, and estimated timezone."""
         async with self.lock:
             try:
-                self.cursor.execute('''
-                    SELECT strftime('%H', date_sent) AS hr, COUNT(*) 
-                    FROM intercepted_messages 
-                    WHERE user_id = ? 
+                rows = await self._db_fetchall('''
+                    SELECT strftime('%H', date_sent) AS hr, COUNT(*)
+                    FROM intercepted_messages
+                    WHERE user_id = ?
                     GROUP BY hr
                 ''', (user_id,))
-                rows = self.cursor.fetchall()
                 
                 hour_counts = {int(h): c for h, c in rows if h is not None}
                 full_dist = [hour_counts.get(h, 0) for h in range(24)]
@@ -1964,13 +2189,12 @@ class DatabaseManager:
                 # If live wiretap has < 3 messages, check 100k indexed reputation table for rich 100k hourly telemetry!
                 if total_msgs < 3:
                     try:
-                        self.cursor.execute('''
-                            SELECT hourly_activity, message_count 
-                            FROM group_member_reputation 
-                            WHERE user_id = ? 
+                        rep_row = await self._db_fetchone('''
+                            SELECT hourly_activity, message_count
+                            FROM group_member_reputation
+                            WHERE user_id = ?
                             ORDER BY message_count DESC LIMIT 1
                         ''', (user_id,))
-                        rep_row = self.cursor.fetchone()
                         if rep_row and rep_row[0]:
                             raw_h = json.loads(rep_row[0] or '[]')
                             if isinstance(raw_h, list) and len(raw_h) == 24 and sum(raw_h) > 0:
@@ -2089,23 +2313,19 @@ class DatabaseManager:
                 val_clean = val_clean.lower()
 
         async with self.lock:
-            # Check for existing rule with same type and value
-            self.cursor.execute(
+            existing = await self._db_fetchone(
                 'SELECT id, target_type, value, note, alert_count, is_active, created_at FROM surveillance_watchlists WHERE target_type = ? AND value = ?',
                 (t_type, val_clean)
             )
-            existing = self.cursor.fetchone()
             if existing:
                 raise ValueError(f"Surveillance rule already exists for [{t_type.upper()}] '{val_clean}' (Rule #{existing[0]}).")
 
             now_dt = datetime.now()
-            self.cursor.execute(
+            new_id = await self._db_insert_id(
                 '''INSERT INTO surveillance_watchlists (target_type, value, note, alert_count, is_active, created_at, updated_at)
                 VALUES (?, ?, ?, 0, ?, ?, ?)''',
                 (t_type, val_clean, str(note).strip()[:250], 1 if is_active else 0, now_dt, now_dt)
             )
-            self.conn.commit()
-            new_id = self.cursor.lastrowid
             return {
                 "id": new_id,
                 "target_type": t_type,
@@ -2120,8 +2340,7 @@ class DatabaseManager:
     async def update_watchlist_item(self, item_id: int, value: Optional[str] = None, note: Optional[str] = None, is_active: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """Update an existing surveillance rule's properties."""
         async with self.lock:
-            self.cursor.execute('SELECT id, target_type, value, note, alert_count, is_active, created_at FROM surveillance_watchlists WHERE id = ?', (item_id,))
-            row = self.cursor.fetchone()
+            row = await self._db_fetchone('SELECT id, target_type, value, note, alert_count, is_active, created_at FROM surveillance_watchlists WHERE id = ?', (item_id,))
             if not row:
                 return None
 
@@ -2152,13 +2371,12 @@ class DatabaseManager:
                 new_active = 1 if is_active else 0
 
             now_dt = datetime.now()
-            self.cursor.execute(
+            await self._db_execute(
                 '''UPDATE surveillance_watchlists
                 SET value = ?, note = ?, is_active = ?, updated_at = ?
                 WHERE id = ?''',
                 (new_val, new_note, new_active, now_dt, item_id)
             )
-            self.conn.commit()
             return {
                 "id": item_id,
                 "target_type": cur_type,
@@ -2173,15 +2391,13 @@ class DatabaseManager:
     async def toggle_watchlist_item(self, item_id: int) -> Optional[Dict[str, Any]]:
         """Toggle active/paused status of a surveillance rule."""
         async with self.lock:
-            self.cursor.execute('SELECT id, target_type, value, note, alert_count, is_active, created_at FROM surveillance_watchlists WHERE id = ?', (item_id,))
-            row = self.cursor.fetchone()
+            row = await self._db_fetchone('SELECT id, target_type, value, note, alert_count, is_active, created_at FROM surveillance_watchlists WHERE id = ?', (item_id,))
             if not row:
                 return None
             cur_active = row[5] if row[5] is not None else 1
             new_active = 0 if cur_active else 1
             now_dt = datetime.now()
-            self.cursor.execute('UPDATE surveillance_watchlists SET is_active = ?, updated_at = ? WHERE id = ?', (new_active, now_dt, item_id))
-            self.conn.commit()
+            await self._db_execute('UPDATE surveillance_watchlists SET is_active = ?, updated_at = ? WHERE id = ?', (new_active, now_dt, item_id))
             return {
                 "id": item_id,
                 "target_type": row[1],
@@ -2200,8 +2416,7 @@ class DatabaseManager:
             if not include_inactive:
                 sql += ' WHERE COALESCE(is_active, 1) = 1'
             sql += ' ORDER BY id DESC'
-            self.cursor.execute(sql)
-            rows = self.cursor.fetchall()
+            rows = await self._db_fetchall(sql)
             return [{
                 "id": r[0],
                 "target_type": r[1],
@@ -2216,48 +2431,42 @@ class DatabaseManager:
     async def delete_watchlist_item(self, item_id: int) -> bool:
         """Remove a watchlist rule and keep associated alert history intact."""
         async with self.lock:
-            self.cursor.execute('DELETE FROM surveillance_watchlists WHERE id = ?', (item_id,))
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            rc = await self._db_execute('DELETE FROM surveillance_watchlists WHERE id = ?', (item_id,))
+            return rc > 0
 
     async def log_surveillance_alert(self, watchlist_id: Optional[int], target_type: str, trigger_val: str,
-                                     group_id: int, group_title: str, user_id: int, 
+                                     group_id: int, group_title: str, user_id: int,
                                      full_name: str, username: str, message_text: str,
                                      message_id: int = 0, action_context: str = "message") -> Optional[int]:
         """Record a surveillance hit with strict idempotency and accurate source attributes."""
         async with self.lock:
             try:
-                # Idempotency check: if message_id and watchlist_id already recorded for this chat, skip duplicate
                 if message_id and watchlist_id:
-                    self.cursor.execute(
+                    existing = await self._db_fetchone(
                         'SELECT id FROM surveillance_alerts WHERE watchlist_id = ? AND group_id = ? AND message_id = ? LIMIT 1',
                         (watchlist_id, group_id, message_id)
                     )
-                    existing = self.cursor.fetchone()
                     if existing:
                         return existing[0]
 
-                # Safe fallbacks for missing Telegram user identities & text content
                 safe_name = str(full_name).strip() if (full_name and str(full_name).strip()) else "Unknown User"
                 safe_user = str(username).strip().lstrip("@") if (username and str(username).strip()) else ""
                 safe_grp = str(group_title).strip() if (group_title and str(group_title).strip()) else f"Entity #{group_id}"
                 safe_msg = str(message_text).strip() if (message_text and str(message_text).strip()) else "[Media or attachment without text content]"
                 now_dt = datetime.now()
 
-                self.cursor.execute(
+                alert_id = await self._db_insert_id(
                     '''INSERT INTO surveillance_alerts
                     (watchlist_id, target_type, trigger_val, group_id, group_title, message_id, user_id, full_name, username, message_text, action_context, is_acknowledged, timestamp, detected_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)''',
                     (watchlist_id or 0, target_type, str(trigger_val).strip(), group_id, safe_grp,
                      message_id or 0, user_id or 0, safe_name, safe_user, safe_msg, action_context, now_dt, now_dt)
                 )
-                alert_id = self.cursor.lastrowid
                 if watchlist_id:
-                    self.cursor.execute(
+                    await self._db_execute(
                         'UPDATE surveillance_watchlists SET alert_count = alert_count + 1 WHERE id = ?',
                         (watchlist_id,)
                     )
-                self.conn.commit()
                 return alert_id
             except Exception as e:
                 logger.debug(f"Error logging surveillance alert: {e}")
@@ -2287,12 +2496,10 @@ class DatabaseManager:
 
             where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
-            # 1. Total matching count
             count_sql = f"SELECT COUNT(*) FROM surveillance_alerts {where_clause}"
-            self.cursor.execute(count_sql, params)
-            total_count = self.cursor.fetchone()[0]
+            cnt_row = await self._db_fetchone(count_sql, tuple(params))
+            total_count = cnt_row[0] if cnt_row else 0
 
-            # 2. Paginated rows
             data_sql = f'''
                 SELECT id, watchlist_id, target_type, trigger_val, group_id, group_title,
                        COALESCE(message_id, 0), user_id, full_name, username, message_text,
@@ -2302,8 +2509,7 @@ class DatabaseManager:
                 ORDER BY timestamp DESC
                 LIMIT ? OFFSET ?
             '''
-            self.cursor.execute(data_sql, params + [max(1, min(limit, 200)), max(0, offset)])
-            rows = self.cursor.fetchall()
+            rows = await self._db_fetchall(data_sql, tuple(params + [max(1, min(limit, 200)), max(0, offset)]))
 
             alerts = [{
                 "id": r[0],
@@ -2332,39 +2538,31 @@ class DatabaseManager:
     async def acknowledge_surveillance_alert(self, alert_id: int) -> bool:
         """Mark a single surveillance alert as acknowledged."""
         async with self.lock:
-            self.cursor.execute('UPDATE surveillance_alerts SET is_acknowledged = 1 WHERE id = ?', (alert_id,))
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            rc = await self._db_execute('UPDATE surveillance_alerts SET is_acknowledged = 1 WHERE id = ?', (alert_id,))
+            return rc > 0
 
     async def acknowledge_all_surveillance_alerts(self, rule_id: Optional[int] = None) -> int:
         """Mark all surveillance alerts (or alerts for a specific rule) as acknowledged."""
         async with self.lock:
             if rule_id:
-                self.cursor.execute('UPDATE surveillance_alerts SET is_acknowledged = 1 WHERE watchlist_id = ?', (rule_id,))
-            else:
-                self.cursor.execute('UPDATE surveillance_alerts SET is_acknowledged = 1 WHERE COALESCE(is_acknowledged, 0) = 0')
-            self.conn.commit()
-            return self.cursor.rowcount
+                return await self._db_execute('UPDATE surveillance_alerts SET is_acknowledged = 1 WHERE watchlist_id = ?', (rule_id,))
+            return await self._db_execute('UPDATE surveillance_alerts SET is_acknowledged = 1 WHERE COALESCE(is_acknowledged, 0) = 0')
 
     async def clear_surveillance_alerts(self, rule_id: Optional[int] = None) -> int:
         """Clear surveillance alert logs without modifying source Telegram messages."""
         async with self.lock:
             if rule_id:
-                self.cursor.execute('DELETE FROM surveillance_alerts WHERE watchlist_id = ?', (rule_id,))
-            else:
-                self.cursor.execute('DELETE FROM surveillance_alerts')
-            self.conn.commit()
-            return self.cursor.rowcount
+                return await self._db_execute('DELETE FROM surveillance_alerts WHERE watchlist_id = ?', (rule_id,))
+            return await self._db_execute('DELETE FROM surveillance_alerts')
 
     async def get_surveillance_sync_state(self) -> Dict[str, Any]:
         """Fetch persistent status of the surveillance radar synchronization engine."""
         async with self.lock:
-            self.cursor.execute('''
+            row = await self._db_fetchone('''
                 SELECT status, last_sync_time, rules_checked, messages_scanned, alerts_generated,
                        target_scope, error_detail, updated_at
                 FROM surveillance_sync_state WHERE id = 1
             ''')
-            row = self.cursor.fetchone()
             if not row:
                 return {
                     "status": "IDLE",
@@ -2399,20 +2597,19 @@ class DatabaseManager:
                 sync_dt = now_dt
 
             if sync_dt is not None:
-                self.cursor.execute('''
+                await self._db_execute('''
                     UPDATE surveillance_sync_state
                     SET status = ?, last_sync_time = ?, rules_checked = ?, messages_scanned = ?,
                         alerts_generated = ?, target_scope = ?, error_detail = ?, updated_at = ?
                     WHERE id = 1
                 ''', (status, sync_dt, rules_checked, messages_scanned, alerts_generated, target_scope, error_detail, now_dt))
             else:
-                self.cursor.execute('''
+                await self._db_execute('''
                     UPDATE surveillance_sync_state
                     SET status = ?, rules_checked = ?, messages_scanned = ?,
                         alerts_generated = ?, target_scope = ?, error_detail = ?, updated_at = ?
                     WHERE id = 1
                 ''', (status, rules_checked, messages_scanned, alerts_generated, target_scope, error_detail, now_dt))
-            self.conn.commit()
 
     # ═══════════════════════════════════════════════════════
     #   CROSS-GROUP OSINT & PERSONA TRACKING
@@ -2426,12 +2623,13 @@ class DatabaseManager:
             return
         async with self.lock:
             try:
-                self.cursor.execute(
+                row = await self._db_fetchone(
                     'SELECT name_history, username_history, spotted_groups, message_count, vc_participations FROM user_cross_profiles WHERE user_id = ?',
                     (user_id,)
                 )
-                row = self.cursor.fetchone()
                 now = datetime.now()
+                prem_i = 1 if is_premium else 0
+                ver_i = 1 if is_verified else 0
 
                 if row:
                     names = json.loads(row[0] or '[]')
@@ -2444,12 +2642,12 @@ class DatabaseManager:
                         names.append(full_name)
                     if username and username not in usernames:
                         usernames.append(username)
-                    
+
                     grp_entry = {"id": group_id, "title": group_title}
                     if not any(g.get("id") == group_id for g in groups if isinstance(g, dict)):
                         groups.append(grp_entry)
 
-                    self.cursor.execute(
+                    await self._db_execute(
                         '''UPDATE user_cross_profiles
                         SET last_seen = ?, current_name = ?, current_username = ?,
                             name_history = ?, username_history = ?, spotted_groups = ?,
@@ -2459,7 +2657,7 @@ class DatabaseManager:
                             phone = CASE WHEN ? != '' THEN ? ELSE phone END
                         WHERE user_id = ?''',
                         (now, full_name, username, json.dumps(names), json.dumps(usernames),
-                         json.dumps(groups), msg_count, vc_count, is_premium, is_verified,
+                         json.dumps(groups), msg_count, vc_count, prem_i, ver_i,
                          phone, phone, user_id)
                     )
                 else:
@@ -2469,7 +2667,7 @@ class DatabaseManager:
                     msg_count = 0 if is_vc else 1
                     vc_count = 1 if is_vc else 0
 
-                    self.cursor.execute(
+                    await self._db_execute(
                         '''INSERT INTO user_cross_profiles
                         (user_id, first_seen, last_seen, current_name, current_username,
                          name_history, username_history, spotted_groups, message_count, vc_participations,
@@ -2477,23 +2675,21 @@ class DatabaseManager:
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                         (user_id, now, now, full_name or "", username or "",
                          json.dumps(names), json.dumps(usernames), json.dumps(groups),
-                         msg_count, vc_count, is_premium, is_verified, phone or "")
+                         msg_count, vc_count, prem_i, ver_i, phone or "")
                     )
-                self.conn.commit()
             except Exception:
                 pass
 
     async def get_user_cross_profile(self, user_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve full cross-group OSINT dossier for a target user."""
         async with self.lock:
-            self.cursor.execute(
+            r = await self._db_fetchone(
                 '''SELECT user_id, first_seen, last_seen, current_name, current_username,
                           name_history, username_history, spotted_groups, message_count,
                           vc_participations, is_premium, is_verified, phone
                 FROM user_cross_profiles WHERE user_id = ?''',
                 (user_id,)
             )
-            r = self.cursor.fetchone()
             if not r:
                 return None
             return {
@@ -2522,18 +2718,18 @@ class DatabaseManager:
             return
         async with self.lock:
             try:
-                self.cursor.execute(
+                now_dt = datetime.now()
+                await self._db_execute(
                     '''INSERT INTO vc_talker_telemetry (group_id, call_id, user_id, full_name, username, total_spoke_sec, last_spoke_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(group_id, call_id, user_id) DO UPDATE SET
-                        total_spoke_sec = total_spoke_sec + ?,
+                        total_spoke_sec = vc_talker_telemetry.total_spoke_sec + ?,
                         full_name = ?,
                         username = ?,
                         last_spoke_at = ?''',
-                    (group_id, str(call_id), user_id, full_name or "", username or "", delta_sec, datetime.now(),
-                     delta_sec, full_name or "", username or "", datetime.now())
+                    (group_id, str(call_id), user_id, full_name or "", username or "", delta_sec, now_dt,
+                     delta_sec, full_name or "", username or "", now_dt)
                 )
-                self.conn.commit()
             except Exception:
                 pass
 
@@ -2541,8 +2737,7 @@ class DatabaseManager:
         """Thread-safe lookup of most recent intercepted message timestamp."""
         async with self.lock:
             try:
-                self.cursor.execute("SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages")
-                row = self.cursor.fetchone()
+                row = await self._db_fetchone("SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages")
                 if row and row[0]:
                     return str(row[0])
             except Exception as e:
@@ -2553,11 +2748,10 @@ class DatabaseManager:
         """Thread-safe lookup of the group where a user has highest message activity."""
         async with self.lock:
             try:
-                self.cursor.execute(
+                row = await self._db_fetchone(
                     "SELECT group_id FROM group_member_reputation WHERE user_id = ? ORDER BY message_count DESC LIMIT 1",
                     (user_id,)
                 )
-                row = self.cursor.fetchone()
                 if row and row[0] is not None:
                     return int(row[0])
             except Exception as e:
@@ -2570,11 +2764,11 @@ class DatabaseManager:
             try:
                 variants = self.get_group_id_variants(group_id)
                 placeholders = ", ".join(["?"] * len(variants))
-                self.cursor.execute(
+                rows = await self._db_fetchall(
                     f"SELECT entity_type, entity_value FROM extracted_entities WHERE group_id IN ({placeholders}) ORDER BY id DESC LIMIT ?",
-                    (*variants, limit)
+                    tuple([*variants, limit])
                 )
-                return [f"{r[0]}: {r[1]}" for r in self.cursor.fetchall()]
+                return [f"{r[0]}: {r[1]}" for r in rows]
             except Exception as e:
                 logger.debug(f"get_recent_entity_markers error: {e}")
         return []
@@ -2590,9 +2784,8 @@ class DatabaseManager:
                 query += " AND call_id = ?"
                 params.append(str(call_id))
             query += " ORDER BY total_spoke_sec DESC LIMIT 20"
-            
-            self.cursor.execute(query, params)
-            rows = self.cursor.fetchall()
+
+            rows = await self._db_fetchall(query, tuple(params))
             
             total_room_speech = sum(r[3] for r in rows) or 1.0
             return [{
@@ -2620,15 +2813,15 @@ class DatabaseManager:
     ) -> Dict[str, Any]:
         """Initialize and persist a new continuous voice chat recording session."""
         async with self.lock:
-            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+            now_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S")
             meta_str = json.dumps(metadata or {})
-            self.cursor.execute(
-                '''INSERT INTO vc_recordings 
+            await self._db_execute(
+                '''INSERT INTO vc_recordings
                 (id, group_id, group_title, call_id, call_title, started_at, state, destination, file_path, metadata_json)
                 VALUES (?, ?, ?, ?, ?, ?, 'RECORDING', ?, ?, ?)''',
-                (rec_id, group_id, group_title, str(call_id or ""), call_title, now_iso, destination, file_path or "", meta_str)
+                (rec_id, group_id, group_title, str(call_id or ""), call_title, now_dt, destination, file_path or "", meta_str)
             )
-            self.conn.commit()
             return {
                 "id": rec_id,
                 "group_id": group_id,
@@ -2657,19 +2850,19 @@ class DatabaseManager:
     ) -> bool:
         """Update recording lifecycle state, metrics and upload references."""
         async with self.lock:
-            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
             updates = ["state = ?"]
             params: List[Any] = [state]
 
             if state == "PAUSED":
                 updates.append("paused_at = ?")
-                params.append(now_iso)
+                params.append(now_dt)
             elif state == "RECORDING":
                 updates.append("resumed_at = ?")
-                params.append(now_iso)
+                params.append(now_dt)
             elif state in ("STOPPED", "FINALIZING", "UPLOADING", "COMPLETED", "FAILED"):
                 updates.append("stopped_at = COALESCE(stopped_at, ?)")
-                params.append(now_iso)
+                params.append(now_dt)
 
             if duration_sec is not None:
                 updates.append("duration_sec = ?")
@@ -2690,25 +2883,23 @@ class DatabaseManager:
                 updates.append("upload_attempts = ?")
                 params.append(upload_attempts)
                 updates.append("last_upload_attempt = ?")
-                params.append(now_iso)
+                params.append(now_dt)
 
             params.append(rec_id)
             sql = f"UPDATE vc_recordings SET {', '.join(updates)} WHERE id = ?"
-            self.cursor.execute(sql, params)
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            rc = await self._db_execute(sql, tuple(params))
+            return rc > 0
 
     async def get_vc_recording(self, rec_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve a specific recording session by ID."""
         async with self.lock:
-            self.cursor.execute(
+            r = await self._db_fetchone(
                 '''SELECT id, group_id, group_title, call_id, call_title, started_at, paused_at, resumed_at, stopped_at,
                           duration_sec, file_path, file_size_bytes, media_format, state, destination, telegram_message_id,
                           error_message, upload_attempts, last_upload_attempt, metadata_json
                    FROM vc_recordings WHERE id = ?''',
                 (rec_id,)
             )
-            r = self.cursor.fetchone()
             if not r:
                 return None
             return {
@@ -2725,7 +2916,7 @@ class DatabaseManager:
     async def get_active_vc_recording(self, group_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve the currently active or finalizing recording session for a group."""
         async with self.lock:
-            self.cursor.execute(
+            r = await self._db_fetchone(
                 '''SELECT id, group_id, group_title, call_id, call_title, started_at, paused_at, resumed_at, stopped_at,
                           duration_sec, file_path, file_size_bytes, media_format, state, destination, telegram_message_id,
                           error_message, upload_attempts, last_upload_attempt, metadata_json
@@ -2733,7 +2924,6 @@ class DatabaseManager:
                    ORDER BY started_at DESC LIMIT 1''',
                 (group_id,)
             )
-            r = self.cursor.fetchone()
             if not r:
                 return None
             return {
@@ -2760,8 +2950,7 @@ class DatabaseManager:
                 params.append(group_id)
             query += "ORDER BY started_at DESC LIMIT ?"
             params.append(limit)
-            self.cursor.execute(query, params)
-            rows = self.cursor.fetchall()
+            rows = await self._db_fetchall(query, tuple(params))
             return [{
                 "id": r[0], "group_id": r[1], "group_title": r[2], "call_id": r[3], "call_title": r[4],
                 "started_at": str(r[5]) if r[5] else None, "paused_at": str(r[6]) if r[6] else None,
@@ -2780,17 +2969,19 @@ class DatabaseManager:
             return
         async with self.lock:
             try:
-                for e in entities:
-                    self.cursor.execute(
-                        '''INSERT INTO extracted_entities 
-                        (group_id, group_title, message_id, sender_id, sender_name, entity_type, entity_value, context, timestamp)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                        (e.get("group_id", 0), e.get("group_title", ""), e.get("message_id", 0),
-                         e.get("sender_id", 0), e.get("sender_name", ""), e.get("entity_type", ""),
-                         e.get("entity_value", ""), e.get("context", "")[:250],
-                         datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-                    )
-                self.conn.commit()
+                now_dt = datetime.now()
+                tuples = [
+                    (e.get("group_id", 0), e.get("group_title", ""), e.get("message_id", 0),
+                     e.get("sender_id", 0), e.get("sender_name", ""), e.get("entity_type", ""),
+                     e.get("entity_value", ""), (e.get("context", "") or "")[:250], now_dt)
+                    for e in entities
+                ]
+                await self._db_executemany(
+                    '''INSERT INTO extracted_entities
+                    (group_id, group_title, message_id, sender_id, sender_name, entity_type, entity_value, context, timestamp)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    tuples
+                )
             except Exception as err:
                 logger.error(f"Error saving extracted entities: {err}")
 
@@ -2810,8 +3001,7 @@ class DatabaseManager:
             query += " ORDER BY id DESC LIMIT ?"
             params.append(limit)
 
-            self.cursor.execute(query, params)
-            rows = self.cursor.fetchall()
+            rows = await self._db_fetchall(query, tuple(params))
             items = [{
                 "id": r[0],
                 "group_id": r[1],
@@ -2825,7 +3015,6 @@ class DatabaseManager:
                 "timestamp": str(r[9])
             } for r in rows]
 
-            # Aggregate stats across database
             stats_query = "SELECT entity_type, COUNT(*) FROM extracted_entities"
             stats_params: List[Any] = []
             if variants:
@@ -2833,8 +3022,8 @@ class DatabaseManager:
                 stats_query += f" WHERE group_id IN ({placeholders})"
                 stats_params.extend(variants)
             stats_query += " GROUP BY entity_type"
-            self.cursor.execute(stats_query, stats_params)
-            stats = {r[0]: r[1] for r in self.cursor.fetchall()}
+            stat_rows = await self._db_fetchall(stats_query, tuple(stats_params))
+            stats = {r[0]: r[1] for r in stat_rows}
 
             return {
                 "items": items,
@@ -2851,41 +3040,43 @@ class DatabaseManager:
             return
         async with self.lock:
             try:
-                self.cursor.execute(
-                    '''INSERT INTO interaction_network 
+                await self._db_execute(
+                    '''INSERT INTO interaction_network
                     (group_id, source_user_id, source_name, target_user_id, target_name, interaction_type, message_id, timestamp)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
                     (group_id, source_user_id, source_name or f"User #{source_user_id}",
                      target_user_id, target_name or f"User #{target_user_id}",
-                     interaction_type, message_id, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+                     interaction_type, message_id, datetime.now())
                 )
-                self.conn.commit()
             except Exception as err:
                 logger.error(f"Error recording social interaction: {err}")
 
     async def batch_record_social_interactions(self, interactions: List[Tuple]):
-        """Batch persist interaction edges mapped during 100k message scan."""
+        """Batch persist interaction edges mapped during deep message scan."""
         if not interactions:
             return
         async with self.lock:
             try:
-                self.cursor.executemany(
-                    '''INSERT INTO interaction_network 
+                cleaned = [
+                    (r[0], r[1], r[2], r[3], r[4], r[5], r[6], self._to_naive_dt(r[7] if len(r) > 7 else None))
+                    for r in interactions
+                ]
+                await self._db_executemany(
+                    '''INSERT INTO interaction_network
                     (group_id, source_user_id, source_name, target_user_id, target_name, interaction_type, message_id, timestamp)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                    interactions
+                    cleaned
                 )
-                self.conn.commit()
             except Exception as err:
                 logger.error(f"Error batch recording social interactions: {err}")
 
     async def batch_update_user_cross_profiles(self, group_id: int, group_title: str, member_list: List[Dict[str, Any]]):
-        """Batch update user_cross_profiles for all members indexed in 100k scan."""
+        """Batch update user_cross_profiles for all members indexed in deep scan."""
         if not member_list:
             return
         async with self.lock:
             try:
-                now = datetime.now().isoformat()
+                now = datetime.now()
                 for m in member_list:
                     uid = m["user_id"]
                     fn = m.get("full_name", "") or "User"
@@ -2893,12 +3084,11 @@ class DatabaseManager:
                     msg_cnt = m.get("message_count", 0)
                     is_prem = int(bool(m.get("is_premium", False)))
                     is_ver = int(bool(m.get("is_verified", False)))
-                    
-                    self.cursor.execute(
+
+                    r = await self._db_fetchone(
                         '''SELECT name_history, username_history, spotted_groups, message_count FROM user_cross_profiles WHERE user_id = ?''',
                         (uid,)
                     )
-                    r = self.cursor.fetchone()
                     if r:
                         names = json.loads(r[0] or '[]')
                         usernames = json.loads(r[1] or '[]')
@@ -2910,38 +3100,45 @@ class DatabaseManager:
                             usernames.append(un)
                         if group_id and group_id not in groups:
                             groups.append(group_id)
-                        self.cursor.execute(
-                            '''UPDATE user_cross_profiles SET 
+                        await self._db_execute(
+                            '''UPDATE user_cross_profiles SET
                                 last_seen = ?, current_name = ?, current_username = ?,
                                 name_history = ?, username_history = ?, spotted_groups = ?,
                                 message_count = ?, is_premium = ?, is_verified = ?
                             WHERE user_id = ?''',
-                            (now, fn, un, json.dumps(names), json.dumps(usernames), json.dumps(groups), total_msg, is_prem, is_ver, uid)
+                            (now, fn, un, json.dumps(names), json.dumps(usernames), json.dumps(groups), total_msg, is_prem, is_ver, uid),
+                            commit=(self.backend == "postgres"),
                         )
                     else:
                         names = [fn] if fn else []
                         usernames = [un] if un else []
                         groups = [group_id] if group_id else []
-                        self.cursor.execute(
+                        await self._db_execute(
                             '''INSERT INTO user_cross_profiles
                             (user_id, first_seen, last_seen, current_name, current_username,
                              name_history, username_history, spotted_groups, message_count,
                              vc_participations, is_premium, is_verified, phone)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')''',
-                            (uid, now, now, fn, un, json.dumps(names), json.dumps(usernames), json.dumps(groups), msg_cnt, is_prem, is_ver)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')
+                            ON CONFLICT(user_id) DO UPDATE SET
+                                last_seen = excluded.last_seen,
+                                current_name = excluded.current_name,
+                                message_count = CASE WHEN excluded.message_count > user_cross_profiles.message_count THEN excluded.message_count ELSE user_cross_profiles.message_count END''',
+                            (uid, now, now, fn, un, json.dumps(names), json.dumps(usernames), json.dumps(groups), msg_cnt, is_prem, is_ver),
+                            commit=(self.backend == "postgres"),
                         )
-                self.conn.commit()
+                if self.backend == "sqlite" and self.conn is not None:
+                    self.conn.commit()
             except Exception as e:
                 logger.error(f"Error in batch_update_user_cross_profiles: {e}")
 
     async def get_social_graph(self, group_id: Optional[int] = None, limit: int = 150) -> Dict[str, Any]:
         async with self.lock:
             query = '''
-                SELECT source_user_id, source_name, target_user_id, target_name, COUNT(*) as weight
+                SELECT source_user_id, MAX(source_name), target_user_id, MAX(target_name), COUNT(*) as weight
                 FROM interaction_network
                 WHERE 1=1
             '''
-            params = []
+            params: List[Any] = []
             if group_id:
                 try:
                     raw_str = str(group_id).replace("-100", "").replace("-", "").strip()
@@ -2953,8 +3150,7 @@ class DatabaseManager:
             query += " GROUP BY source_user_id, target_user_id ORDER BY weight DESC LIMIT ?"
             params.append(limit)
 
-            self.cursor.execute(query, params)
-            rows = self.cursor.fetchall()
+            rows = await self._db_fetchall(query, tuple(params))
 
             nodes_dict = {}
             links = []
@@ -2991,11 +3187,11 @@ class DatabaseManager:
             if missing_uids:
                 try:
                     placeholders = ",".join("?" for _ in missing_uids)
-                    self.cursor.execute(
+                    enrich_rows = await self._db_fetchall(
                         f"SELECT user_id, current_name, current_username FROM user_cross_profiles WHERE user_id IN ({placeholders})",
-                        missing_uids
+                        tuple(missing_uids)
                     )
-                    for row in self.cursor.fetchall():
+                    for row in enrich_rows:
                         uid = row[0]
                         cname = re.sub(r'[\u200B-\u200D\uFEFF\u2060\u200E\u200F\u0000-\u001F\u007F-\u009F]', '', str(row[1] or '')).strip()
                         cuser = re.sub(r'[\u200B-\u200D\uFEFF\u2060\u200E\u200F\u0000-\u001F\u007F-\u009F]', '', str(row[2] or '')).strip().lstrip('@')
@@ -3021,15 +3217,15 @@ class DatabaseManager:
     # =========================================================================
     async def add_siphon_rule(self, rule_name: str, match_type: str, match_value: str, destination: str = "me") -> Dict[str, Any]:
         async with self.lock:
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            self.cursor.execute(
+            now_dt = datetime.now()
+            now = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            new_id = await self._db_insert_id(
                 '''INSERT INTO siphon_rules (rule_name, match_type, match_value, destination, is_active, siphoned_count, created_at)
                 VALUES (?, ?, ?, ?, 1, 0, ?)''',
-                (rule_name, match_type, match_value, destination, now)
+                (rule_name, match_type, match_value, destination, now_dt)
             )
-            self.conn.commit()
             return {
-                "id": self.cursor.lastrowid,
+                "id": new_id,
                 "rule_name": rule_name,
                 "match_type": match_type,
                 "match_value": match_value,
@@ -3041,7 +3237,7 @@ class DatabaseManager:
 
     async def get_siphon_rules(self) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute("SELECT id, rule_name, match_type, match_value, destination, is_active, siphoned_count, created_at FROM siphon_rules ORDER BY id DESC")
+            rows = await self._db_fetchall("SELECT id, rule_name, match_type, match_value, destination, is_active, siphoned_count, created_at FROM siphon_rules ORDER BY id DESC")
             return [{
                 "id": r[0],
                 "rule_name": r[1],
@@ -3051,38 +3247,36 @@ class DatabaseManager:
                 "is_active": bool(r[5]),
                 "siphoned_count": r[6],
                 "created_at": str(r[7])
-            } for r in self.cursor.fetchall()]
+            } for r in rows]
 
     async def delete_siphon_rule(self, rule_id: int) -> bool:
         async with self.lock:
-            self.cursor.execute("DELETE FROM siphon_rules WHERE id = ?", (rule_id,))
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            rc = await self._db_execute("DELETE FROM siphon_rules WHERE id = ?", (rule_id,))
+            return rc > 0
 
     async def toggle_siphon_rule(self, rule_id: int, is_active: bool) -> bool:
         async with self.lock:
-            self.cursor.execute("UPDATE siphon_rules SET is_active = ? WHERE id = ?", (1 if is_active else 0, rule_id))
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            rc = await self._db_execute("UPDATE siphon_rules SET is_active = ? WHERE id = ?", (1 if is_active else 0, rule_id))
+            return rc > 0
 
-    async def log_siphon_event(self, rule_id: int, rule_name: str, group_id: int, group_title: str, 
+    async def log_siphon_event(self, rule_id: int, rule_name: str, group_id: int, group_title: str,
                                sender_name: str, matched_text: str, destination: str = "me"):
         async with self.lock:
             try:
-                now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                self.cursor.execute(
+                now_dt = datetime.now()
+                await self._db_execute(
                     '''INSERT INTO siphon_logs (rule_id, rule_name, group_id, group_title, sender_name, matched_text, destination, timestamp)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (rule_id, rule_name, group_id, group_title, sender_name, matched_text[:300], destination, now)
+                    (rule_id, rule_name, group_id, group_title, sender_name, matched_text[:300], destination, now_dt),
+                    commit=False,
                 )
-                self.cursor.execute("UPDATE siphon_rules SET siphoned_count = siphoned_count + 1 WHERE id = ?", (rule_id,))
-                self.conn.commit()
+                await self._db_execute("UPDATE siphon_rules SET siphoned_count = siphoned_count + 1 WHERE id = ?", (rule_id,))
             except Exception as err:
                 logger.error(f"Error logging siphon event: {err}")
 
     async def get_siphon_logs(self, limit: int = 50) -> List[Dict[str, Any]]:
         async with self.lock:
-            self.cursor.execute("SELECT id, rule_id, rule_name, group_id, group_title, sender_name, matched_text, destination, timestamp FROM siphon_logs ORDER BY id DESC LIMIT ?", (limit,))
+            rows = await self._db_fetchall("SELECT id, rule_id, rule_name, group_id, group_title, sender_name, matched_text, destination, timestamp FROM siphon_logs ORDER BY id DESC LIMIT ?", (limit,))
             return [{
                 "id": r[0],
                 "rule_id": r[1],
@@ -3093,21 +3287,18 @@ class DatabaseManager:
                 "matched_text": r[6],
                 "destination": r[7],
                 "timestamp": str(r[8])
-            } for r in self.cursor.fetchall()]
+            } for r in rows]
 
-    # =========================================================================
-    #  GLOBAL FORENSIC FULL-TEXT SEARCH
-    # =========================================================================
     async def global_forensic_search(self, query: str, group_id: Optional[int] = None, limit: int = 100) -> List[Dict[str, Any]]:
         async with self.lock:
             sql = '''
-                SELECT id, group_id, group_title, message_id, user_id, full_name, username, 
+                SELECT id, group_id, group_title, message_id, user_id, full_name, username,
                        text, is_deleted, is_edited, original_text, date_sent, date_deleted, date_edited
                 FROM intercepted_messages
                 WHERE (text LIKE ? OR original_text LIKE ? OR full_name LIKE ? OR username LIKE ?)
             '''
             q_like = f"%{query}%"
-            params = [q_like, q_like, q_like, q_like]
+            params: List[Any] = [q_like, q_like, q_like, q_like]
             if group_id:
                 variants = self.get_group_id_variants(group_id)
                 placeholders = ", ".join(["?"] * len(variants))
@@ -3116,7 +3307,7 @@ class DatabaseManager:
             sql += " ORDER BY id DESC LIMIT ?"
             params.append(limit)
 
-            self.cursor.execute(sql, params)
+            rows = await self._db_fetchall(sql, tuple(params))
             return [{
                 "id": r[0],
                 "group_id": r[1],
@@ -3133,7 +3324,7 @@ class DatabaseManager:
                 "date_sent": str(r[11]),
                 "date_deleted": str(r[12]) if r[12] else "",
                 "date_edited": str(r[13]) if r[13] else ""
-            } for r in self.cursor.fetchall()]
+            } for r in rows]
 
     # =========================================================================
     #  MULTI-OPERATOR RBAC & CLEARANCE REGISTRY
@@ -3144,12 +3335,11 @@ class DatabaseManager:
         if not clean_user:
             return None
         async with self.lock:
-            self.cursor.execute(
+            r = await self._db_fetchone(
                 '''SELECT id, username, pin_hash, role, status, assigned_by, created_at, updated_at
                    FROM operator_clearances WHERE username = ?''',
                 (clean_user,)
             )
-            r = self.cursor.fetchone()
             if not r:
                 return None
             return {
@@ -3166,7 +3356,7 @@ class DatabaseManager:
     async def list_operator_clearances(self) -> List[Dict[str, Any]]:
         """List all registered operators with access levels and creation timestamps."""
         async with self.lock:
-            self.cursor.execute(
+            rows = await self._db_fetchall(
                 '''SELECT id, username, role, status, assigned_by, created_at, updated_at
                    FROM operator_clearances ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END, id ASC'''
             )
@@ -3178,16 +3368,16 @@ class DatabaseManager:
                 "assigned_by": r[4],
                 "created_at": str(r[5]),
                 "updated_at": str(r[6])
-            } for r in self.cursor.fetchall()]
+            } for r in rows]
 
     async def save_operator_clearance(self, username: str, pin_hash: str, role: str = 'operator', assigned_by: str = 'system') -> Dict[str, Any]:
         """Grant or update an operator clearance record."""
         clean_user = str(username or "").strip().lstrip('@').lower()
         async with self.lock:
-            self.cursor.execute(
+            await self._db_execute(
                 '''INSERT INTO operator_clearances (username, pin_hash, role, status, assigned_by, updated_at)
                    VALUES (?, ?, ?, 'active', ?, CURRENT_TIMESTAMP)
-                   ON CONFLICT(username) DO UPDATE SET 
+                   ON CONFLICT(username) DO UPDATE SET
                        pin_hash = excluded.pin_hash,
                        role = excluded.role,
                        status = 'active',
@@ -3195,7 +3385,6 @@ class DatabaseManager:
                        updated_at = CURRENT_TIMESTAMP''',
                 (clean_user, pin_hash, role, assigned_by)
             )
-            self.conn.commit()
             return {
                 "username": clean_user,
                 "role": role,
@@ -3210,14 +3399,13 @@ class DatabaseManager:
         if clean_user == Config.get_owner_username() or clean_user == "owner":
             return False
         async with self.lock:
-            self.cursor.execute(
-                '''UPDATE operator_clearances 
+            rc = await self._db_execute(
+                '''UPDATE operator_clearances
                    SET status = 'revoked', updated_at = CURRENT_TIMESTAMP
                    WHERE username = ? AND role != 'owner' ''',
                 (clean_user,)
             )
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            return rc > 0
 
     async def delete_operator_clearance(self, username: str) -> bool:
         """Permanently remove an operator clearance (cannot delete master owner)."""
@@ -3226,23 +3414,21 @@ class DatabaseManager:
         if clean_user == Config.get_owner_username() or clean_user == "owner":
             return False
         async with self.lock:
-            self.cursor.execute(
+            rc = await self._db_execute(
                 '''DELETE FROM operator_clearances WHERE username = ? AND role != 'owner' ''',
                 (clean_user,)
             )
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            return rc > 0
 
     async def record_security_event(self, event_type: str, username: str = "", client_ip: str = "", detail: str = "", severity: str = "INFO"):
         """Record a structured security event into the persistent audit trail."""
         async with self.lock:
             try:
-                self.cursor.execute(
+                await self._db_execute(
                     '''INSERT INTO security_audit_logs (event_type, username, client_ip, detail, severity, timestamp)
-                       VALUES (?, ?, ?, ?, ?, datetime('now'))''',
-                    (event_type, username or "", client_ip or "", detail or "", severity)
+                       VALUES (?, ?, ?, ?, ?, ?)''',
+                    (event_type, username or "", client_ip or "", detail or "", severity, datetime.now())
                 )
-                self.conn.commit()
             except Exception as e:
                 logger.debug(f"Failed to record security audit log: {e}")
 
@@ -3251,13 +3437,12 @@ class DatabaseManager:
         async with self.lock:
             try:
                 clamped_limit = max(1, min(int(limit), 500))
-                self.cursor.execute(
-                    '''SELECT id, event_type, username, client_ip, detail, severity, timestamp 
-                       FROM security_audit_logs 
+                rows = await self._db_fetchall(
+                    '''SELECT id, event_type, username, client_ip, detail, severity, timestamp
+                       FROM security_audit_logs
                        ORDER BY id DESC LIMIT ?''',
                     (clamped_limit,)
                 )
-                rows = self.cursor.fetchall()
                 return [
                     {
                         "id": r[0],
@@ -3266,7 +3451,7 @@ class DatabaseManager:
                         "client_ip": r[3],
                         "detail": r[4],
                         "severity": r[5],
-                        "timestamp": r[6]
+                        "timestamp": str(r[6])
                     }
                     for r in rows
                 ]
@@ -3274,15 +3459,12 @@ class DatabaseManager:
                 logger.error(f"Error fetching security audit logs: {e}")
                 return []
 
-    # ═══════════════════════════════════════════════════════
-    #   PERSISTENT WEB SESSIONS (CROSS-RESTART RECOVERY)
-    # ═══════════════════════════════════════════════════════
     async def create_web_session(self, token: str, username: str, role: str, expires: float, client_ip: str = "", user_agent: str = ""):
-        """Persist an authenticated operator/owner web session in SQLite."""
+        """Persist an authenticated operator/owner web session."""
         if not token:
             return
         async with self.lock:
-            self.cursor.execute(
+            await self._db_execute(
                 '''INSERT INTO web_sessions (token, username, role, expires, created_at, client_ip, user_agent)
                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)
                    ON CONFLICT(token) DO UPDATE SET
@@ -3293,21 +3475,18 @@ class DatabaseManager:
                        user_agent = excluded.user_agent''',
                 (token, username, role, float(expires), client_ip or "", user_agent or "")
             )
-            self.conn.commit()
 
     async def get_web_session(self, token: str) -> Optional[Dict[str, Any]]:
         """Retrieve an active web session if token exists and has not expired."""
         if not token:
             return None
-        import time
         now = time.time()
         async with self.lock:
-            self.cursor.execute(
+            r = await self._db_fetchone(
                 '''SELECT token, username, role, expires, created_at, client_ip, user_agent
                    FROM web_sessions WHERE token = ? AND expires >= ?''',
                 (token, now)
             )
-            r = self.cursor.fetchone()
             if not r:
                 return None
             return {
@@ -3325,9 +3504,8 @@ class DatabaseManager:
         if not token:
             return False
         async with self.lock:
-            self.cursor.execute('''DELETE FROM web_sessions WHERE token = ?''', (token,))
-            self.conn.commit()
-            return self.cursor.rowcount > 0
+            rc = await self._db_execute('''DELETE FROM web_sessions WHERE token = ?''', (token,))
+            return rc > 0
 
     async def delete_web_sessions_for_user(self, username: str) -> int:
         """Invalidate all web sessions for a user upon credential reset or revocation."""
@@ -3335,24 +3513,16 @@ class DatabaseManager:
         if not clean_user:
             return 0
         async with self.lock:
-            self.cursor.execute('''DELETE FROM web_sessions WHERE username = ?''', (clean_user,))
-            self.conn.commit()
-            return self.cursor.rowcount
+            return await self._db_execute('''DELETE FROM web_sessions WHERE username = ?''', (clean_user,))
 
     async def prune_expired_web_sessions(self) -> int:
-        """Purge all expired web sessions from SQLite."""
-        import time
+        """Purge all expired web sessions."""
         now = time.time()
         async with self.lock:
-            self.cursor.execute('''DELETE FROM web_sessions WHERE expires < ?''', (now,))
-            self.conn.commit()
-            return self.cursor.rowcount
+            return await self._db_execute('''DELETE FROM web_sessions WHERE expires < ?''', (now,))
 
-    # ═══════════════════════════════════════════════════════
-    #   100K DEEP SCAN REPUTATION & MEMBER INTELLIGENCE
-    # ═══════════════════════════════════════════════════════
     async def batch_upsert_member_reputation(self, group_id_or_members: Any, members: Optional[List[Dict[str, Any]]] = None):
-        """Batch upsert aggregated member reputation data from 100k deep message scan."""
+        """Batch upsert aggregated member reputation data from deep message scan."""
         if members is None and isinstance(group_id_or_members, list):
             members = group_id_or_members
             group_id = int(members[0].get("group_id", 0) if members else 0)
@@ -3365,8 +3535,10 @@ class DatabaseManager:
         async with self.lock:
             try:
                 records = []
-                now_str = datetime.now().isoformat()
+                now_dt = datetime.now()
                 for m in members:
+                    f_dt = self._to_naive_dt(m.get("first_seen") or now_dt)
+                    l_dt = self._to_naive_dt(m.get("last_seen") or now_dt)
                     records.append((
                         norm_gid,
                         m["user_id"],
@@ -3376,8 +3548,8 @@ class DatabaseManager:
                         m.get("media_count", 0),
                         m.get("reactions_received", 0),
                         m.get("replies_received", 0),
-                        str(m.get("first_seen") or now_str),
-                        str(m.get("last_seen") or now_str),
+                        f_dt,
+                        l_dt,
                         float(m.get("avg_message_len", 0.0)),
                         int(m.get("reputation_score", 50)),
                         m.get("reputation_tier", "NEUTRAL CITIZEN"),
@@ -3387,12 +3559,12 @@ class DatabaseManager:
                         int(bool(m.get("is_verified", False))),
                         int(bool(m.get("has_photo", True))),
                         int(bool(m.get("is_bot", False))),
-                        now_str,
+                        now_dt,
                         json.dumps(m.get("hourly_activity") or ([0] * 24)),
                         str(m.get("persona_archetype") or "ACTIVE CITIZEN // 市民"),
                         json.dumps(m.get("top_associates") or [])
                     ))
-                self.cursor.executemany(
+                await self._db_executemany(
                     '''INSERT INTO group_member_reputation
                     (group_id, user_id, username, full_name, message_count, media_count,
                      reactions_received, replies_received, first_seen, last_seen,
@@ -3407,8 +3579,8 @@ class DatabaseManager:
                         media_count = excluded.media_count,
                         reactions_received = excluded.reactions_received,
                         replies_received = excluded.replies_received,
-                        first_seen = MIN(group_member_reputation.first_seen, excluded.first_seen),
-                        last_seen = MAX(group_member_reputation.last_seen, excluded.last_seen),
+                        first_seen = CASE WHEN group_member_reputation.first_seen IS NULL OR excluded.first_seen < group_member_reputation.first_seen THEN excluded.first_seen ELSE group_member_reputation.first_seen END,
+                        last_seen = CASE WHEN group_member_reputation.last_seen IS NULL OR excluded.last_seen > group_member_reputation.last_seen THEN excluded.last_seen ELSE group_member_reputation.last_seen END,
                         avg_message_len = excluded.avg_message_len,
                         reputation_score = excluded.reputation_score,
                         reputation_tier = excluded.reputation_tier,
@@ -3424,29 +3596,27 @@ class DatabaseManager:
                         top_associates = excluded.top_associates''',
                     records
                 )
-                self.conn.commit()
             except Exception as e:
                 logger.error(f"Failed to batch upsert member reputation: {e}")
 
     async def get_group_member_reputation(self, group_id: int, user_id: int) -> Optional[Dict[str, Any]]:
-        """Retrieve accurate 100k-history reputation record for a specific member."""
+        """Retrieve accurate history reputation record for a specific member."""
         async with self.lock:
             try:
                 variants = self.get_group_id_variants(group_id)
                 gid_placeholders = ",".join("?" for _ in variants)
                 params = list(variants) + [user_id]
-                self.cursor.execute(
+                r = await self._db_fetchone(
                     f'''SELECT group_id, user_id, username, full_name, message_count, media_count,
                                reactions_received, replies_received, first_seen, last_seen,
                                avg_message_len, reputation_score, reputation_tier, reputation_color,
                                risk_flags, is_premium, is_verified, has_photo, is_bot, last_updated,
                                hourly_activity, persona_archetype, top_associates
-                        FROM group_member_reputation 
+                        FROM group_member_reputation
                         WHERE group_id IN ({gid_placeholders}) AND user_id = ?
                         ORDER BY message_count DESC LIMIT 1''',
-                    params
+                    tuple(params)
                 )
-                r = self.cursor.fetchone()
                 if not r:
                     return None
                 return {
@@ -3491,7 +3661,7 @@ class DatabaseManager:
                 gid_placeholders = ",".join("?" for _ in variants)
                 uid_placeholders = ",".join("?" for _ in clean_ids)
                 params = list(variants) + clean_ids
-                self.cursor.execute(
+                rows = await self._db_fetchall(
                     f'''SELECT user_id, username, full_name, message_count, media_count,
                                reactions_received, replies_received, first_seen, last_seen,
                                reputation_score, reputation_tier, reputation_color,
@@ -3499,9 +3669,8 @@ class DatabaseManager:
                         FROM group_member_reputation
                         WHERE group_id IN ({gid_placeholders}) AND user_id IN ({uid_placeholders})
                         ORDER BY message_count DESC''',
-                    params
+                    tuple(params)
                 )
-                rows = self.cursor.fetchall()
                 res = {}
                 for r in rows:
                     uid = r[0]
@@ -3570,7 +3739,7 @@ class DatabaseManager:
                 where_sql = " AND ".join(where_clauses)
                 params.extend([clamped_limit, clamped_offset])
 
-                self.cursor.execute(
+                rows = await self._db_fetchall(
                     f'''SELECT user_id, username, full_name, message_count, media_count,
                                reactions_received, replies_received, first_seen, last_seen,
                                avg_message_len, reputation_score, reputation_tier, reputation_color,
@@ -3580,9 +3749,8 @@ class DatabaseManager:
                         WHERE {where_sql}
                         ORDER BY {order_clause}
                         LIMIT ? OFFSET ?''',
-                    params
+                    tuple(params)
                 )
-                rows = self.cursor.fetchall()
                 return [
                     {
                         "user_id": r[0],
@@ -3619,30 +3787,28 @@ class DatabaseManager:
             try:
                 variants = self.get_group_id_variants(group_id)
                 gid_placeholders = ",".join("?" for _ in variants)
-                self.cursor.execute(
+                row_agg = await self._db_fetchone(
                     f'''SELECT COUNT(*), COALESCE(SUM(message_count), 0),
                               COALESCE(AVG(reputation_score), 50),
                               COALESCE(SUM(reactions_received), 0)
                        FROM group_member_reputation WHERE group_id IN ({gid_placeholders})''',
-                    variants
+                    tuple(variants)
                 )
-                tot_members, tot_msgs, avg_score, tot_reactions = self.cursor.fetchone() or (0, 0, 50, 0)
+                tot_members, tot_msgs, avg_score, tot_reactions = row_agg or (0, 0, 50, 0)
 
-                # Tier counts
-                self.cursor.execute(
+                tier_rows = await self._db_fetchall(
                     f'''SELECT reputation_tier, COUNT(*)
                        FROM group_member_reputation WHERE group_id IN ({gid_placeholders})
                        GROUP BY reputation_tier''',
-                    variants
+                    tuple(variants)
                 )
-                tiers = {r[0]: r[1] for r in self.cursor.fetchall()}
+                tiers = {r[0]: r[1] for r in tier_rows}
 
-                # Top 5 chatters
-                self.cursor.execute(
+                top_rows = await self._db_fetchall(
                     f'''SELECT user_id, full_name, username, message_count, reputation_score, reputation_tier, reputation_color
                        FROM group_member_reputation WHERE group_id IN ({gid_placeholders})
                        ORDER BY message_count DESC LIMIT 5''',
-                    variants
+                    tuple(variants)
                 )
                 top_chatters = [
                     {
@@ -3654,7 +3820,7 @@ class DatabaseManager:
                         "reputation_tier": r[5],
                         "reputation_color": r[6]
                     }
-                    for r in self.cursor.fetchall()
+                    for r in top_rows
                 ]
 
                 norm_gid = self.normalize_gid(group_id)
@@ -3674,6 +3840,30 @@ class DatabaseManager:
     # ═══════════════════════════════════════════════════════
     #   SCAN JOBS LIFECYCLE MANAGEMENT (AUDIT & RECOVERY)
     # ═══════════════════════════════════════════════════════
+    _SCAN_JOB_SELECT_COLS = """
+        job_id, job_type, target_id, target_title, requested_limit,
+        batch_size, speed_mode, processed_count, total_available,
+        percent, speed, eta_seconds, unique_members, status,
+        started_at, completed_at, heartbeat_at, error_info,
+        cancellation_status, created_at, updated_at,
+        COALESCE(phase, status) AS phase,
+        COALESCE(cursor_offset_id, 0) AS cursor_offset_id,
+        COALESCE(min_msg_id, 0) AS min_msg_id,
+        COALESCE(max_msg_id, 0) AS max_msg_id,
+        COALESCE(last_committed_batch, 0) AS last_committed_batch,
+        COALESCE(retrieved_count, 0) AS retrieved_count,
+        COALESCE(persisted_count, 0) AS persisted_count,
+        COALESCE(analysed_count, 0) AS analysed_count,
+        COALESCE(pending_analysis_count, 0) AS pending_analysis_count,
+        COALESCE(failed_count, 0) AS failed_count,
+        COALESCE(skipped_count, 0) AS skipped_count,
+        COALESCE(retry_count, 0) AS retry_count,
+        last_checkpoint_at,
+        COALESCE(analysis_cursor_id, 0) AS analysis_cursor_id,
+        COALESCE(target_known, 0) AS target_known,
+        COALESCE(recovery_info, '{}') AS recovery_info
+    """
+
     async def create_scan_job(
         self,
         job_id: str,
@@ -3682,17 +3872,24 @@ class DatabaseManager:
         target_title: str,
         requested_limit: int,
         batch_size: int = 500,
-        speed_mode: str = "turbo"
+        speed_mode: str = "turbo",
+        cursor_offset_id: int = 0,
+        phase: str = "VALIDATING",
+        status: str = "VALIDATING",
+        recovery_info: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         norm_gid = self.normalize_gid(target_id)
-        now_iso = datetime.now().isoformat()
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+        now_iso = now_dt.isoformat()
+        rec_obj = recovery_info if isinstance(recovery_info, dict) else {}
+        rec_json = json.dumps(rec_obj)
         job_record = {
             "job_id": job_id,
             "job_type": job_type,
             "target_id": norm_gid,
             "target_title": target_title,
-            "requested_limit": requested_limit,
-            "batch_size": batch_size,
+            "requested_limit": int(requested_limit),
+            "batch_size": int(batch_size),
             "speed_mode": speed_mode,
             "processed_count": 0,
             "total_available": 0,
@@ -3700,33 +3897,66 @@ class DatabaseManager:
             "speed": 0.0,
             "eta_seconds": 0,
             "unique_members": 0,
-            "status": "VALIDATING",
+            "status": status,
+            "phase": phase or status,
+            "cursor_offset_id": int(cursor_offset_id or 0),
+            "min_msg_id": 0,
+            "max_msg_id": 0,
+            "last_committed_batch": 0,
+            "retrieved_count": 0,
+            "persisted_count": 0,
+            "analysed_count": 0,
+            "pending_analysis_count": 0,
+            "failed_count": 0,
+            "skipped_count": 0,
+            "retry_count": 0,
+            "last_checkpoint_at": None,
+            "analysis_cursor_id": 0,
+            "target_known": False,
+            "recovery_info": rec_obj,
             "started_at": now_iso,
             "completed_at": None,
             "heartbeat_at": now_iso,
             "error_info": None,
             "cancellation_status": None,
             "created_at": now_iso,
-            "updated_at": now_iso
+            "updated_at": now_iso,
         }
         async with self.lock:
             try:
-                self.cursor.execute('''
-                    INSERT OR REPLACE INTO scan_jobs (
+                await self._db_execute(
+                    '''INSERT INTO scan_jobs (
                         job_id, job_type, target_id, target_title, requested_limit,
                         batch_size, speed_mode, processed_count, total_available,
                         percent, speed, eta_seconds, unique_members, status,
                         started_at, completed_at, heartbeat_at, error_info,
-                        cancellation_status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    job_id, job_type, norm_gid, target_title, requested_limit,
-                    batch_size, speed_mode, 0, 0,
-                    0.0, 0.0, 0, 0, "VALIDATING",
-                    now_iso, None, now_iso, None,
-                    None, now_iso, now_iso
-                ))
-                self.conn.commit()
+                        cancellation_status, created_at, updated_at,
+                        phase, cursor_offset_id, min_msg_id, max_msg_id,
+                        last_committed_batch, retrieved_count, persisted_count,
+                        analysed_count, pending_analysis_count, failed_count,
+                        skipped_count, retry_count, last_checkpoint_at,
+                        analysis_cursor_id, target_known, recovery_info
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0.0, 0.0, 0, 0, ?, ?, NULL, ?, NULL, NULL, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 0, 0, ?)
+                    ON CONFLICT(job_id) DO UPDATE SET
+                        job_type = excluded.job_type,
+                        target_id = excluded.target_id,
+                        target_title = excluded.target_title,
+                        requested_limit = excluded.requested_limit,
+                        batch_size = excluded.batch_size,
+                        speed_mode = excluded.speed_mode,
+                        status = excluded.status,
+                        phase = excluded.phase,
+                        cursor_offset_id = excluded.cursor_offset_id,
+                        heartbeat_at = excluded.heartbeat_at,
+                        updated_at = excluded.updated_at,
+                        recovery_info = excluded.recovery_info''',
+                    (
+                        job_id, job_type, norm_gid, target_title, int(requested_limit),
+                        int(batch_size), speed_mode, status,
+                        now_iso, now_iso, now_iso, now_iso,
+                        phase or status, int(cursor_offset_id or 0), rec_json
+                    ),
+                )
                 return job_record
             except Exception as e:
                 logger.error(f"Error creating scan job {job_id}: {e}")
@@ -3743,18 +3973,39 @@ class DatabaseManager:
         eta_seconds: Optional[int] = None,
         unique_members: Optional[int] = None,
         error_info: Optional[str] = None,
-        cancellation_status: Optional[str] = None
+        cancellation_status: Optional[str] = None,
+        phase: Optional[str] = None,
+        cursor_offset_id: Optional[int] = None,
+        min_msg_id: Optional[int] = None,
+        max_msg_id: Optional[int] = None,
+        last_committed_batch: Optional[int] = None,
+        retrieved_count: Optional[int] = None,
+        persisted_count: Optional[int] = None,
+        analysed_count: Optional[int] = None,
+        pending_analysis_count: Optional[int] = None,
+        failed_count: Optional[int] = None,
+        skipped_count: Optional[int] = None,
+        retry_count: Optional[int] = None,
+        last_checkpoint_at: Optional[str] = None,
+        analysis_cursor_id: Optional[int] = None,
+        target_known: Optional[bool] = None,
+        recovery_info: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        now_iso = datetime.now().isoformat()
+        now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         fields = ["updated_at = ?", "heartbeat_at = ?"]
-        params = [now_iso, now_iso]
+        params: List[Any] = [now_iso, now_iso]
 
         if status is not None:
             fields.append("status = ?")
             params.append(status)
-            if status in ("COMPLETED", "FAILED", "CANCELLED"):
+            if status in ("COMPLETED", "PARTIALLY_COMPLETED", "FAILED", "CANCELLED"):
                 fields.append("completed_at = ?")
                 params.append(now_iso)
+            elif status in ("VALIDATING", "QUEUED", "CONNECTING", "PROCESSING", "RETRIEVING", "ANALYSING", "VERIFYING", "RETRYING"):
+                fields.append("completed_at = NULL")
+        if phase is not None:
+            fields.append("phase = ?")
+            params.append(str(phase))
         if processed_count is not None:
             fields.append("processed_count = ?")
             params.append(int(processed_count))
@@ -3779,14 +4030,58 @@ class DatabaseManager:
         if cancellation_status is not None:
             fields.append("cancellation_status = ?")
             params.append(str(cancellation_status))
+        if cursor_offset_id is not None:
+            fields.append("cursor_offset_id = ?")
+            params.append(int(cursor_offset_id))
+        if min_msg_id is not None:
+            fields.append("min_msg_id = ?")
+            params.append(int(min_msg_id))
+        if max_msg_id is not None:
+            fields.append("max_msg_id = ?")
+            params.append(int(max_msg_id))
+        if last_committed_batch is not None:
+            fields.append("last_committed_batch = ?")
+            params.append(int(last_committed_batch))
+        if retrieved_count is not None:
+            fields.append("retrieved_count = ?")
+            params.append(int(retrieved_count))
+        if persisted_count is not None:
+            fields.append("persisted_count = ?")
+            params.append(int(persisted_count))
+        if analysed_count is not None:
+            fields.append("analysed_count = ?")
+            params.append(int(analysed_count))
+        if pending_analysis_count is not None:
+            fields.append("pending_analysis_count = ?")
+            params.append(int(pending_analysis_count))
+        if failed_count is not None:
+            fields.append("failed_count = ?")
+            params.append(int(failed_count))
+        if skipped_count is not None:
+            fields.append("skipped_count = ?")
+            params.append(int(skipped_count))
+        if retry_count is not None:
+            fields.append("retry_count = ?")
+            params.append(int(retry_count))
+        if last_checkpoint_at is not None:
+            fields.append("last_checkpoint_at = ?")
+            params.append(last_checkpoint_at)
+        if analysis_cursor_id is not None:
+            fields.append("analysis_cursor_id = ?")
+            params.append(int(analysis_cursor_id))
+        if target_known is not None:
+            fields.append("target_known = ?")
+            params.append(1 if target_known else 0)
+        if recovery_info is not None:
+            fields.append("recovery_info = ?")
+            params.append(json.dumps(recovery_info) if isinstance(recovery_info, dict) else str(recovery_info))
 
         params.append(job_id)
         sql = f"UPDATE scan_jobs SET {', '.join(fields)} WHERE job_id = ?"
 
         async with self.lock:
             try:
-                self.cursor.execute(sql, params)
-                self.conn.commit()
+                await self._db_execute(sql, tuple(params))
                 return True
             except Exception as e:
                 logger.error(f"Error updating scan job {job_id}: {e}")
@@ -3795,18 +4090,11 @@ class DatabaseManager:
     async def get_scan_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         async with self.lock:
             try:
-                self.cursor.execute('''
-                    SELECT job_id, job_type, target_id, target_title, requested_limit,
-                           batch_size, speed_mode, processed_count, total_available,
-                           percent, speed, eta_seconds, unique_members, status,
-                           started_at, completed_at, heartbeat_at, error_info,
-                           cancellation_status, created_at, updated_at
-                    FROM scan_jobs WHERE job_id = ?
-                ''', (job_id,))
-                row = self.cursor.fetchone()
-                if not row:
-                    return None
-                return self._row_to_scan_job(row)
+                row = await self._db_fetchone(
+                    f"SELECT {self._SCAN_JOB_SELECT_COLS} FROM scan_jobs WHERE job_id = ?",
+                    (job_id,),
+                )
+                return self._row_to_scan_job(row) if row else None
             except Exception as e:
                 logger.error(f"Error getting scan job {job_id}: {e}")
                 return None
@@ -3816,20 +4104,16 @@ class DatabaseManager:
         abs_gid = abs(int(target_id)) if str(target_id).lstrip("-").isdigit() else norm_gid
         async with self.lock:
             try:
-                self.cursor.execute('''
-                    SELECT job_id, job_type, target_id, target_title, requested_limit,
-                           batch_size, speed_mode, processed_count, total_available,
-                           percent, speed, eta_seconds, unique_members, status,
-                           started_at, completed_at, heartbeat_at, error_info,
-                           cancellation_status, created_at, updated_at
+                row = await self._db_fetchone(
+                    f'''SELECT {self._SCAN_JOB_SELECT_COLS}
                     FROM scan_jobs
-                    WHERE target_id IN (?, ?) AND status IN ('VALIDATING', 'QUEUED', 'CONNECTING', 'PROCESSING')
-                    ORDER BY updated_at DESC LIMIT 1
-                ''', (norm_gid, abs_gid))
-                row = self.cursor.fetchone()
-                if not row:
-                    return None
-                return self._row_to_scan_job(row)
+                    WHERE target_id IN (?, ?)
+                      AND status IN ('VALIDATING', 'QUEUED', 'CONNECTING', 'PROCESSING',
+                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')
+                    ORDER BY updated_at DESC LIMIT 1''',
+                    (norm_gid, abs_gid),
+                )
+                return self._row_to_scan_job(row) if row else None
             except Exception as e:
                 logger.error(f"Error getting active scan job for target {target_id}: {e}")
                 return None
@@ -3839,45 +4123,94 @@ class DatabaseManager:
         abs_gid = abs(int(target_id)) if str(target_id).lstrip("-").isdigit() else norm_gid
         async with self.lock:
             try:
-                self.cursor.execute('''
-                    SELECT job_id, job_type, target_id, target_title, requested_limit,
-                           batch_size, speed_mode, processed_count, total_available,
-                           percent, speed, eta_seconds, unique_members, status,
-                           started_at, completed_at, heartbeat_at, error_info,
-                           cancellation_status, created_at, updated_at
+                row = await self._db_fetchone(
+                    f'''SELECT {self._SCAN_JOB_SELECT_COLS}
                     FROM scan_jobs
                     WHERE target_id IN (?, ?)
-                    ORDER BY updated_at DESC LIMIT 1
-                ''', (norm_gid, abs_gid))
-                row = self.cursor.fetchone()
-                if not row:
-                    return None
-                return self._row_to_scan_job(row)
+                    ORDER BY updated_at DESC LIMIT 1''',
+                    (norm_gid, abs_gid),
+                )
+                return self._row_to_scan_job(row) if row else None
             except Exception as e:
                 logger.error(f"Error getting latest scan job for target {target_id}: {e}")
                 return None
+
+    async def get_resumable_scan_job_for_target(self, target_id: int) -> Optional[Dict[str, Any]]:
+        norm_gid = self.normalize_gid(target_id)
+        abs_gid = abs(int(target_id)) if str(target_id).lstrip("-").isdigit() else norm_gid
+        async with self.lock:
+            try:
+                row = await self._db_fetchone(
+                    f'''SELECT {self._SCAN_JOB_SELECT_COLS}
+                    FROM scan_jobs
+                    WHERE target_id IN (?, ?)
+                      AND status IN ('PAUSED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED')
+                      AND (COALESCE(cursor_offset_id, 0) > 0 OR COALESCE(persisted_count, 0) > 0)
+                    ORDER BY updated_at DESC LIMIT 1''',
+                    (norm_gid, abs_gid),
+                )
+                return self._row_to_scan_job(row) if row else None
+            except Exception as e:
+                logger.error(f"Error getting resumable scan job for target {target_id}: {e}")
+                return None
+
+    async def list_scan_jobs(self, target_id: Optional[int] = None, limit: int = 20) -> List[Dict[str, Any]]:
+        clamped_limit = max(1, min(int(limit), 100))
+        async with self.lock:
+            try:
+                if target_id is not None:
+                    norm_gid = self.normalize_gid(target_id)
+                    abs_gid = abs(int(target_id)) if str(target_id).lstrip("-").isdigit() else norm_gid
+                    rows = await self._db_fetchall(
+                        f'''SELECT {self._SCAN_JOB_SELECT_COLS}
+                        FROM scan_jobs
+                        WHERE target_id IN (?, ?)
+                        ORDER BY updated_at DESC LIMIT ?''',
+                        (norm_gid, abs_gid, clamped_limit),
+                    )
+                else:
+                    rows = await self._db_fetchall(
+                        f'''SELECT {self._SCAN_JOB_SELECT_COLS}
+                        FROM scan_jobs
+                        ORDER BY updated_at DESC LIMIT ?''',
+                        (clamped_limit,),
+                    )
+                return [self._row_to_scan_job(r) for r in rows]
+            except Exception as e:
+                logger.error(f"Error listing scan jobs: {e}")
+                return []
+
+    async def pause_scan_job(self, job_id: str, reason: str = "User paused scan") -> bool:
+        return await self.update_scan_job_progress(
+            job_id,
+            status="PAUSED",
+            phase="PAUSED",
+            cancellation_status=reason,
+        )
 
     async def cancel_scan_job(self, job_id: str, reason: str = "User aborted scan") -> bool:
         return await self.update_scan_job_progress(
             job_id,
             status="CANCELLED",
-            cancellation_status=reason
+            phase="CANCELLED",
+            cancellation_status=reason,
         )
 
     async def recover_stalled_scan_jobs(self) -> int:
-        now_iso = datetime.now().isoformat()
+        now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
-                    UPDATE scan_jobs
+                recovered = await self._db_execute(
+                    '''UPDATE scan_jobs
                     SET status = 'FAILED',
-                        error_info = 'Server restarted during processing',
+                        phase = 'FAILED',
+                        error_info = 'Server restarted during processing (Resume available from cursor)',
                         completed_at = ?,
                         updated_at = ?
-                    WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED')
-                ''', (now_iso, now_iso))
-                recovered = self.cursor.rowcount
-                self.conn.commit()
+                    WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED',
+                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')''',
+                    (now_iso, now_iso),
+                )
                 if recovered > 0:
                     logger.info(f"Auto-recovered {recovered} stalled scan jobs into FAILED state.")
                 return recovered
@@ -3885,7 +4218,88 @@ class DatabaseManager:
                 logger.error(f"Error recovering stalled scan jobs: {e}")
                 return 0
 
+    async def recover_stalled_jobs_on_startup(self) -> int:
+        """Dual-backend startup recovery for interrupted jobs across all background tables."""
+        now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        total_recovered = 0
+        async with self.lock:
+            try:
+                total_recovered += await self._db_execute(
+                    '''UPDATE scan_jobs
+                    SET status = 'FAILED',
+                        phase = 'FAILED',
+                        error_info = 'Server restarted during processing (Resume available from cursor)',
+                        completed_at = ?,
+                        updated_at = ?
+                    WHERE status IN ('CONNECTING', 'PROCESSING', 'VALIDATING', 'QUEUED',
+                                     'STARTING', 'RUNNING', 'RETRIEVING', 'ANALYSING', 'VERIFYING', 'RETRYING', 'STOPPING')''',
+                    (now_iso, now_iso),
+                )
+                await self._db_execute(
+                    '''UPDATE recon_schedule_executions
+                    SET final_status = 'FAILED',
+                        error_details = 'Server restarted during scheduled scan processing',
+                        completion_time = ?
+                    WHERE final_status IN ('STARTING', 'RUNNING', 'SCHEDULED')''',
+                    (now_iso,),
+                )
+                await self._db_execute(
+                    '''UPDATE recon_schedules
+                    SET last_run_status = 'FAILED',
+                        updated_at = ?
+                    WHERE last_run_status IN ('STARTING', 'RUNNING')''',
+                    (now_iso,),
+                )
+                await self._db_execute(
+                    '''UPDATE siphon_collection_jobs
+                    SET status = 'stopped',
+                        updated_at = ?
+                    WHERE status = 'running' ''',
+                    (now_iso,),
+                )
+                await self._db_execute(
+                    '''UPDATE multi_group_dispatch_jobs
+                    SET status = 'stopped'
+                    WHERE status = 'running' ''',
+                )
+            except Exception as e:
+                logger.warning(f"recover_stalled_jobs_on_startup note: {e}")
+        return total_recovered
+
+    async def sync_owner_clearances(self):
+        """Synchronize master owner clearances asynchronously for dual backends."""
+        try:
+            owner_user = Config.get_owner_username()
+            owner_hash = Config.get_owner_pin()
+            if not owner_hash:
+                return
+            owner_aliases = set(filter(None, [owner_user, "owner", "archfiend", "archfiend000"]))
+            now_dt = self._to_naive_dt(datetime.now(timezone.utc))
+            async with self.lock:
+                for u in owner_aliases:
+                    await self._db_execute(
+                        '''INSERT INTO operator_clearances (username, pin_hash, role, status, assigned_by, updated_at)
+                           VALUES (?, ?, 'owner', 'active', 'system', ?)
+                           ON CONFLICT(username) DO UPDATE SET
+                               pin_hash = excluded.pin_hash,
+                               role = 'owner',
+                               status = 'active',
+                               updated_at = excluded.updated_at''',
+                        (u, owner_hash, now_dt),
+                    )
+        except Exception as e:
+            logger.warning(f"sync_owner_clearances note: {e}")
+
     def _row_to_scan_job(self, row: Tuple) -> Dict[str, Any]:
+        rec_raw = row[36] if len(row) > 36 else "{}"
+        if isinstance(rec_raw, dict):
+            rec_obj = rec_raw
+        else:
+            try:
+                parsed = json.loads(rec_raw or "{}")
+                rec_obj = parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                rec_obj = {}
         return {
             "job_id": row[0],
             "job_type": row[1],
@@ -3901,14 +4315,368 @@ class DatabaseManager:
             "eta_seconds": row[11],
             "unique_members": row[12],
             "status": row[13],
-            "started_at": row[14],
-            "completed_at": row[15],
-            "heartbeat_at": row[16],
+            "started_at": str(row[14]) if row[14] else None,
+            "completed_at": str(row[15]) if row[15] else None,
+            "heartbeat_at": str(row[16]) if row[16] else None,
             "error_info": row[17],
             "cancellation_status": row[18],
-            "created_at": row[19],
-            "updated_at": row[20]
+            "created_at": str(row[19]) if row[19] else None,
+            "updated_at": str(row[20]) if row[20] else None,
+            "phase": (row[21] if len(row) > 21 and row[21] else row[13]),
+            "cursor_offset_id": int(row[22] or 0) if len(row) > 22 else 0,
+            "min_msg_id": int(row[23] or 0) if len(row) > 23 else 0,
+            "max_msg_id": int(row[24] or 0) if len(row) > 24 else 0,
+            "last_committed_batch": int(row[25] or 0) if len(row) > 25 else 0,
+            "retrieved_count": int(row[26] or 0) if len(row) > 26 else 0,
+            "persisted_count": int(row[27] or 0) if len(row) > 27 else 0,
+            "analysed_count": int(row[28] or 0) if len(row) > 28 else 0,
+            "pending_analysis_count": int(row[29] or 0) if len(row) > 29 else 0,
+            "failed_count": int(row[30] or 0) if len(row) > 30 else 0,
+            "skipped_count": int(row[31] or 0) if len(row) > 31 else 0,
+            "retry_count": int(row[32] or 0) if len(row) > 32 else 0,
+            "last_checkpoint_at": str(row[33]) if len(row) > 33 and row[33] else None,
+            "analysis_cursor_id": int(row[34] or 0) if len(row) > 34 else 0,
+            "target_known": bool(row[35]) if len(row) > 35 else False,
+            "recovery_info": rec_obj,
         }
+
+    # ═══════════════════════════════════════════════════════
+    #   HISTORICAL GROUP CURSORS & FAILURE RECOVERY (10M PIPELINE)
+    # ═══════════════════════════════════════════════════════
+    async def upsert_historical_group_cursor(
+        self,
+        group_id: int,
+        group_title: str = "",
+        cursor_offset_id: Optional[int] = None,
+        highest_msg_id: Optional[int] = None,
+        lowest_msg_id: Optional[int] = None,
+        total_available: Optional[int] = None,
+        retrieved_delta: int = 0,
+        persisted_delta: int = 0,
+        analysed_delta: int = 0,
+        failed_delta: int = 0,
+        skipped_delta: int = 0,
+        scan_status: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        norm_gid = self.normalize_gid(group_id)
+        now_dt = self._to_naive_dt(datetime.now(timezone.utc))
+        async with self.lock:
+            try:
+                existing = await self._db_fetchone(
+                    '''SELECT group_title, cursor_offset_id, highest_msg_id, lowest_msg_id,
+                              total_available, retrieved_count, persisted_count,
+                              analysed_count, failed_count, skipped_count, scan_status
+                       FROM historical_group_cursors WHERE group_id = ?''',
+                    (norm_gid,),
+                )
+                if existing:
+                    new_title = group_title or existing[0] or ""
+                    new_cursor = int(cursor_offset_id) if cursor_offset_id is not None else int(existing[1] or 0)
+                    prev_hi = int(existing[2] or 0)
+                    new_hi = max(prev_hi, int(highest_msg_id or 0))
+                    prev_lo = int(existing[3] or 0)
+                    cand_lo = int(lowest_msg_id or 0)
+                    if cand_lo > 0 and prev_lo > 0:
+                        new_lo = min(prev_lo, cand_lo)
+                    else:
+                        new_lo = cand_lo or prev_lo
+                    new_tot = max(int(existing[4] or 0), int(total_available or 0))
+                    new_ret = int(existing[5] or 0) + max(0, int(retrieved_delta))
+                    new_per = int(existing[6] or 0) + max(0, int(persisted_delta))
+                    new_ana = int(existing[7] or 0) + max(0, int(analysed_delta))
+                    new_fail = int(existing[8] or 0) + max(0, int(failed_delta))
+                    new_skip = int(existing[9] or 0) + max(0, int(skipped_delta))
+                    new_status = scan_status or existing[10] or "IDLE"
+                    await self._db_execute(
+                        '''UPDATE historical_group_cursors
+                           SET group_title = ?, cursor_offset_id = ?, highest_msg_id = ?,
+                               lowest_msg_id = ?, total_available = ?, retrieved_count = ?,
+                               persisted_count = ?, analysed_count = ?, failed_count = ?,
+                               skipped_count = ?, last_successful_at = ?, scan_status = ?, updated_at = ?
+                           WHERE group_id = ?''',
+                        (
+                            new_title, new_cursor, new_hi, new_lo, new_tot,
+                            new_ret, new_per, new_ana, new_fail, new_skip,
+                            now_dt, new_status, now_dt, norm_gid,
+                        ),
+                    )
+                else:
+                    new_title = group_title or ""
+                    new_cursor = int(cursor_offset_id or 0)
+                    new_hi = int(highest_msg_id or 0)
+                    new_lo = int(lowest_msg_id or 0)
+                    new_tot = int(total_available or 0)
+                    new_ret = max(0, int(retrieved_delta))
+                    new_per = max(0, int(persisted_delta))
+                    new_ana = max(0, int(analysed_delta))
+                    new_fail = max(0, int(failed_delta))
+                    new_skip = max(0, int(skipped_delta))
+                    new_status = scan_status or "IDLE"
+                    await self._db_execute(
+                        '''INSERT INTO historical_group_cursors (
+                               group_id, group_title, cursor_offset_id, highest_msg_id, lowest_msg_id,
+                               total_available, retrieved_count, persisted_count, analysed_count,
+                               failed_count, skipped_count, last_successful_at, scan_status, updated_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                        (
+                            norm_gid, new_title, new_cursor, new_hi, new_lo, new_tot,
+                            new_ret, new_per, new_ana, new_fail, new_skip,
+                            now_dt, new_status, now_dt,
+                        ),
+                    )
+                return {
+                    "group_id": norm_gid,
+                    "group_title": new_title,
+                    "cursor_offset_id": new_cursor,
+                    "highest_msg_id": new_hi,
+                    "lowest_msg_id": new_lo,
+                    "total_available": new_tot,
+                    "retrieved_count": new_ret,
+                    "persisted_count": new_per,
+                    "analysed_count": new_ana,
+                    "failed_count": new_fail,
+                    "skipped_count": new_skip,
+                    "last_successful_at": now_dt.isoformat(),
+                    "scan_status": new_status,
+                }
+            except Exception as e:
+                logger.error(f"Error upserting historical_group_cursors for {group_id}: {e}")
+                return {"group_id": norm_gid, "error": str(e)}
+
+    async def get_historical_group_cursor(self, group_id: int) -> Optional[Dict[str, Any]]:
+        norm_gid = self.normalize_gid(group_id)
+        async with self.lock:
+            try:
+                r = await self._db_fetchone(
+                    '''SELECT group_id, group_title, cursor_offset_id, highest_msg_id, lowest_msg_id,
+                              total_available, retrieved_count, persisted_count, analysed_count,
+                              failed_count, skipped_count, last_successful_at, scan_status, updated_at
+                       FROM historical_group_cursors WHERE group_id = ?''',
+                    (norm_gid,),
+                )
+                if not r:
+                    return None
+                return {
+                    "group_id": r[0], "group_title": r[1], "cursor_offset_id": int(r[2] or 0),
+                    "highest_msg_id": int(r[3] or 0), "lowest_msg_id": int(r[4] or 0),
+                    "total_available": int(r[5] or 0), "retrieved_count": int(r[6] or 0),
+                    "persisted_count": int(r[7] or 0), "analysed_count": int(r[8] or 0),
+                    "failed_count": int(r[9] or 0), "skipped_count": int(r[10] or 0),
+                    "last_successful_at": str(r[11]) if r[11] else None,
+                    "scan_status": r[12],
+                    "updated_at": str(r[13]) if r[13] else None,
+                }
+            except Exception as e:
+                logger.error(f"Error reading historical cursor for {group_id}: {e}")
+                return None
+
+    async def list_historical_group_cursors(self, limit: int = 100) -> List[Dict[str, Any]]:
+        async with self.lock:
+            try:
+                rows = await self._db_fetchall(
+                    '''SELECT group_id, group_title, cursor_offset_id, highest_msg_id, lowest_msg_id,
+                              total_available, retrieved_count, persisted_count, analysed_count,
+                              failed_count, skipped_count, last_successful_at, scan_status, updated_at
+                       FROM historical_group_cursors ORDER BY updated_at DESC LIMIT ?''',
+                    (max(1, min(int(limit), 500)),),
+                )
+                return [
+                    {
+                        "group_id": r[0], "group_title": r[1], "cursor_offset_id": int(r[2] or 0),
+                        "highest_msg_id": int(r[3] or 0), "lowest_msg_id": int(r[4] or 0),
+                        "total_available": int(r[5] or 0), "retrieved_count": int(r[6] or 0),
+                        "persisted_count": int(r[7] or 0), "analysed_count": int(r[8] or 0),
+                        "failed_count": int(r[9] or 0), "skipped_count": int(r[10] or 0),
+                        "last_successful_at": str(r[11]) if r[11] else None,
+                        "scan_status": r[12],
+                        "updated_at": str(r[13]) if r[13] else None,
+                    }
+                    for r in rows
+                ]
+            except Exception as e:
+                logger.error(f"Error listing historical cursors: {e}")
+                return []
+
+    async def log_scan_failure(
+        self,
+        job_id: str,
+        group_id: int,
+        message_id: int = 0,
+        stage: str = "retrieval",
+        error_message: str = "",
+        retry_count: int = 0,
+    ) -> int:
+        norm_gid = self.normalize_gid(group_id)
+        now_dt = self._to_naive_dt(datetime.now(timezone.utc))
+        async with self.lock:
+            try:
+                return await self._db_insert_id(
+                    '''INSERT INTO scan_job_failures (
+                           job_id, group_id, message_id, stage, error_message, retry_count, resolved, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)''',
+                    (job_id, norm_gid, int(message_id or 0), str(stage or "retrieval"), str(error_message or "")[:1000], int(retry_count or 0), now_dt),
+                )
+            except Exception as e:
+                logger.error(f"Error logging scan failure for {job_id}: {e}")
+                return 0
+
+    async def get_scan_failures(
+        self,
+        job_id: str,
+        unresolved_only: bool = True,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        async with self.lock:
+            try:
+                cond = "WHERE job_id = ? AND resolved = 0" if unresolved_only else "WHERE job_id = ?"
+                rows = await self._db_fetchall(
+                    f'''SELECT id, job_id, group_id, message_id, stage, error_message, retry_count, resolved, created_at
+                        FROM scan_job_failures {cond}
+                        ORDER BY id DESC LIMIT ?''',
+                    (job_id, max(1, min(int(limit), 500))),
+                )
+                return [
+                    {
+                        "id": r[0], "job_id": r[1], "group_id": r[2], "message_id": r[3],
+                        "stage": r[4], "error_message": r[5], "retry_count": r[6],
+                        "resolved": bool(r[7]), "created_at": str(r[8]) if r[8] else None,
+                    }
+                    for r in rows
+                ]
+            except Exception as e:
+                logger.error(f"Error fetching scan failures for {job_id}: {e}")
+                return []
+
+    async def mark_scan_failures_resolved(self, job_id: str, failure_ids: Optional[List[int]] = None) -> int:
+        async with self.lock:
+            try:
+                if failure_ids:
+                    total = 0
+                    for i in range(0, len(failure_ids), 200):
+                        chunk = [int(x) for x in failure_ids[i:i + 200]]
+                        ph = ",".join("?" for _ in chunk)
+                        total += await self._db_execute(
+                            f"UPDATE scan_job_failures SET resolved = 1 WHERE job_id = ? AND id IN ({ph})",
+                            tuple([job_id] + chunk),
+                        )
+                    return total
+                return await self._db_execute(
+                    "UPDATE scan_job_failures SET resolved = 1 WHERE job_id = ? AND resolved = 0",
+                    (job_id,),
+                )
+            except Exception as e:
+                logger.error(f"Error marking scan failures resolved for {job_id}: {e}")
+                return 0
+
+    async def get_historical_messages_keyset(
+        self,
+        group_id: int,
+        after_id: int = 0,
+        limit: int = 5000,
+        min_msg_id: int = 0,
+        max_msg_id: int = 0,
+    ) -> List[Tuple[Any, ...]]:
+        """Stream stored group messages using O(log N) (group_id, message_id) index seek — zero temp sort even at 10M rows."""
+        clamped_limit = max(1, min(int(limit), 20000))
+        lower_mid = max(int(after_id or 0), max(0, int(min_msg_id or 0) - 1))
+        async with self.lock:
+            try:
+                active_vars = await self._resolve_active_group_variants(group_id)
+                if not active_vars:
+                    return []
+
+                async def _query_var(v: int) -> List[Tuple[Any, ...]]:
+                    conds = ["group_id = ?", "message_id > ?"]
+                    params: List[Any] = [v, lower_mid]
+                    if max_msg_id and int(max_msg_id) > 0:
+                        conds.append("message_id <= ?")
+                        params.append(int(max_msg_id))
+                    params.append(clamped_limit)
+                    return await self._db_fetchall(
+                        f'''SELECT message_id, message_id, user_id, full_name, username, date_sent, text,
+                                   COALESCE(file_size, 0), reply_to_msg_id, media_type, COALESCE(raw_metadata, '{{}}')
+                            FROM intercepted_messages
+                            WHERE {' AND '.join(conds)}
+                            ORDER BY message_id ASC
+                            LIMIT ?''',
+                        tuple(params),
+                    )
+
+                if len(active_vars) == 1:
+                    return await _query_var(active_vars[0])
+                merged: Dict[int, Tuple[Any, ...]] = {}
+                for v in active_vars:
+                    for row in await _query_var(v):
+                        mid = int(row[1])
+                        if mid not in merged:
+                            merged[mid] = row
+                return sorted(merged.values(), key=lambda x: int(x[1]))[:clamped_limit]
+            except Exception as e:
+                logger.error(f"Error streaming keyset messages for {group_id}: {e}")
+                return []
+
+    async def get_reply_sender_map_for_ids(self, group_id: int, message_ids: List[int]) -> Dict[int, int]:
+        """Resolve reply_to_msg_id -> sender user_id using O(log N) active-variant seek in bounded chunks."""
+        clean_ids = list({int(x) for x in message_ids if x})
+        if not clean_ids:
+            return {}
+        out: Dict[int, int] = {}
+        async with self.lock:
+            try:
+                active_vars = await self._resolve_active_group_variants(group_id)
+                if not active_vars:
+                    return {}
+                if len(active_vars) == 1:
+                    g_cond = "group_id = ?"
+                    g_params = [active_vars[0]]
+                else:
+                    g_ph = ",".join("?" for _ in active_vars)
+                    g_cond = f"group_id IN ({g_ph})"
+                    g_params = list(active_vars)
+                for i in range(0, len(clean_ids), 400):
+                    chunk = clean_ids[i:i + 400]
+                    m_ph = ",".join("?" for _ in chunk)
+                    rows = await self._db_fetchall(
+                        f'''SELECT message_id, user_id
+                            FROM intercepted_messages
+                            WHERE {g_cond} AND message_id IN ({m_ph}) AND user_id > 0''',
+                        tuple(g_params + chunk),
+                    )
+                    for mid, uid in rows:
+                        if mid and uid:
+                            out[int(mid)] = int(uid)
+            except Exception as e:
+                logger.debug(f"get_reply_sender_map_for_ids note: {e}")
+        return out
+
+    async def get_sentinel_db_counts(self) -> Tuple[int, int, int]:
+        """Return (total_intercepted, total_ghosts, active_operator_count) across SQLite & PostgreSQL."""
+        async with self.lock:
+            try:
+                r1 = await self._db_fetchone("SELECT COUNT(*) FROM intercepted_messages")
+                r2 = await self._db_fetchone("SELECT COUNT(*) FROM intercepted_messages WHERE is_deleted = 1")
+                r3 = await self._db_fetchone("SELECT COUNT(*) FROM operator_clearances WHERE status = 'active'")
+                return (
+                    int(r1[0] or 0) if r1 else 0,
+                    int(r2[0] or 0) if r2 else 0,
+                    int(r3[0] or 0) if r3 else 0,
+                )
+            except Exception as e:
+                logger.warning(f"get_sentinel_db_counts note: {e}")
+                return (0, 0, 0)
+
+    async def get_recent_entities_summary(self, limit: int = 6) -> List[Tuple[str, str, str]]:
+        """Return recent extracted entity tuples across SQLite & PostgreSQL."""
+        async with self.lock:
+            try:
+                rows = await self._db_fetchall(
+                    "SELECT entity_type, entity_value, group_title FROM extracted_entities ORDER BY id DESC LIMIT ?",
+                    (max(1, min(int(limit), 50)),),
+                )
+                return [(str(r[0] or ""), str(r[1] or ""), str(r[2] or "")) for r in rows]
+            except Exception as e:
+                logger.debug(f"get_recent_entities_summary note: {e}")
+                return []
 
     # ═══════════════════════════════════════════════════════
     #   AUTOMATED RECONNAISSANCE SCHEDULES & EXECUTIONS
@@ -3923,13 +4691,13 @@ class DatabaseManager:
             "timezone": row[5],
             "frequency": row[6],
             "target_limit": row[7],
-            "last_run_at": row[8],
+            "last_run_at": str(row[8]) if row[8] else None,
             "last_run_status": row[9],
             "last_run_job_id": row[10],
             "last_run_slot": row[11],
-            "next_run_at": row[12],
-            "created_at": row[13],
-            "updated_at": row[14]
+            "next_run_at": str(row[12]) if row[12] else None,
+            "created_at": str(row[13]) if row[13] else None,
+            "updated_at": str(row[14]) if row[14] else None,
         }
 
     def _row_to_recon_execution(self, row: Tuple) -> Dict[str, Any]:
@@ -3939,9 +4707,9 @@ class DatabaseManager:
             "group_id": row[2],
             "group_title": row[3],
             "job_id": row[4],
-            "scheduled_time": row[5],
-            "actual_start_time": row[6],
-            "completion_time": row[7],
+            "scheduled_time": str(row[5]) if row[5] else None,
+            "actual_start_time": str(row[6]) if row[6] else None,
+            "completion_time": str(row[7]) if row[7] else None,
             "execution_type": row[8],
             "messages_fetched": row[9],
             "messages_processed": row[10],
@@ -3950,7 +4718,7 @@ class DatabaseManager:
             "execution_duration_sec": row[13],
             "final_status": row[14],
             "error_details": row[15],
-            "created_at": row[16]
+            "created_at": str(row[16]) if row[16] else None,
         }
 
     async def get_recon_schedule(self, group_id: int = 0) -> Optional[Dict[str, Any]]:
@@ -3959,7 +4727,7 @@ class DatabaseManager:
         async with self.lock:
             try:
                 if not group_id:
-                    self.cursor.execute('''
+                    row = await self._db_fetchone('''
                         SELECT id, group_id, group_title, is_enabled, schedule_time, timezone,
                                frequency, target_limit, last_run_at, last_run_status,
                                last_run_job_id, last_run_slot, next_run_at, created_at, updated_at
@@ -3967,7 +4735,7 @@ class DatabaseManager:
                         ORDER BY is_enabled DESC, updated_at DESC LIMIT 1
                     ''')
                 else:
-                    self.cursor.execute('''
+                    row = await self._db_fetchone('''
                         SELECT id, group_id, group_title, is_enabled, schedule_time, timezone,
                                frequency, target_limit, last_run_at, last_run_status,
                                last_run_job_id, last_run_slot, next_run_at, created_at, updated_at
@@ -3975,7 +4743,6 @@ class DatabaseManager:
                         WHERE group_id IN (?, ?)
                         ORDER BY updated_at DESC LIMIT 1
                     ''', (norm_gid, abs_gid))
-                row = self.cursor.fetchone()
                 if not row:
                     return None
                 return self._row_to_recon_schedule(row)
@@ -3998,7 +4765,7 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                await self._db_execute('''
                     INSERT INTO recon_schedules (
                         group_id, group_title, is_enabled, schedule_time, timezone,
                         frequency, target_limit, next_run_at, updated_at
@@ -4016,7 +4783,6 @@ class DatabaseManager:
                     norm_gid, group_title, int(is_enabled), schedule_time, timezone,
                     frequency, target_limit, next_run_at, now_iso
                 ))
-                self.conn.commit()
             except Exception as e:
                 logger.error(f"Error upserting recon schedule for {group_id}: {e}")
         return await self.get_recon_schedule(norm_gid) or {}
@@ -4025,7 +4791,7 @@ class DatabaseManager:
         now_str = now_utc_iso or datetime.now(timezone.utc).isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rows = await self._db_fetchall('''
                     SELECT id, group_id, group_title, is_enabled, schedule_time, timezone,
                            frequency, target_limit, last_run_at, last_run_status,
                            last_run_job_id, last_run_slot, next_run_at, created_at, updated_at
@@ -4033,7 +4799,6 @@ class DatabaseManager:
                     WHERE is_enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?
                     ORDER BY next_run_at ASC
                 ''', (now_str,))
-                rows = self.cursor.fetchall()
                 return [self._row_to_recon_schedule(r) for r in rows]
             except Exception as e:
                 logger.error(f"Error fetching due recon schedules: {e}")
@@ -4043,7 +4808,7 @@ class DatabaseManager:
         now_val = now_iso or datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rc = await self._db_execute('''
                     UPDATE recon_schedules
                     SET last_run_slot = ?,
                         last_run_at = ?,
@@ -4051,8 +4816,7 @@ class DatabaseManager:
                         updated_at = ?
                     WHERE id = ? AND (last_run_slot IS NULL OR last_run_slot != ?)
                 ''', (slot, now_val, now_val, schedule_id, slot))
-                self.conn.commit()
-                return self.cursor.rowcount > 0
+                return rc > 0
             except Exception as e:
                 logger.error(f"Error acquiring schedule slot lock for {schedule_id}: {e}")
                 return False
@@ -4067,7 +4831,7 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                await self._db_execute('''
                     UPDATE recon_schedules
                     SET last_run_status = ?,
                         last_run_job_id = COALESCE(?, last_run_job_id),
@@ -4075,7 +4839,6 @@ class DatabaseManager:
                         updated_at = ?
                     WHERE id = ?
                 ''', (last_run_status, last_run_job_id, next_run_at, now_iso, schedule_id))
-                self.conn.commit()
                 return True
             except Exception as e:
                 logger.error(f"Error updating recon schedule run {schedule_id}: {e}")
@@ -4096,7 +4859,7 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                await self._db_execute('''
                     INSERT INTO recon_schedule_executions (
                         execution_id, schedule_id, group_id, group_title,
                         scheduled_time, actual_start_time, execution_type,
@@ -4107,7 +4870,6 @@ class DatabaseManager:
                     scheduled_time, actual_start_time, execution_type,
                     final_status, now_iso
                 ))
-                self.conn.commit()
             except Exception as e:
                 logger.error(f"Error creating recon execution {execution_id}: {e}")
         return {
@@ -4136,7 +4898,7 @@ class DatabaseManager:
     ) -> bool:
         async with self.lock:
             try:
-                self.cursor.execute('''
+                await self._db_execute('''
                     UPDATE recon_schedule_executions
                     SET final_status = ?,
                         messages_fetched = ?,
@@ -4153,7 +4915,6 @@ class DatabaseManager:
                     unique_members_profiled, failed_messages, execution_duration_sec,
                     error_details, job_id, completion_time, execution_id
                 ))
-                self.conn.commit()
                 return True
             except Exception as e:
                 logger.error(f"Error updating recon execution {execution_id}: {e}")
@@ -4165,7 +4926,7 @@ class DatabaseManager:
         clamped_limit = max(1, min(int(limit), 100))
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rows = await self._db_fetchall('''
                     SELECT execution_id, schedule_id, group_id, group_title, job_id,
                            scheduled_time, actual_start_time, completion_time,
                            execution_type, messages_fetched, messages_processed,
@@ -4175,7 +4936,6 @@ class DatabaseManager:
                     WHERE group_id IN (?, ?)
                     ORDER BY created_at DESC LIMIT ?
                 ''', (norm_gid, abs_gid, clamped_limit))
-                rows = self.cursor.fetchall()
                 return [self._row_to_recon_execution(r) for r in rows]
             except Exception as e:
                 logger.error(f"Error getting recon executions for {group_id}: {e}")
@@ -4191,15 +4951,27 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
-                    INSERT OR REPLACE INTO siphon_collection_jobs
+                await self._db_execute('''
+                    INSERT INTO siphon_collection_jobs
                     (id, title, group_id, group_title, scope_limit, date_since, message_types,
                      status, collected_count, processed_count, pending_count, failed_count,
                      created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, 'running', 0, 0, ?, 0, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        group_id = excluded.group_id,
+                        group_title = excluded.group_title,
+                        scope_limit = excluded.scope_limit,
+                        date_since = excluded.date_since,
+                        message_types = excluded.message_types,
+                        status = 'running',
+                        collected_count = 0,
+                        processed_count = 0,
+                        pending_count = excluded.pending_count,
+                        failed_count = 0,
+                        updated_at = excluded.updated_at
                 ''', (job_id, title, norm_gid, group_title, scope_limit, date_since, message_types,
                       scope_limit, now_iso, now_iso))
-                self.conn.commit()
                 return {
                     "id": job_id, "title": title, "group_id": norm_gid, "group_title": group_title,
                     "scope_limit": scope_limit, "date_since": date_since, "message_types": message_types,
@@ -4219,7 +4991,7 @@ class DatabaseManager:
         async with self.lock:
             try:
                 if status:
-                    self.cursor.execute('''
+                    await self._db_execute('''
                         UPDATE siphon_collection_jobs
                         SET collected_count = ?, processed_count = ?, pending_count = ?, failed_count = ?,
                             status = ?, error_message = COALESCE(?, error_message),
@@ -4227,13 +4999,12 @@ class DatabaseManager:
                         WHERE id = ?
                     ''', (collected, processed, pending, failed, status, error, now_iso, completed_at, job_id))
                 else:
-                    self.cursor.execute('''
+                    await self._db_execute('''
                         UPDATE siphon_collection_jobs
                         SET collected_count = ?, processed_count = ?, pending_count = ?, failed_count = ?,
                             updated_at = ?
                         WHERE id = ?
                     ''', (collected, processed, pending, failed, now_iso, job_id))
-                self.conn.commit()
                 return True
             except Exception as e:
                 logger.error(f"Error updating siphon job {job_id}: {e}")
@@ -4242,7 +5013,7 @@ class DatabaseManager:
     async def get_siphon_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rows = await self._db_fetchall('''
                     SELECT id, title, group_id, group_title, scope_limit, date_since,
                            message_types, status, collected_count, processed_count,
                            pending_count, failed_count, error_message, created_at,
@@ -4250,7 +5021,6 @@ class DatabaseManager:
                     FROM siphon_collection_jobs
                     ORDER BY created_at DESC LIMIT ?
                 ''', (limit,))
-                rows = self.cursor.fetchall()
                 return [{
                     "id": r[0], "title": r[1], "group_id": r[2], "group_title": r[3],
                     "scope_limit": r[4], "date_since": r[5], "message_types": r[6],
@@ -4267,7 +5037,7 @@ class DatabaseManager:
     async def get_siphon_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         async with self.lock:
             try:
-                self.cursor.execute('''
+                r = await self._db_fetchone('''
                     SELECT id, title, group_id, group_title, scope_limit, date_since,
                            message_types, status, collected_count, processed_count,
                            pending_count, failed_count, error_message, created_at,
@@ -4275,7 +5045,6 @@ class DatabaseManager:
                     FROM siphon_collection_jobs
                     WHERE id = ?
                 ''', (job_id,))
-                r = self.cursor.fetchone()
                 if not r:
                     return None
                 return {
@@ -4299,16 +5068,14 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rc = await self._db_execute('''
                     INSERT OR IGNORE INTO siphon_collected_records
                     (job_id, group_id, group_title, message_id, sender_id, sender_name,
                      sender_username, message_text, message_type, collected_at, processed_status)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processed')
                 ''', (job_id, norm_gid, group_title, message_id, sender_id, sender_name,
                       sender_username, message_text, message_type, now_iso))
-                inserted = self.cursor.rowcount > 0
-                self.conn.commit()
-                return inserted
+                return rc > 0
             except Exception as e:
                 logger.error(f"Error saving siphon record {group_id}:{message_id}: {e}")
                 return False
@@ -4317,7 +5084,7 @@ class DatabaseManager:
                                   message_type: Optional[str] = None, sender: Optional[str] = None,
                                   limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
         query = ['SELECT id, job_id, group_id, group_title, message_id, sender_id, sender_name, sender_username, message_text, message_type, collected_at, processed_status FROM siphon_collected_records WHERE 1=1']
-        params = []
+        params: List[Any] = []
         if job_id:
             query.append('AND job_id = ?')
             params.append(job_id)
@@ -4337,8 +5104,7 @@ class DatabaseManager:
 
         async with self.lock:
             try:
-                self.cursor.execute(" ".join(query), tuple(params))
-                rows = self.cursor.fetchall()
+                rows = await self._db_fetchall(" ".join(query), tuple(params))
                 return [{
                     "id": r[0], "job_id": r[1], "group_id": r[2], "group_title": r[3],
                     "message_id": r[4], "sender_id": r[5], "sender_name": r[6],
@@ -4354,14 +5120,13 @@ class DatabaseManager:
         completed_at = now_iso if status in ('completed', 'failed', 'stopped') else None
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rc = await self._db_execute('''
                     UPDATE siphon_collection_jobs
                     SET status = ?, error_message = COALESCE(?, error_message),
                         updated_at = ?, completed_at = COALESCE(?, completed_at)
                     WHERE id = ?
                 ''', (status, error, now_iso, completed_at, job_id))
-                self.conn.commit()
-                return self.cursor.rowcount > 0
+                return rc > 0
             except Exception as e:
                 logger.error(f"Error setting siphon job status {job_id}: {e}")
                 return False
@@ -4377,21 +5142,25 @@ class DatabaseManager:
         total = len(group_ids)
         async with self.lock:
             try:
-                self.cursor.execute('''
+                await self._db_execute('''
                     INSERT INTO multi_group_dispatch_jobs
                     (id, title, message_text, media_path, batch_size, sending_interval_sec,
                      total_targets, successful_count, failed_count, pending_count, status, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'running', ?)
                 ''', (job_id, title, message_text, media_path, batch_size, sending_interval_sec,
-                      total, total, now_iso))
-                for gid in group_ids:
-                    norm_gid = self.normalize_gid(gid)
-                    self.cursor.execute('''
-                        INSERT OR REPLACE INTO multi_group_dispatch_deliveries
+                      total, total, now_iso), commit=False)
+                delivery_rows = [(job_id, self.normalize_gid(gid)) for gid in group_ids]
+                if delivery_rows:
+                    await self._db_executemany('''
+                        INSERT INTO multi_group_dispatch_deliveries
                         (job_id, group_id, status, attempt_count)
                         VALUES (?, ?, 'pending', 0)
-                    ''', (job_id, norm_gid))
-                self.conn.commit()
+                        ON CONFLICT(job_id, group_id) DO UPDATE SET
+                            status = excluded.status,
+                            attempt_count = excluded.attempt_count
+                    ''', delivery_rows, commit=False)
+                if self.backend == "sqlite" and self.conn is not None:
+                    self.conn.commit()
                 return {
                     "id": job_id, "title": title, "total_targets": total, "status": "running",
                     "batch_size": batch_size, "sending_interval_sec": sending_interval_sec,
@@ -4408,13 +5177,12 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                await self._db_execute('''
                     UPDATE multi_group_dispatch_deliveries
                     SET status = ?, message_id = ?, error_message = ?,
                         attempt_count = attempt_count + 1, delivered_at = ?
                     WHERE job_id = ? AND group_id = ?
                 ''', (status, message_id, error, now_iso, job_id, norm_gid))
-                self.conn.commit()
                 return True
             except Exception as e:
                 logger.error(f"Error updating dispatch delivery {job_id}:{group_id}: {e}")
@@ -4427,19 +5195,18 @@ class DatabaseManager:
         async with self.lock:
             try:
                 if status:
-                    self.cursor.execute('''
+                    await self._db_execute('''
                         UPDATE multi_group_dispatch_jobs
                         SET successful_count = ?, failed_count = ?, pending_count = ?,
                             status = ?, completed_at = COALESCE(?, completed_at)
                         WHERE id = ?
                     ''', (successful, failed, pending, status, completed_at, job_id))
                 else:
-                    self.cursor.execute('''
+                    await self._db_execute('''
                         UPDATE multi_group_dispatch_jobs
                         SET successful_count = ?, failed_count = ?, pending_count = ?
                         WHERE id = ?
                     ''', (successful, failed, pending, job_id))
-                self.conn.commit()
                 return True
             except Exception as e:
                 logger.error(f"Error updating dispatch job progress {job_id}: {e}")
@@ -4448,14 +5215,13 @@ class DatabaseManager:
     async def get_dispatch_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rows = await self._db_fetchall('''
                     SELECT id, title, message_text, media_path, batch_size,
                            sending_interval_sec, total_targets, successful_count,
                            failed_count, pending_count, status, created_at, completed_at
                     FROM multi_group_dispatch_jobs
                     ORDER BY created_at DESC LIMIT ?
                 ''', (limit,))
-                rows = self.cursor.fetchall()
                 return [{
                     "id": r[0], "title": r[1], "message_text": r[2], "media_path": r[3],
                     "batch_size": r[4], "sending_interval_sec": r[5], "total_targets": r[6],
@@ -4470,14 +5236,13 @@ class DatabaseManager:
     async def get_dispatch_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         async with self.lock:
             try:
-                self.cursor.execute('''
+                r = await self._db_fetchone('''
                     SELECT id, title, message_text, media_path, batch_size,
                            sending_interval_sec, total_targets, successful_count,
                            failed_count, pending_count, status, created_at, completed_at
                     FROM multi_group_dispatch_jobs
                     WHERE id = ?
                 ''', (job_id,))
-                r = self.cursor.fetchone()
                 if not r:
                     return None
                 return {
@@ -4494,14 +5259,13 @@ class DatabaseManager:
     async def get_dispatch_deliveries(self, job_id: str) -> List[Dict[str, Any]]:
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rows = await self._db_fetchall('''
                     SELECT id, job_id, group_id, group_title, status, message_id,
                            error_message, attempt_count, delivered_at
                     FROM multi_group_dispatch_deliveries
                     WHERE job_id = ?
                     ORDER BY id ASC
                 ''', (job_id,))
-                rows = self.cursor.fetchall()
                 return [{
                     "id": r[0], "job_id": r[1], "group_id": r[2], "group_title": r[3],
                     "status": r[4], "message_id": r[5], "error_message": r[6],
@@ -4516,13 +5280,12 @@ class DatabaseManager:
         completed_at = now_iso if status in ('completed', 'stopped') else None
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rc = await self._db_execute('''
                     UPDATE multi_group_dispatch_jobs
                     SET status = ?, completed_at = COALESCE(?, completed_at)
                     WHERE id = ?
                 ''', (status, completed_at, job_id))
-                self.conn.commit()
-                return self.cursor.rowcount > 0
+                return rc > 0
             except Exception as e:
                 logger.error(f"Error setting dispatch job status {job_id}: {e}")
                 return False
@@ -4541,7 +5304,7 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                await self._db_execute('''
                     INSERT INTO threat_intel_indicators
                     (indicator_type, indicator_value, group_id, group_title, message_id,
                      sender_id, sender_name, severity, context, is_acknowledged,
@@ -4549,12 +5312,11 @@ class DatabaseManager:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1)
                     ON CONFLICT(indicator_type, indicator_value, group_id) DO UPDATE SET
                         last_seen = excluded.last_seen,
-                        occurrence_count = occurrence_count + 1,
-                        context = COALESCE(excluded.context, context),
+                        occurrence_count = threat_intel_indicators.occurrence_count + 1,
+                        context = COALESCE(excluded.context, threat_intel_indicators.context),
                         severity = excluded.severity
                 ''', (indicator_type, indicator_value, norm_gid, group_title, message_id,
                       sender_id, sender_name, severity, context, now_iso, now_iso))
-                self.conn.commit()
                 return True
             except Exception as e:
                 logger.error(f"Error recording threat indicator: {e}")
@@ -4566,7 +5328,7 @@ class DatabaseManager:
                                     search: Optional[str] = None,
                                     limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
         query = ['SELECT id, indicator_type, indicator_value, group_id, group_title, message_id, sender_id, sender_name, severity, context, is_acknowledged, acknowledged_by, acknowledged_at, first_seen, last_seen, occurrence_count FROM threat_intel_indicators WHERE 1=1']
-        params = []
+        params: List[Any] = []
         if indicator_type and indicator_type != 'all':
             query.append('AND indicator_type = ?')
             params.append(indicator_type)
@@ -4585,8 +5347,7 @@ class DatabaseManager:
 
         async with self.lock:
             try:
-                self.cursor.execute(" ".join(query), tuple(params))
-                rows = self.cursor.fetchall()
+                rows = await self._db_fetchall(" ".join(query), tuple(params))
                 return [{
                     "id": r[0], "indicator_type": r[1], "indicator_value": r[2],
                     "group_id": r[3], "group_title": r[4], "message_id": r[5],
@@ -4606,13 +5367,12 @@ class DatabaseManager:
         now_iso = datetime.now().isoformat()
         async with self.lock:
             try:
-                self.cursor.execute('''
+                rc = await self._db_execute('''
                     UPDATE threat_intel_indicators
                     SET is_acknowledged = 1, acknowledged_by = ?, acknowledged_at = ?
                     WHERE id = ?
                 ''', (operator, now_iso, indicator_id))
-                self.conn.commit()
-                return self.cursor.rowcount > 0
+                return rc > 0
             except Exception as e:
                 logger.error(f"Error acknowledging indicator {indicator_id}: {e}")
                 return False
@@ -4620,19 +5380,17 @@ class DatabaseManager:
     async def get_threat_indicator_stats(self) -> Dict[str, Any]:
         async with self.lock:
             try:
-                self.cursor.execute('SELECT COUNT(*) FROM threat_intel_indicators')
-                total = self.cursor.fetchone()[0]
-                self.cursor.execute('SELECT COUNT(*) FROM threat_intel_indicators WHERE severity = "CRITICAL"')
-                critical = self.cursor.fetchone()[0]
-                self.cursor.execute('SELECT COUNT(*) FROM threat_intel_indicators WHERE severity = "HIGH"')
-                high = self.cursor.fetchone()[0]
-                self.cursor.execute('SELECT COUNT(*) FROM threat_intel_indicators WHERE is_acknowledged = 0')
-                unacknowledged = self.cursor.fetchone()[0]
-                self.cursor.execute('SELECT indicator_type, COUNT(*) FROM threat_intel_indicators GROUP BY indicator_type')
-                by_type = dict(self.cursor.fetchall())
+                r1 = await self._db_fetchone('SELECT COUNT(*) FROM threat_intel_indicators')
+                r2 = await self._db_fetchone("SELECT COUNT(*) FROM threat_intel_indicators WHERE severity = 'CRITICAL'")
+                r3 = await self._db_fetchone("SELECT COUNT(*) FROM threat_intel_indicators WHERE severity = 'HIGH'")
+                r4 = await self._db_fetchone('SELECT COUNT(*) FROM threat_intel_indicators WHERE is_acknowledged = 0')
+                type_rows = await self._db_fetchall('SELECT indicator_type, COUNT(*) FROM threat_intel_indicators GROUP BY indicator_type')
                 return {
-                    "total": total, "critical": critical, "high": high,
-                    "unacknowledged": unacknowledged, "by_type": by_type
+                    "total": int(r1[0] or 0) if r1 else 0,
+                    "critical": int(r2[0] or 0) if r2 else 0,
+                    "high": int(r3[0] or 0) if r3 else 0,
+                    "unacknowledged": int(r4[0] or 0) if r4 else 0,
+                    "by_type": {str(r[0]): int(r[1]) for r in type_rows},
                 }
             except Exception as e:
                 logger.error(f"Error getting threat indicator stats: {e}")
@@ -4643,59 +5401,71 @@ class DatabaseManager:
     # ═══════════════════════════════════════════════════════
     async def inspect_system_clutter(self) -> Dict[str, Any]:
         """Audit database for duplicates, orphaned records, stale temporary records, and disk usage."""
-        import os
+        cutoff_30 = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)).isoformat()
+        cutoff_14 = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=14)).isoformat()
         async with self.lock:
             try:
                 # 1. Duplicate message check
-                self.cursor.execute('''
+                r_dup = await self._db_fetchone('''
                     SELECT COUNT(*) FROM (
                         SELECT group_id, message_id FROM intercepted_messages
                         GROUP BY group_id, message_id HAVING COUNT(*) > 1
-                    )
+                    ) AS _dup_msgs
                 ''')
-                dup_msgs = self.cursor.fetchone()[0]
+                dup_msgs = int(r_dup[0] or 0) if r_dup else 0
 
                 # 2. Duplicate audit/security log records
-                self.cursor.execute('''
+                r_sec = await self._db_fetchone('''
                     SELECT COUNT(*) FROM (
                         SELECT event_type, username, detail, timestamp FROM security_audit_logs
                         GROUP BY event_type, username, detail, timestamp HAVING COUNT(*) > 1
-                    )
+                    ) AS _dup_logs
                 ''')
-                dup_sec_logs = self.cursor.fetchone()[0]
+                dup_sec_logs = int(r_sec[0] or 0) if r_sec else 0
 
                 # 3. Orphaned schedule executions (where schedule no longer exists)
-                self.cursor.execute('''
+                r_orp = await self._db_fetchone('''
                     SELECT COUNT(*) FROM recon_schedule_executions
                     WHERE schedule_id IS NOT NULL AND schedule_id NOT IN (SELECT id FROM recon_schedules)
                 ''')
-                orphaned_execs = self.cursor.fetchone()[0]
+                orphaned_execs = int(r_orp[0] or 0) if r_orp else 0
 
                 # 4. Expired/stale sessions older than 30 days
-                self.cursor.execute('''
-                    SELECT COUNT(*) FROM sessions
-                    WHERE started_at < datetime('now', '-30 days')
-                ''')
-                stale_sessions = self.cursor.fetchone()[0]
+                r_sess = await self._db_fetchone(
+                    'SELECT COUNT(*) FROM sessions WHERE started_at < ?',
+                    (cutoff_30,),
+                )
+                stale_sessions = int(r_sess[0] or 0) if r_sess else 0
 
                 # 5. Failed scan jobs older than 14 days
-                self.cursor.execute('''
-                    SELECT COUNT(*) FROM scan_jobs
-                    WHERE status = 'FAILED' AND created_at < datetime('now', '-14 days')
-                ''')
-                failed_old_scans = self.cursor.fetchone()[0]
+                r_scans = await self._db_fetchone(
+                    "SELECT COUNT(*) FROM scan_jobs WHERE status = 'FAILED' AND created_at < ?",
+                    (cutoff_14,),
+                )
+                failed_old_scans = int(r_scans[0] or 0) if r_scans else 0
 
                 # 6. Database storage statistics
                 db_size_bytes = 0
-                if self.db_path and os.path.exists(self.db_path):
-                    db_size_bytes = os.path.getsize(self.db_path)
-
-                self.cursor.execute('PRAGMA page_count')
-                page_count = self.cursor.fetchone()[0]
-                self.cursor.execute('PRAGMA page_size')
-                page_size = self.cursor.fetchone()[0]
+                page_count = 0
+                page_size = 0
+                if self.backend == "postgres" and self.pg is not None:
+                    try:
+                        r_sz = await self._db_fetchone("SELECT pg_database_size(current_database())")
+                        db_size_bytes = int(r_sz[0] or 0) if r_sz else 0
+                        page_size = 8192
+                        page_count = db_size_bytes // page_size
+                    except Exception:
+                        pass
+                else:
+                    if self.db_path and self.db_path != ":memory:" and os.path.exists(self.db_path):
+                        db_size_bytes = os.path.getsize(self.db_path)
+                    rpc = await self._db_fetchone('PRAGMA page_count')
+                    page_count = int(rpc[0] or 0) if rpc else 0
+                    rps = await self._db_fetchone('PRAGMA page_size')
+                    page_size = int(rps[0] or 0) if rps else 0
 
                 return {
+                    "backend": self.backend,
                     "duplicate_messages": dup_msgs,
                     "duplicate_security_logs": dup_sec_logs,
                     "orphaned_schedule_executions": orphaned_execs,
@@ -4714,64 +5484,63 @@ class DatabaseManager:
 
     async def cleanup_system_clutter(self, options: Dict[str, bool], operator: str = "Master Owner") -> Dict[str, Any]:
         """Safely clean confirmed clutter categories with transaction protection."""
-        purged = {}
+        purged: Dict[str, int] = {}
+        cutoff_30 = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=30)).isoformat()
+        cutoff_14 = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=14)).isoformat()
         async with self.lock:
             try:
                 # 1. Clean duplicate messages if requested (keep the one with largest ID)
                 if options.get("duplicate_messages"):
-                    self.cursor.execute('''
+                    purged["duplicate_messages"] = await self._db_execute('''
                         DELETE FROM intercepted_messages
                         WHERE id NOT IN (
                             SELECT MAX(id) FROM intercepted_messages GROUP BY group_id, message_id
                         )
-                    ''')
-                    purged["duplicate_messages"] = self.cursor.rowcount
+                    ''', commit=False)
 
                 # 2. Clean duplicate security logs
                 if options.get("duplicate_security_logs"):
-                    self.cursor.execute('''
+                    purged["duplicate_security_logs"] = await self._db_execute('''
                         DELETE FROM security_audit_logs
                         WHERE id NOT IN (
                             SELECT MAX(id) FROM security_audit_logs GROUP BY event_type, username, detail, timestamp
                         )
-                    ''')
-                    purged["duplicate_security_logs"] = self.cursor.rowcount
+                    ''', commit=False)
 
                 # 3. Clean orphaned schedule executions
                 if options.get("orphaned_schedule_executions"):
-                    self.cursor.execute('''
+                    purged["orphaned_schedule_executions"] = await self._db_execute('''
                         DELETE FROM recon_schedule_executions
                         WHERE schedule_id IS NOT NULL AND schedule_id NOT IN (SELECT id FROM recon_schedules)
-                    ''')
-                    purged["orphaned_schedule_executions"] = self.cursor.rowcount
+                    ''', commit=False)
 
                 # 4. Clean stale sessions older than 30 days
                 if options.get("stale_sessions"):
-                    self.cursor.execute('''
-                        DELETE FROM sessions
-                        WHERE started_at < datetime('now', '-30 days')
-                    ''')
-                    purged["stale_sessions"] = self.cursor.rowcount
+                    purged["stale_sessions"] = await self._db_execute(
+                        'DELETE FROM sessions WHERE started_at < ?',
+                        (cutoff_30,),
+                        commit=False,
+                    )
 
                 # 5. Clean old failed scan jobs older than 14 days
                 if options.get("failed_old_scan_jobs"):
-                    self.cursor.execute('''
-                        DELETE FROM scan_jobs
-                        WHERE status = 'FAILED' AND created_at < datetime('now', '-14 days')
-                    ''')
-                    purged["failed_old_scan_jobs"] = self.cursor.rowcount
+                    purged["failed_old_scan_jobs"] = await self._db_execute(
+                        "DELETE FROM scan_jobs WHERE status = 'FAILED' AND created_at < ?",
+                        (cutoff_14,),
+                        commit=False,
+                    )
 
-                self.conn.commit()
+                if self.backend == "sqlite" and self.conn is not None:
+                    self.conn.commit()
 
                 # Audit log the cleanup action
                 now_iso = datetime.now().isoformat()
                 total_purged = sum(purged.values())
-                self.cursor.execute('''
+                await self._db_execute('''
                     INSERT INTO security_audit_logs
                     (event_type, username, client_ip, detail, severity, timestamp)
                     VALUES ('SYSTEM_MAINTENANCE_CLEANUP', ?, '127.0.0.1', ?, 'INFO', ?)
                 ''', (operator, f"Purged {total_purged} clutter records: {json.dumps(purged)}", now_iso))
-                self.conn.commit()
 
                 return {"success": True, "purged": purged, "total_purged": total_purged}
             except Exception as e:
@@ -4779,21 +5548,27 @@ class DatabaseManager:
                 return {"success": False, "error": str(e)}
 
     async def check_health(self) -> Dict[str, Any]:
-        """Verify live SQLite responsiveness, latency, and storage size under lock."""
-        import os, time
+        """Verify live SQLite or PostgreSQL responsiveness, latency, and storage size under lock."""
         if getattr(self, "_closed", False):
-            return {"healthy": False, "error": "Database connection closed"}
+            return {"healthy": False, "backend": self.backend, "error": "Database connection closed"}
+        if self.backend == "postgres" and self.pg is not None:
+            res = await self.pg.get_health()
+            res["failed_transactions"] = getattr(self, "_failed_transactions", 0)
+            if not res.get("healthy"):
+                self._failed_transactions = res["failed_transactions"] + 1
+                res["failed_transactions"] = self._failed_transactions
+            return res
         t0 = time.perf_counter()
         try:
             async with self.lock:
-                self.cursor.execute("SELECT 1")
-                self.cursor.fetchone()
+                await self._db_fetchone("SELECT 1")
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             db_bytes = os.path.getsize(self.db_path) if (self.db_path and self.db_path != ":memory:" and os.path.exists(self.db_path)) else 0
             wal_path = f"{self.db_path}-wal"
             wal_bytes = os.path.getsize(wal_path) if (self.db_path != ":memory:" and os.path.exists(wal_path)) else 0
             return {
                 "healthy": True,
+                "backend": "sqlite",
                 "latency_ms": latency_ms,
                 "db_size_mb": round(db_bytes / (1024 * 1024), 2),
                 "wal_size_mb": round(wal_bytes / (1024 * 1024), 2),
@@ -4803,21 +5578,24 @@ class DatabaseManager:
             self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
             return {
                 "healthy": False,
+                "backend": "sqlite",
                 "error": str(e),
                 "failed_transactions": self._failed_transactions,
             }
 
     async def checkpoint_wal(self, mode: str = "PASSIVE") -> Dict[str, Any]:
-        """Safely flush WAL frames into the main SQLite database file."""
+        """Safely flush WAL frames into the main SQLite database file (no-op on PostgreSQL)."""
+        if self.backend == "postgres":
+            return {"success": True, "mode": "POSTGRES_MANAGED", "result": []}
         allowed_modes = {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}
         safe_mode = mode.upper() if isinstance(mode, str) and mode.upper() in allowed_modes else "PASSIVE"
         if getattr(self, "_closed", False):
             return {"success": False, "error": "Database closed"}
         try:
             async with self.lock:
-                self.cursor.execute(f"PRAGMA wal_checkpoint({safe_mode});")
-                row = self.cursor.fetchone()
-                self.conn.commit()
+                row = await self._db_fetchone(f"PRAGMA wal_checkpoint({safe_mode});")
+                if self.conn is not None:
+                    self.conn.commit()
             return {"success": True, "mode": safe_mode, "result": list(row) if row else []}
         except Exception as e:
             self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
@@ -4826,7 +5604,8 @@ class DatabaseManager:
 
     async def create_safe_backup(self, dest_path: Optional[Path] = None) -> Dict[str, Any]:
         """Create a consistent online backup using SQLite's native backup API under lock."""
-        import os
+        if self.backend == "postgres":
+            return {"success": False, "error": "PostgreSQL backups are managed via pg_dump or Render provider snapshots"}
         if self.db_path == ":memory:":
             return {"success": False, "error": "Cannot backup in-memory database to file"}
         if dest_path is None:
@@ -4858,6 +5637,16 @@ class DatabaseManager:
             self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
             logger.error(f"SQLite backup failed: {e}")
             return {"success": False, "error": str(e)}
+
+    async def aclose(self):
+        """Asynchronous clean shutdown closing PostgreSQL pool or SQLite WAL connection."""
+        if getattr(self, "_closed", False):
+            return
+        if self.backend == "postgres" and self.pg is not None:
+            self._closed = True
+            await self.pg.close()
+        else:
+            self.close()
 
     def close(self):
         if getattr(self, "_closed", False):

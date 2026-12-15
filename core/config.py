@@ -95,6 +95,20 @@ class Config:
         return None
 
     @staticmethod
+    def get_database_url() -> str:
+        """Return configured PostgreSQL DATABASE_URL (or empty string for local SQLite)."""
+        load_dotenv(ENV_PATH, override=False)
+        return os.environ.get("DATABASE_URL", "").strip()
+
+    @staticmethod
+    def get_sqlite_db_path() -> Path:
+        """Return local SQLite database file path (respecting KAGE_DB_PATH override)."""
+        raw = os.environ.get("KAGE_DB_PATH", "").strip()
+        if raw:
+            return Path(raw)
+        return BASE_DIR / "ultimate_manager.db"
+
+    @staticmethod
     def get_string_session() -> str:
         load_dotenv(ENV_PATH, override=True)
         return os.environ.get("TELEGRAM_STRING_SESSION", "").strip()
@@ -330,27 +344,28 @@ class Config:
         _harden_file_permissions(ENV_PATH)
         os.environ["OWNER_PIN"] = stored_val
 
-        # Synchronize SQLite database operator clearances for owner accounts
-        try:
-            import sqlite3
-            db_path = Path(__file__).resolve().parent.parent / "ultimate_manager.db"
-            if db_path.exists():
-                conn = sqlite3.connect(str(db_path), timeout=5.0)
-                cur = conn.cursor()
-                owner_user = Config.get_owner_username()
-                owner_aliases = set(filter(None, [owner_user, "owner", "archfiend", "archfiend000"]))
-                for u in owner_aliases:
-                    cur.execute(
-                        '''INSERT INTO operator_clearances (username, pin_hash, role, status, assigned_by, updated_at)
-                           VALUES (?, ?, 'owner', 'active', 'system', CURRENT_TIMESTAMP)
-                           ON CONFLICT(username) DO UPDATE SET
-                               pin_hash = excluded.pin_hash,
-                               role = 'owner',
-                               status = 'active',
-                               updated_at = CURRENT_TIMESTAMP''',
-                        (u, stored_val)
-                    )
-                conn.commit()
-                conn.close()
-        except Exception:
-            pass
+        # Synchronize SQLite database operator clearances for owner accounts (PostgreSQL sync runs via DatabaseManager)
+        if not Config.get_database_url():
+            try:
+                import sqlite3
+                db_path = Config.get_sqlite_db_path()
+                if db_path.exists():
+                    conn = sqlite3.connect(str(db_path), timeout=5.0)
+                    cur = conn.cursor()
+                    owner_user = Config.get_owner_username()
+                    owner_aliases = set(filter(None, [owner_user, "owner", "archfiend", "archfiend000"]))
+                    for u in owner_aliases:
+                        cur.execute(
+                            '''INSERT INTO operator_clearances (username, pin_hash, role, status, assigned_by, updated_at)
+                               VALUES (?, ?, 'owner', 'active', 'system', CURRENT_TIMESTAMP)
+                               ON CONFLICT(username) DO UPDATE SET
+                                   pin_hash = excluded.pin_hash,
+                                   role = 'owner',
+                                   status = 'active',
+                                   updated_at = CURRENT_TIMESTAMP''',
+                            (u, stored_val)
+                        )
+                    conn.commit()
+                    conn.close()
+            except Exception:
+                pass
