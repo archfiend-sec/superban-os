@@ -13281,99 +13281,133 @@ body.theme-light .kage-skeleton-line::after {
   }
 
   let wsHeartbeatTimer = null;
+  let wsHandshakeTimer = null;
   let wsReconnectTimer = null;
   let wsMissedPongs = 0;
   let wsReconnectAttempts = 0;
+  let wsVerified = false;
+  let wsConnectionGeneration = 0;
+  let lastServerBootId = '';
   let lastWiretapActivityTime = Date.now();
 
   function scheduleWsReconnect(baseDelayMs = null) {
     if (!isOwnerVerified || wsReconnectTimer) return;
-    const expDelay = Math.min(500 * Math.pow(1.6, Math.min(wsReconnectAttempts, 10)), 20000);
+    const expDelay = Math.min(750 * Math.pow(1.6, Math.min(wsReconnectAttempts, 8)), 25000);
     const delay = (typeof baseDelayMs === 'number')
       ? baseDelayMs
-      : Math.round(expDelay + Math.random() * 400);
+      : Math.round(expDelay + Math.random() * 500);
     wsReconnectAttempts++;
+    if ((wsHasConnectedOnce || wsReconnectAttempts >= 2) && typeof reportSubsystemIssue === 'function') {
+      reportSubsystemIssue('WEBSOCKET', 'WEBSOCKET RECONNECTING', `Live WebSocket stream interrupted — reconnecting (attempt ${wsReconnectAttempts})...`);
+    }
     wsReconnectTimer = setTimeout(() => {
       wsReconnectTimer = null;
       initWebSocket();
     }, delay);
   }
 
-  function initWebSocket() {
+  function initWebSocket(forceReset = false) {
     if (!isOwnerVerified) return;
     if (wsReconnectTimer) {
       clearTimeout(wsReconnectTimer);
       wsReconnectTimer = null;
     }
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      if (!forceReset) return;
+      try {
+        ws._kageManualClose = true;
+        ws.close(1000, "Replacing socket");
+      } catch (_) {}
+      ws = null;
+    }
+    if (wsHeartbeatTimer) {
+      clearInterval(wsHeartbeatTimer);
+      wsHeartbeatTimer = null;
+    }
+    if (wsHandshakeTimer) {
+      clearTimeout(wsHandshakeTimer);
+      wsHandshakeTimer = null;
+    }
+    wsVerified = false;
+    const sockGen = ++wsConnectionGeneration;
     const token = (typeof getStoredOwnerToken === 'function' ? getStoredOwnerToken() : (sessionStorage.getItem('owner_token') || ''));
     const loc = window.location;
     const proto = loc.protocol === "https:" ? "wss://" : "ws://";
-    const seqQuery = (typeof lastServerSeq === 'number' && lastServerSeq > 0) ? (`since_seq=${encodeURIComponent(String(lastServerSeq))}`) : "";
     const qsParts = [];
     if (token) qsParts.push("token=" + encodeURIComponent(token));
-    if (seqQuery) qsParts.push(seqQuery);
+    if (typeof lastServerSeq === 'number' && lastServerSeq > 0) qsParts.push("since_seq=" + encodeURIComponent(String(lastServerSeq)));
+    if (lastServerBootId) qsParts.push("boot_id=" + encodeURIComponent(lastServerBootId));
     const wsUri = proto + loc.host + "/ws" + (qsParts.length ? ("?" + qsParts.join("&")) : "");
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
+
+    let sock;
     try {
-      ws = new WebSocket(wsUri);
+      sock = new WebSocket(wsUri);
+      sock._kageGen = sockGen;
+      sock._kageManualClose = false;
+      ws = sock;
     } catch (e) {
       console.warn("WebSocket init error:", e);
+      wsVerified = false;
       if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
       scheduleWsReconnect();
       return;
     }
-    ws.onopen = () => {
+    if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+
+    sock.onopen = () => {
+      if (sock._kageGen !== wsConnectionGeneration || ws !== sock) {
+        try { sock._kageManualClose = true; sock.close(1000, "Superseded socket"); } catch (_) {}
+        return;
+      }
       if (wsReconnectTimer) {
         clearTimeout(wsReconnectTimer);
         wsReconnectTimer = null;
       }
-      const wasReconnect = Boolean(wsHasConnectedOnce);
-      wsHasConnectedOnce = true;
       wsMissedPongs = 0;
       wsReconnectAttempts = 0;
       lastWiretapActivityTime = Date.now();
       if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
 
-      const activeGid = typeof getActiveGroupId === 'function' ? getActiveGroupId() : null;
-      if (typeof sendWsSubscribe === 'function') {
-        sendWsSubscribe(activeGid, typeof wiretapScope !== 'undefined' ? wiretapScope : 'current');
-      }
-      if (activeGid && typeof syncDeepScanJobStatus === 'function') syncDeepScanJobStatus(activeGid);
-      if (wasReconnect && typeof syncWiretapCatchup === 'function') {
-        syncWiretapCatchup();
-      }
+      // Require server 'initial' verification frame within 8s before treating WS as ONLINE
+      if (wsHandshakeTimer) clearTimeout(wsHandshakeTimer);
+      wsHandshakeTimer = setTimeout(() => {
+        if (sock._kageGen === wsConnectionGeneration && ws === sock && !wsVerified) {
+          console.warn("WebSocket opened but initial handshake verification timed out — reconnecting");
+          try { sock.close(4002, "Handshake verification timeout"); } catch (_) {}
+        }
+      }, 8000);
 
-      // Real-time keep-alive heartbeat: prevents mobile 5G/WiFi carrier NAT freeze
+      // Keep-alive heartbeat aligned with backend/proxy intervals (12s interval, 3 missed pongs = ~48s)
       if (wsHeartbeatTimer) clearInterval(wsHeartbeatTimer);
       wsHeartbeatTimer = setInterval(() => {
+        if (sock._kageGen !== wsConnectionGeneration || ws !== sock) return;
         if (document.hidden) return;
-        if (ws && ws.readyState === WebSocket.OPEN) {
+        if (sock && sock.readyState === WebSocket.OPEN) {
           wsMissedPongs++;
-          if (wsMissedPongs > 2) {
+          if (wsMissedPongs > 3) {
             console.warn("WebSocket heartbeat missing pongs — resetting frozen connection");
             if (wsHeartbeatTimer) {
               clearInterval(wsHeartbeatTimer);
               wsHeartbeatTimer = null;
             }
-            try { ws.close(4000, "Heartbeat timeout"); } catch (_) {}
+            try { sock.close(4000, "Heartbeat timeout"); } catch (_) {}
             return;
           }
-          try { ws.send("ping"); } catch (_) {}
+          try { sock.send("ping"); } catch (_) {}
         }
-      }, 4500);
+      }, 12000);
     };
-    ws.onmessage = (event) => {
+    sock.onmessage = (event) => {
+      if (sock._kageGen !== wsConnectionGeneration || ws !== sock) return;
       lastWiretapActivityTime = Date.now();
+      wsMissedPongs = 0;
       if (event.data === 'pong') {
-        wsMissedPongs = 0;
         return;
       }
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === 'server_ping') {
-          wsMissedPongs = 0;
+          try { if (sock.readyState === WebSocket.OPEN) sock.send("pong"); } catch (_) {}
           return;
         }
         if (typeof msg.seq === 'number' && msg.seq > 0) {
@@ -13383,18 +13417,55 @@ body.theme-light .kage-skeleton-line::after {
           if (msg.seq > lastServerSeq) lastServerSeq = msg.seq;
         }
         if (msg.type === 'initial') {
-          if (typeof msg.current_seq === 'number' && msg.current_seq > lastServerSeq) {
-            lastServerSeq = msg.current_seq;
+          if (wsHandshakeTimer) {
+            clearTimeout(wsHandshakeTimer);
+            wsHandshakeTimer = null;
+          }
+          const wasReconnect = Boolean(wsHasConnectedOnce);
+          const bootChanged = Boolean(lastServerBootId && msg.boot_id && msg.boot_id !== lastServerBootId);
+          if (msg.boot_id) lastServerBootId = msg.boot_id;
+          wsVerified = true;
+          wsHasConnectedOnce = true;
+
+          if (typeof msg.current_seq === 'number') {
+            if (bootChanged || msg.current_seq < lastServerSeq) {
+              lastServerSeq = msg.current_seq;
+            } else if (msg.current_seq > lastServerSeq) {
+              lastServerSeq = msg.current_seq;
+            }
           }
           if (msg.sync_metrics) {
             lastBackendHealth = { ...(lastBackendHealth || {}), ...msg.sync_metrics };
           }
+          if (typeof resolveSubsystemIssue === 'function') {
+            resolveSubsystemIssue('WEBSOCKET', 'WebSocket live stream verified');
+          }
           if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+
+          const activeGid = typeof getActiveGroupId === 'function' ? getActiveGroupId() : null;
+          if (typeof sendWsSubscribe === 'function') {
+            sendWsSubscribe(activeGid, typeof wiretapScope !== 'undefined' ? wiretapScope : 'current');
+          }
+          if (activeGid && typeof syncDeepScanJobStatus === 'function') syncDeepScanJobStatus(activeGid);
+          if ((wasReconnect || bootChanged) && typeof syncWiretapCatchup === 'function') {
+            syncWiretapCatchup();
+          }
+
           if (msg.telemetry) {
             // Fall through below to telemetry gauge update
           } else {
             return;
           }
+        } else if (msg.type === 'resync_required') {
+          if (typeof msg.current_seq === 'number') lastServerSeq = msg.current_seq;
+          if (msg.boot_id) lastServerBootId = msg.boot_id;
+          if (typeof syncWiretapCatchup === 'function') syncWiretapCatchup();
+          return;
+        } else if (msg.type === 'subscribed' || msg.type === 'resumed') {
+          return;
+        } else if (msg.type === 'subscription_rejected') {
+          console.warn('WebSocket subscription rejected:', msg.detail || msg.group_id);
+          return;
         }
         if (msg.type === 'sync_status_changed') {
           lastBackendHealth = { ...(lastBackendHealth || {}), ...(msg.data || msg) };
@@ -13499,15 +13570,27 @@ body.theme-light .kage-skeleton-line::after {
         }
       } catch (e) {}
     };
-    ws.onerror = () => {
+    sock.onerror = () => {
+      if (sock._kageGen !== wsConnectionGeneration || ws !== sock) return;
+      wsVerified = false;
+      if (wsHandshakeTimer) {
+        clearTimeout(wsHandshakeTimer);
+        wsHandshakeTimer = null;
+      }
       if (wsHeartbeatTimer) {
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = null;
       }
       if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
     };
-    ws.onclose = (e) => {
+    sock.onclose = (e) => {
+      if (sock._kageGen !== wsConnectionGeneration || ws !== sock) return;
+      wsVerified = false;
       wsLastDisconnectedAt = Date.now();
+      if (wsHandshakeTimer) {
+        clearTimeout(wsHandshakeTimer);
+        wsHandshakeTimer = null;
+      }
       if (wsHeartbeatTimer) {
         clearInterval(wsHeartbeatTimer);
         wsHeartbeatTimer = null;
@@ -13515,13 +13598,20 @@ body.theme-light .kage-skeleton-line::after {
       if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
       if (e.code === 1008 || e.code === 4001) {
         console.warn("WebSocket authorization clearance rejected (1008).");
+        if (typeof reportSubsystemIssue === 'function') {
+          reportSubsystemIssue('WEBSOCKET', 'WEBSOCKET DISCONNECTED', 'WebSocket authorization rejected — re-authenticate to resume live stream.');
+        }
         if (wsReconnectTimer) {
           clearTimeout(wsReconnectTimer);
           wsReconnectTimer = null;
         }
         return;
       }
-      if (isOwnerVerified) {
+      if (!sock._kageManualClose && typeof reportSubsystemIssue === 'function') {
+        const closeDetail = e.reason ? `WebSocket closed (${e.code}: ${e.reason})` : `WebSocket disconnected (code ${e.code})`;
+        reportSubsystemIssue('WEBSOCKET', 'WEBSOCKET DISCONNECTED', closeDetail);
+      }
+      if (isOwnerVerified && !sock._kageManualClose) {
         // Controlled exponential backoff with jitter (faster initial reconnect on graceful restart 1001)
         const restartDelay = (e.code === 1001) ? 1200 : null;
         scheduleWsReconnect(restartDelay);
@@ -16255,7 +16345,8 @@ body.theme-light .kage-skeleton-line::after {
       ws.send(JSON.stringify({
         type: 'subscribe',
         scope: scope || 'current',
-        group_id: (scope === 'all' || !gid) ? null : parseInt(gid, 10)
+        group_id: (scope === 'all' || !gid) ? null : parseInt(gid, 10),
+        ack: true
       }));
     } catch (_) {}
   }
@@ -16266,12 +16357,15 @@ body.theme-light .kage-skeleton-line::after {
     const dockDot = document.querySelector('.hud-pulse-dot-green');
     const healthBtnTxt = document.getElementById('wiretap-ingestion-health-txt');
     const h = lastBackendHealth || {};
-    const wsOpen = Boolean(ws && ws.readyState === WebSocket.OPEN);
-    const wsConnecting = Boolean(ws && ws.readyState === WebSocket.CONNECTING);
+    const wsOpen = Boolean(ws && ws.readyState === WebSocket.OPEN && wsVerified);
+    const wsHandshaking = Boolean(ws && ws.readyState === WebSocket.OPEN && !wsVerified);
+    const wsConnecting = Boolean((ws && ws.readyState === WebSocket.CONNECTING) || wsHandshaking);
     const tgConn = h.telegram_connected;
     const tgAuth = h.telegram_authorized;
     const tgErr = h.telegram_error;
     const connState = String(h.connection_state || '').toUpperCase();
+    const backendHealthy = h.backend_healthy !== false;
+    const dbHealthy = h.database_healthy !== false;
 
     let label = 'CHECKING';
     let color = '#94a3b8';
@@ -16285,6 +16379,18 @@ body.theme-light .kage-skeleton-line::after {
       dockText = 'MTPROTO SENSOR // STANDBY';
       dotClass = 'hud-pulse-dot-green status-degraded';
       healthBadgeText = '🔒 SYNC: LOCKED';
+    } else if (!backendHealthy) {
+      label = 'SERVER OFFLINE';
+      color = '#ef4444';
+      dockText = 'KAGE SERVER // OFFLINE';
+      dotClass = 'hud-pulse-dot-green status-offline';
+      healthBadgeText = '⚠️ SERVER OFFLINE';
+    } else if (!dbHealthy) {
+      label = 'DB UNAVAILABLE';
+      color = '#ef4444';
+      dockText = 'KAGE DATABASE // UNAVAILABLE';
+      dotClass = 'hud-pulse-dot-green status-offline';
+      healthBadgeText = '⚠️ DB UNAVAILABLE';
     } else if (connState === 'AUTHENTICATION_REQUIRED' || (tgConn === false && (h.sync_status === 'AUTH_REQUIRED' || (tgErr && /AuthKey|not authorized|SessionRevoked/i.test(tgErr)))) || (tgAuth === false && tgConn === true)) {
       label = 'TG AUTH REQ';
       color = '#ef4444';
@@ -16306,7 +16412,7 @@ body.theme-light .kage-skeleton-line::after {
     } else if (connState === 'FAILED' || tgConn === false) {
       label = 'TG OFFLINE';
       color = '#ef4444';
-      dockText = 'MTPROTO SENSOR // OFFLINE';
+      dockText = wsOpen ? 'TG OFFLINE // WS LIVE' : 'MTPROTO SENSOR // OFFLINE';
       dotClass = 'hud-pulse-dot-green status-offline';
       healthBadgeText = '⚠️ TG OFFLINE';
     } else if (!wsOpen) {
@@ -16331,9 +16437,13 @@ body.theme-light .kage-skeleton-line::after {
     }
 
     const diagTip = [
-      `State: ${connState || h.sync_status || label}`,
+      `WS: ${wsOpen ? 'VERIFIED' : (wsConnecting ? 'CONNECTING' : 'DISCONNECTED')}`,
+      `TG: ${connState || h.sync_status || (tgConn ? 'CONNECTED' : 'OFFLINE')}`,
+      `API: ${backendHealthy ? 'OK' : 'OFFLINE'}`,
+      `DB: ${dbHealthy ? 'OK' : 'UNAVAILABLE'}`,
       h.failure_class ? `Class: ${h.failure_class}` : null,
       tgErr ? `Detail: ${tgErr}` : null,
+      h.last_history_error ? `History: ${h.last_history_error}` : null,
       h.worker_id ? `Worker: ${h.worker_id}` : null,
       h.reconnect_attempts ? `Reconnects: ${h.reconnect_attempts}` : null,
       h.recovery_status && h.recovery_status !== 'idle' ? `Recovery: ${h.recovery_status}` : null,
@@ -16798,8 +16908,8 @@ body.theme-light .kage-skeleton-line::after {
   // Active Connection Wakeup: auto-reconnects WS and fetches missed delta messages when waking/returning
   function handleConnectionWakeup() {
     if (!isOwnerVerified) return;
-    if (typeof updateServiceConnectivityUI === 'function' && navigator.onLine) {
-      updateServiceConnectivityUI(false);
+    if (typeof resolveSubsystemIssue === 'function' && navigator.onLine) {
+      resolveSubsystemIssue('SERVER');
     }
     const wasDead = !ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING;
     if (wasDead) {
@@ -16817,8 +16927,8 @@ body.theme-light .kage-skeleton-line::after {
     if (isOwnerVerified) syncWiretapCatchup();
   });
   window.addEventListener('offline', () => {
-    if (typeof updateServiceConnectivityUI === 'function') {
-      updateServiceConnectivityUI(true, 'Network offline — waiting for connection...');
+    if (typeof reportSubsystemIssue === 'function') {
+      reportSubsystemIssue('SERVER', 'SERVER OFFLINE', 'Browser network offline — waiting for connection...');
     }
   });
   window.addEventListener('focus', handleConnectionWakeup);
@@ -16892,20 +17002,74 @@ body.theme-light .kage-skeleton-line::after {
 
     const fetchId = ++activeWiretapFetchId;
     const requestedGid = gid;
+    const corrId = 'hist_' + Math.random().toString(36).slice(2, 10);
     sendWsSubscribe(gid, wiretapScope);
+
+    const renderHistoryFailureState = (reasonText, corrRef = corrId, showKeepListening = true) => {
+      if (fetchId !== activeWiretapFetchId || !isSameGroup(getActiveGroupId(), requestedGid)) return;
+      if (stream.querySelector('.wiretap-card')) {
+        if (typeof showToast === 'function') {
+          showToast(`History refresh error for ${targetName}: ${reasonText}`, 'warning');
+        }
+        return;
+      }
+      stream.innerHTML = `
+        <div class="wiretap-init-state" style="gap: 8px;">
+          <i data-lucide="alert-triangle" style="width: 28px; height: 28px; color: var(--vermilion);"></i>
+          <p style="margin: 2px 0 0 0;">HISTORY REQUEST FAILED for <b>${escapeHtml(targetName)}</b></p>
+          <span style="font-size: 11px; color: #fca5a5; max-width: 520px; word-break: break-word;">${escapeHtml(reasonText)}</span>
+          <span class="font-mono" style="font-size: 10px; color: var(--muted);">Correlation ID: ${escapeHtml(corrRef)}${showKeepListening ? ' • Real-time WebSocket listener unaffected' : ''}</span>
+          <button type="button" onclick="refreshWiretap()" class="btn-xs-outline" style="margin-top: 6px; padding: 6px 14px;">↻ Retry History Fetch</button>
+        </div>
+      `;
+      safeCreateIcons(stream);
+    };
 
     try {
       const abortCtrl = new AbortController();
-      const abortTimer = setTimeout(() => abortCtrl.abort(), 6500);
-      const res = await fetch(`/api/messages?group_id=${gid}&limit=40`, { signal: abortCtrl.signal });
-      clearTimeout(abortTimer);
+      let timedOutByCaller = false;
+      const abortTimer = setTimeout(() => {
+        timedOutByCaller = true;
+        abortCtrl.abort();
+      }, 15000);
+      let res;
+      try {
+        res = await fetch(`/api/messages?group_id=${gid}&limit=40`, {
+          signal: abortCtrl.signal,
+          _kageCallerAbort: true,
+          headers: { 'X-Correlation-ID': corrId },
+        });
+      } catch (innerErr) {
+        if (timedOutByCaller) {
+          innerErr._kageHistoryTimeout = true;
+        }
+        throw innerErr;
+      } finally {
+        clearTimeout(abortTimer);
+      }
       // If user switched to another group while fetching, discard response!
       if (fetchId !== activeWiretapFetchId || !isSameGroup(getActiveGroupId(), requestedGid)) return;
+
+      const respCorrId = (res.headers && res.headers.get('X-Correlation-ID')) || corrId;
+      const historySource = (res.headers && res.headers.get('X-History-Source')) || '';
+      const historyDegraded = (res.headers && res.headers.get('X-History-Degraded')) === 'true';
+      const historyReason = (res.headers && res.headers.get('X-History-Reason')) || '';
+      const tgConnHdr = (res.headers && res.headers.get('X-Telegram-Connected'));
 
       if (res.ok) {
         const msgs = await res.json();
         // Check again after json parsing
         if (fetchId !== activeWiretapFetchId || !isSameGroup(getActiveGroupId(), requestedGid)) return;
+
+        if (!historyDegraded && typeof resolveSubsystemIssue === 'function') {
+          resolveSubsystemIssue('HISTORY', 'History synchronized cleanly');
+        } else if (historyDegraded && typeof reportSubsystemIssue === 'function') {
+          if (tgConnHdr === 'false') {
+            reportSubsystemIssue('TELEGRAM', 'TELEGRAM DISCONNECTED', historyReason || 'Telegram offline — displaying cached DB history');
+          } else {
+            reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `Live Telegram fetch degraded (${historyReason || 'DB cache shown'}) [${respCorrId}]`);
+          }
+        }
 
         if (Array.isArray(msgs) && msgs.length > 0) {
           const curInit = stream.querySelector('.wiretap-init-state');
@@ -16940,24 +17104,39 @@ body.theme-light .kage-skeleton-line::after {
             <div class="wiretap-init-state">
               <i data-lucide="radio" style="width: 28px; height: 28px; color: var(--vermilion); opacity: 0.8;"></i>
               <p>Wiretap listening to <b>${escapeHtml(targetName)}</b></p>
-              <span style="font-size: 10px; color: var(--muted);">No recent messages in history. New messages sent in this group will appear here live.</span>
+              <span style="font-size: 10px; color: var(--muted);">No recent messages in history (${escapeHtml(historySource || 'mtproto')}). New messages sent in this group will appear here live.</span>
             </div>
           `;
           safeCreateIcons(stream);
         }
+      } else {
+        let errBody = {};
+        try { errBody = await res.json(); } catch (_) {}
+        const detail = errBody.detail || `HTTP ${res.status} while fetching history`;
+        const errSubsystem = String(errBody.subsystem || '').toUpperCase();
+        const errCorr = errBody.correlation_id || respCorrId;
+        if (typeof reportSubsystemIssue === 'function') {
+          if (errSubsystem === 'DATABASE' || errBody.error_code === 'DATABASE_UNAVAILABLE') {
+            reportSubsystemIssue('DATABASE', 'DATABASE UNAVAILABLE', `${detail} [${errCorr}]`);
+          } else if (errSubsystem === 'TELEGRAM') {
+            reportSubsystemIssue('TELEGRAM', 'TELEGRAM DISCONNECTED', `${detail} [${errCorr}]`);
+          } else {
+            reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `${detail} [HTTP ${res.status}, ${errCorr}]`);
+          }
+        }
+        renderHistoryFailureState(`${detail} (HTTP ${res.status})`, errCorr, true);
       }
     } catch (e) {
-      console.error("Failed to load initial messages:", e);
-      if (fetchId === activeWiretapFetchId && !stream.querySelector('.wiretap-card')) {
-        stream.innerHTML = `
-          <div class="wiretap-init-state">
-            <i data-lucide="alert-triangle" style="width: 28px; height: 28px; color: var(--vermilion);"></i>
-            <p>Could not fetch history for <b>${escapeHtml(targetName)}</b></p>
-            <span style="font-size: 10px; color: var(--muted);">Listening live for new incoming messages...</span>
-          </div>
-        `;
-        safeCreateIcons(stream);
+      if (fetchId !== activeWiretapFetchId || !isSameGroup(getActiveGroupId(), requestedGid)) return;
+      const isTimeout = Boolean(e && (e._kageHistoryTimeout || e.name === 'AbortError'));
+      const reasonMsg = isTimeout
+        ? 'History request timed out after 15s (MTProto or proxy slow)'
+        : (e && e.message ? `Network error: ${e.message}` : 'Failed to reach history endpoint');
+      console.error("Failed to load initial messages:", reasonMsg, e);
+      if (typeof reportSubsystemIssue === 'function') {
+        reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `${reasonMsg} [${corrId}]`);
       }
+      renderHistoryFailureState(reasonMsg, corrId, true);
     }
   }
 
@@ -24022,9 +24201,27 @@ body.theme-light .kage-skeleton-line::after {
     if (document.hidden) return;
     try {
       const res = await fetch('/api/system/health');
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status >= 502 && res.status <= 504 && typeof reportSubsystemIssue === 'function') {
+          reportSubsystemIssue('SERVER', 'SERVER RECONNECTING', `Backend health check returned HTTP ${res.status} — retrying...`);
+        }
+        return;
+      }
       const data = await res.json();
       lastBackendHealth = data;
+      if (typeof resolveSubsystemIssue === 'function') {
+        resolveSubsystemIssue('SERVER', 'Backend API online');
+        if (data.database_healthy === false) {
+          reportSubsystemIssue('DATABASE', 'DATABASE UNAVAILABLE', (data.database && data.database.error) || 'Database health check failed');
+        } else {
+          resolveSubsystemIssue('DATABASE', 'Database connection restored');
+        }
+        if (data.telegram_connected === false || String(data.connection_state || '').toUpperCase() === 'FAILED') {
+          reportSubsystemIssue('TELEGRAM', 'TELEGRAM DISCONNECTED', data.last_disconnection_reason || data.telegram_error || 'Telegram MTProto disconnected');
+        } else if (data.telegram_connected && data.telegram_authorized !== false) {
+          resolveSubsystemIssue('TELEGRAM', 'Telegram MTProto reconnected');
+        }
+      }
       updateWiretapSyncStatusUI();
 
       // 1. Telegram MTProto connection
@@ -24089,7 +24286,13 @@ body.theme-light .kage-skeleton-line::after {
         }
       }
     } catch (e) {
-      lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: false, sync_status: 'DISCONNECTED' };
+      lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: false };
+      if (typeof reportSubsystemIssue === 'function') {
+        const offlineMsg = navigator.onLine === false
+          ? 'Browser network offline — waiting for connection...'
+          : 'KAGE API server unreachable — reconnecting...';
+        reportSubsystemIssue('SERVER', navigator.onLine === false ? 'SERVER OFFLINE' : 'SERVER RECONNECTING', offlineMsg);
+      }
       updateWiretapSyncStatusUI();
       const beStatus = document.getElementById('health-backend-status');
       const beDot = document.getElementById('health-be-dot');
@@ -24250,22 +24453,53 @@ body.theme-light .kage-skeleton-line::after {
     } catch (e) {}
   }
 
-  // Global Frontend Resilience: Connectivity Banner & Error Boundaries
+  // Global Frontend Resilience: Subsystem-Specific Connectivity Banner & Error Boundaries
   let _kageConsecutiveFailures = 0;
-  function updateServiceConnectivityUI(isOfflineOrDegraded, reason = '') {
+  const _kageActiveIssues = {};
+  const _kageAckedIssues = {};
+  const _kageIssuePriority = {
+    DATABASE: 5,
+    SERVER: 4,
+    TELEGRAM: 3,
+    WEBSOCKET: 2,
+    HISTORY: 1,
+  };
+  let _kageHadFailureBanner = false;
+  let _kageLastRenderedKey = '';
+  let _kageRestoreTimer = null;
+
+  function _renderConnectivityBanner() {
     try {
       let banner = document.getElementById('kage-connectivity-banner');
-      if (!isOfflineOrDegraded) {
-        _kageConsecutiveFailures = 0;
-        if (banner) banner.style.display = 'none';
+      const entries = Object.entries(_kageActiveIssues).filter(([sub, info]) => {
+        const sig = `${sub}:${info.code}:${info.detail}`;
+        return _kageAckedIssues[sub] !== sig;
+      });
+      if (entries.length === 0) {
+        if (banner && banner.getAttribute('data-state') !== 'RESTORED') {
+          banner.style.display = 'none';
+          _kageLastRenderedKey = '';
+        }
         return;
+      }
+      entries.sort((a, b) => (_kageIssuePriority[b[0]] || 0) - (_kageIssuePriority[a[0]] || 0));
+      const [topSub, topInfo] = entries[0];
+      const renderKey = `${topSub}|${topInfo.code}|${topInfo.detail}`;
+      if (banner && _kageLastRenderedKey === renderKey && banner.style.display !== 'none') {
+        return; // Deduplicate identical active notifications
+      }
+      _kageHadFailureBanner = true;
+      _kageLastRenderedKey = renderKey;
+      if (_kageRestoreTimer) {
+        clearTimeout(_kageRestoreTimer);
+        _kageRestoreTimer = null;
       }
       if (!banner) {
         banner = document.createElement('div');
         banner.id = 'kage-connectivity-banner';
         banner.style.cssText = [
           'position:fixed', 'bottom:16px', 'left:16px', 'z-index:10020',
-          'background:rgba(18,12,14,0.92)', 'border:1px solid rgba(245,158,11,0.55)',
+          'background:rgba(18,12,14,0.94)', 'border:1px solid rgba(245,158,11,0.55)',
           'color:#fde68a', 'padding:8px 14px', 'border-radius:999px',
           'font-family:var(--font-mono)', 'font-size:11px', 'display:none',
           'align-items:center', 'gap:10px', 'backdrop-filter:blur(12px)',
@@ -24273,10 +24507,78 @@ body.theme-light .kage-skeleton-line::after {
         ].join(';');
         document.body.appendChild(banner);
       }
-      const msg = reason || 'Reconnecting to KAGE server...';
-      banner.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:#f59e0b;display:inline-block;flex-shrink:0;"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(msg)}</span><button type="button" onclick="this.parentElement.style.display='none'" style="background:none;border:none;color:#cbd5e1;cursor:pointer;font-size:12px;padding:0 2px;">✕</button>`;
+      const isCrit = topInfo.code === 'SERVER OFFLINE' || topInfo.code === 'DATABASE UNAVAILABLE' || topInfo.code === 'TELEGRAM DISCONNECTED';
+      const dotColor = isCrit ? '#ef4444' : '#f59e0b';
+      banner.style.borderColor = isCrit ? 'rgba(239,68,68,0.65)' : 'rgba(245,158,11,0.55)';
+      banner.style.color = isCrit ? '#fecaca' : '#fde68a';
+      banner.setAttribute('data-state', topInfo.code);
+      const labelText = topInfo.detail ? `${topInfo.code}: ${topInfo.detail}` : topInfo.code;
+      const moreCount = entries.length > 1 ? ` (+${entries.length - 1})` : '';
+      banner.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:${dotColor};display:inline-block;flex-shrink:0;"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(labelText + moreCount)}</span><button type="button" onclick="window._ackKageConnectivityBanner('${escapeHtml(topSub)}')" style="background:none;border:none;color:#cbd5e1;cursor:pointer;font-size:12px;padding:0 2px;">✕</button>`;
       banner.style.display = 'inline-flex';
     } catch (_) {}
+  }
+
+  window._ackKageConnectivityBanner = function(sub) {
+    if (sub && _kageActiveIssues[sub]) {
+      const info = _kageActiveIssues[sub];
+      _kageAckedIssues[sub] = `${sub}:${info.code}:${info.detail}`;
+    }
+    const banner = document.getElementById('kage-connectivity-banner');
+    if (banner) banner.style.display = 'none';
+    _kageLastRenderedKey = '';
+  };
+
+  function reportSubsystemIssue(subsystem, stateCode, detail = '') {
+    const sub = String(subsystem || 'SERVER').toUpperCase();
+    const prev = _kageActiveIssues[sub];
+    if (prev && prev.code === stateCode && prev.detail === detail) {
+      return; // Deduplicate identical subsystem state
+    }
+    _kageActiveIssues[sub] = { code: stateCode, detail: String(detail || ''), at: Date.now() };
+    delete _kageAckedIssues[sub];
+    _renderConnectivityBanner();
+  }
+
+  function resolveSubsystemIssue(subsystem, recoveryDetail = '') {
+    const sub = String(subsystem || 'SERVER').toUpperCase();
+    const hadIssue = Boolean(_kageActiveIssues[sub]);
+    delete _kageActiveIssues[sub];
+    delete _kageAckedIssues[sub];
+    if (sub === 'SERVER') _kageConsecutiveFailures = 0;
+
+    if (hadIssue && Object.keys(_kageActiveIssues).length === 0 && _kageHadFailureBanner) {
+      _kageHadFailureBanner = false;
+      _kageLastRenderedKey = '';
+      let banner = document.getElementById('kage-connectivity-banner');
+      if (banner) {
+        banner.style.borderColor = 'rgba(52,211,153,0.6)';
+        banner.style.color = '#a7f3d0';
+        banner.setAttribute('data-state', 'RESTORED');
+        const txt = recoveryDetail ? `CONNECTION RESTORED: ${recoveryDetail}` : 'CONNECTION RESTORED';
+        banner.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:#34d399;display:inline-block;flex-shrink:0;"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(txt)}</span>`;
+        banner.style.display = 'inline-flex';
+        if (_kageRestoreTimer) clearTimeout(_kageRestoreTimer);
+        _kageRestoreTimer = setTimeout(() => {
+          const b = document.getElementById('kage-connectivity-banner');
+          if (b && b.getAttribute('data-state') === 'RESTORED') {
+            b.style.display = 'none';
+            b.setAttribute('data-state', '');
+          }
+        }, 3500);
+      }
+    } else {
+      _renderConnectivityBanner();
+    }
+  }
+
+  function updateServiceConnectivityUI(isOfflineOrDegraded, reason = '', subsystem = 'SERVER', stateCode = '') {
+    if (!isOfflineOrDegraded) {
+      resolveSubsystemIssue(subsystem, reason);
+      return;
+    }
+    const inferredCode = stateCode || (navigator.onLine === false ? 'SERVER OFFLINE' : 'SERVER RECONNECTING');
+    reportSubsystemIssue(subsystem, inferredCode, reason);
   }
 
   window.addEventListener('error', (event) => {
@@ -24293,23 +24595,33 @@ body.theme-light .kage-skeleton-line::after {
     } catch (_) {}
   });
 
-  // Global fetch interceptor: auth injection, bounded default timeout, outage detection & 401/403 clearance
+  // Global fetch interceptor: correlation IDs, auth injection, bounded default timeout, subsystem-aware outage detection & 401/403 clearance
   const _rawFetch = window.fetch;
   window.fetch = async function(url, options = {}) {
     const token = getStoredOwnerToken();
+    const isCallerAbort = Boolean(options && options._kageCallerAbort);
+    const hasCallerSignal = Boolean(options && options.signal);
     const nextOpts = { ...options };
-    if (token) {
-      nextOpts.headers = nextOpts.headers || {};
-      if (nextOpts.headers instanceof Headers) {
+    delete nextOpts._kageCallerAbort;
+
+    const reqCorrId = 'kage_' + Math.random().toString(36).slice(2, 10);
+    nextOpts.headers = nextOpts.headers || {};
+    if (nextOpts.headers instanceof Headers) {
+      if (token) {
         if (!nextOpts.headers.has('X-Owner-Token')) nextOpts.headers.append('X-Owner-Token', token);
         if (!nextOpts.headers.has('Authorization')) nextOpts.headers.append('Authorization', 'Bearer ' + token);
-      } else {
+      }
+      if (!nextOpts.headers.has('X-Correlation-ID')) nextOpts.headers.append('X-Correlation-ID', reqCorrId);
+    } else {
+      if (token) {
         if (!nextOpts.headers['X-Owner-Token']) nextOpts.headers['X-Owner-Token'] = token;
         if (!nextOpts.headers['Authorization']) nextOpts.headers['Authorization'] = 'Bearer ' + token;
       }
+      if (!nextOpts.headers['X-Correlation-ID']) nextOpts.headers['X-Correlation-ID'] = reqCorrId;
     }
 
     const urlStr = typeof url === 'string' ? url : (url && url.url) || '';
+    const isHistoryReq = urlStr.startsWith('/api/messages?') || urlStr.includes('/api/messages/history');
     const isLongRunning = urlStr.includes('/audio_stream') || urlStr.includes('/export/') || urlStr.includes('/recording/') || urlStr.includes('/upload_') || urlStr.includes('/scan') || urlStr.includes('/deep_scan');
     let abortCtrl = null;
     let timeoutTid = null;
@@ -24324,21 +24636,46 @@ body.theme-light .kage-skeleton-line::after {
     try {
       response = await _rawFetch(url, nextOpts);
       if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/')) {
-        _kageConsecutiveFailures++;
-        if (_kageConsecutiveFailures >= 2) {
-          updateServiceConnectivityUI(true, 'Backend temporarily restarting — retrying...');
+        if (isHistoryReq) {
+          reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `History endpoint returned HTTP ${response.status} [${reqCorrId}]`);
+        } else {
+          _kageConsecutiveFailures++;
+          if (_kageConsecutiveFailures >= 4) {
+            reportSubsystemIssue('SERVER', 'SERVER OFFLINE', `Backend unavailable (HTTP ${response.status})`);
+          } else if (_kageConsecutiveFailures >= 2) {
+            reportSubsystemIssue('SERVER', 'SERVER RECONNECTING', `Backend temporarily unavailable (HTTP ${response.status}) — retrying...`);
+          }
         }
-      } else if (response.ok && urlStr.startsWith('/api/') && _kageConsecutiveFailures > 0) {
-        updateServiceConnectivityUI(false);
+      } else if (response.status === 503 && urlStr.startsWith('/api/')) {
+        try {
+          const cloneData = await response.clone().json();
+          if (cloneData && (cloneData.subsystem === 'DATABASE' || cloneData.error_code === 'DATABASE_UNAVAILABLE')) {
+            reportSubsystemIssue('DATABASE', 'DATABASE UNAVAILABLE', cloneData.detail || 'Database temporarily unavailable');
+          }
+        } catch (_) {}
+      } else if (response.ok && urlStr.startsWith('/api/')) {
+        if (!isHistoryReq && (_kageConsecutiveFailures > 0 || _kageActiveIssues['SERVER'])) {
+          resolveSubsystemIssue('SERVER', 'Server API connection restored');
+        }
       }
     } catch (fetchErr) {
+      const abortedByCaller = isCallerAbort || (hasCallerSignal && fetchErr && fetchErr.name === 'AbortError');
+      if (abortedByCaller) {
+        // Caller-initiated AbortError (e.g. history timeout or group switch) must NOT declare the server offline
+        throw fetchErr;
+      }
       if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/')) {
-        _kageConsecutiveFailures++;
-        if (_kageConsecutiveFailures >= 2) {
-          const offlineMsg = navigator.onLine === false
-            ? 'Network offline — waiting for connection...'
-            : 'Server connection interrupted — reconnecting...';
-          updateServiceConnectivityUI(true, offlineMsg);
+        if (isHistoryReq) {
+          reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `${fetchErr?.message || 'History request failed'} [${reqCorrId}]`);
+        } else {
+          _kageConsecutiveFailures++;
+          if (navigator.onLine === false) {
+            reportSubsystemIssue('SERVER', 'SERVER OFFLINE', 'Browser network offline — waiting for connection...');
+          } else if (_kageConsecutiveFailures >= 4) {
+            reportSubsystemIssue('SERVER', 'SERVER OFFLINE', 'Backend server unreachable — check deployment or network');
+          } else if (_kageConsecutiveFailures >= 2) {
+            reportSubsystemIssue('SERVER', 'SERVER RECONNECTING', 'Server connection interrupted — reconnecting...');
+          }
         }
       }
       throw fetchErr;

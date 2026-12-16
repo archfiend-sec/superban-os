@@ -246,6 +246,10 @@ class SuperBanEngine:
             "last_processing_started_at": None,
             "last_message_persisted_at": None,
             "last_ws_broadcast_at": None,
+            "last_successful_history_request_at": None,
+            "last_history_error": None,
+            "last_history_correlation_id": None,
+            "websocket_clients": 0,
             "last_catch_up_at": None,
             "last_reconciliation_at": None,
             "disconnected_at": None,
@@ -1180,8 +1184,6 @@ class SuperBanEngine:
 
     async def get_group_entity(self, group_id: int):
         """Fast entity resolution without triggering MTProto flood wait."""
-        await self.ensure_connected()
-
         def _clean_gid_norm(val) -> str:
             s = str(val or "").strip()
             if s.startswith("-100"):
@@ -1198,6 +1200,13 @@ class SuperBanEngine:
                 if _clean_gid_norm(g.get("id")) == clean_target:
                     return g["entity"]
 
+        try:
+            conn_ok = await asyncio.wait_for(self.ensure_connected(), timeout=3.0)
+        except Exception:
+            conn_ok = False
+        if not conn_ok and callable(getattr(self.client, "is_connected", None)) and self.client.is_connected() is False:
+            return None
+
         # Try client.get_entity across polymorphic ID variants
         candidates = [group_id]
         if clean_target.isdigit():
@@ -1211,16 +1220,19 @@ class SuperBanEngine:
 
         for cand in candidates:
             try:
-                ent = await self.client.get_entity(cand)
+                ent = await asyncio.wait_for(self.client.get_entity(cand), timeout=2.0)
                 if ent:
                     return ent
             except Exception:
                 pass
 
-        dialogs = await self.get_dialogs(force=True)
-        for g in dialogs:
-            if _clean_gid_norm(g.get("id")) == clean_target:
-                return g["entity"]
+        try:
+            dialogs = await asyncio.wait_for(self.get_dialogs(force=True), timeout=3.5)
+            for g in dialogs or []:
+                if _clean_gid_norm(g.get("id")) == clean_target:
+                    return g["entity"]
+        except Exception:
+            pass
         return None
 
     async def get_group_roles_map(self, group_entity, force_refresh: bool = False) -> Dict[int, Dict[str, Any]]:
@@ -4162,14 +4174,17 @@ class SuperBanEngine:
     async def get_recent_messages(self, group_entity, limit: int = 30, after_id: int = 0) -> List[Dict[str, Any]]:
         """Retrieve recent (or catch-up delta since after_id) messages for live wiretap."""
         res = []
+        gid = getattr(group_entity, 'id', 0)
+        if not gid and isinstance(group_entity, int):
+            gid = group_entity
+        self._last_recent_messages_error = None
         try:
+            if callable(getattr(self.client, "is_connected", None)) and self.client.is_connected() is False:
+                raise ConnectionError("Telegram client disconnected")
             gm_kwargs: Dict[str, Any] = {"limit": limit}
             if after_id and int(after_id) > 0:
                 gm_kwargs["min_id"] = int(after_id)
-            messages = await self.client.get_messages(group_entity, **gm_kwargs)
-            gid = getattr(group_entity, 'id', 0)
-            if not gid and isinstance(group_entity, int):
-                gid = group_entity
+            messages = await asyncio.wait_for(self.client.get_messages(group_entity, **gm_kwargs), timeout=7.5)
             my_id = await self.get_me_id()
             msg_map = {m.id: m for m in messages if m}
             async def _process_single_msg(msg):
@@ -4351,7 +4366,11 @@ class SuperBanEngine:
                     logger.debug(f"Live messages batch save notice: {bse}")
 
         except Exception as e:
-            logger.error(f"Error fetching recent messages: {e}")
+            err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            self._last_recent_messages_error = err_msg
+            if hasattr(self, "sync_metrics") and isinstance(self.sync_metrics, dict):
+                self.sync_metrics["last_history_error"] = err_msg
+            logger.error(f"Error fetching recent messages: {err_msg}")
             if not res and self.db and hasattr(self.db, "get_stored_messages"):
                 logger.info(f"Falling back to stored SQLite messages for group {gid}")
                 gid_val = getattr(group_entity, 'id', group_entity) if group_entity else None

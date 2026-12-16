@@ -181,15 +181,18 @@ def create_app(engine: SuperBanEngine):
     ws_client_meta: Dict[WebSocket, Dict[str, Any]] = {}
     _ws_seq_counter = 0
     _ws_event_buffer: deque = deque(maxlen=500)
+    _server_boot_id = uuid.uuid4().hex[:10]
     cached_members: Dict[int, list] = {}
     cached_members_ts: Dict[int, float] = {}
     app_metrics: Dict[str, Any] = {
         "started_at": time.time(),
+        "boot_id": _server_boot_id,
         "shutting_down": False,
         "requests_total": 0,
         "requests_4xx": 0,
         "requests_5xx": 0,
         "latency_sum_ms": 0.0,
+        "ws_state": "IDLE",
         "ws_disconnects_total": 0,
         "ws_broadcasts_total": 0,
         "ws_broadcast_errors": 0,
@@ -377,6 +380,9 @@ def create_app(engine: SuperBanEngine):
             if d and not isinstance(d, Exception):
                 connected_clients.discard(d)
                 ws_client_meta.pop(d, None)
+        app_metrics["ws_state"] = "CONNECTED" if connected_clients else "IDLE"
+        if hasattr(engine, "sync_metrics") and isinstance(engine.sync_metrics, dict):
+            engine.sync_metrics["websocket_clients"] = len(connected_clients)
 
     engine.register_listener(broadcast_ws)
     engine.sentinel.register_callback(broadcast_ws)
@@ -517,16 +523,20 @@ def create_app(engine: SuperBanEngine):
 
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
-        corr_id = uuid.uuid4().hex[:8]
+        corr_id = getattr(getattr(request, "state", None), "correlation_id", None) or uuid.uuid4().hex[:8]
         logger.error(f"[{corr_id}] Internal error on {request.method} {request.url.path}: {type(exc).__name__}: {exc}")
         return JSONResponse(
             status_code=500,
-            content={"detail": "An internal server error occurred.", "correlation_id": corr_id}
+            content={"detail": "An internal server error occurred.", "correlation_id": corr_id},
+            headers={"X-Correlation-ID": corr_id},
         )
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
         headers = dict(exc.headers or {})
+        corr_id = getattr(getattr(request, "state", None), "correlation_id", None)
+        if corr_id and "X-Correlation-ID" not in headers:
+            headers["X-Correlation-ID"] = corr_id
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail},
@@ -536,6 +546,9 @@ def create_app(engine: SuperBanEngine):
     @app.middleware("http")
     async def security_headers_and_limits_middleware(request: Request, call_next):
         req_t0 = time.perf_counter()
+        raw_corr = request.headers.get("X-Correlation-ID") or uuid.uuid4().hex[:12]
+        corr_id = "".join(ch for ch in str(raw_corr) if ch.isalnum() or ch in ("-", "_"))[:32] or uuid.uuid4().hex[:12]
+        request.state.correlation_id = corr_id
         # 1. Enforce HTTPS redirect if reverse proxy received plain HTTP
         if request.headers.get("x-forwarded-proto") == "http":
             url = request.url.replace(scheme="https")
@@ -586,6 +599,7 @@ def create_app(engine: SuperBanEngine):
             csp += " upgrade-insecure-requests;"
         response.headers["Content-Security-Policy"] = csp
         response.headers["Server"] = "SuperBan-Shield/3.2"
+        response.headers["X-Correlation-ID"] = corr_id
         return response
 
     @app.middleware("http")
@@ -2590,48 +2604,165 @@ def create_app(engine: SuperBanEngine):
             return {"action": "info", "reply": f"🤖 AI Copilot processed directive: \"{req.prompt}\". Analyzing group heuristics."}
 
     @app.get("/api/messages")
-    async def get_messages(group_id: int, limit: int = 35, after_id: int = 0):
-        try:
-            entity = None
+    async def get_messages(request: Request, group_id: int, limit: int = 35, after_id: int = 0):
+        corr_id = getattr(getattr(request, "state", None), "correlation_id", None) or uuid.uuid4().hex[:12]
+        safe_limit = max(1, min(int(limit), 100))
+        metrics = getattr(engine, "sync_metrics", {}) if hasattr(engine, "sync_metrics") else {}
+        is_tg_connected = bool(engine.client and hasattr(engine.client, "is_connected") and engine.client.is_connected())
+        explicit_tg_disconnected = (engine.client is None) or (
+            callable(getattr(engine.client, "is_connected", None)) and engine.client.is_connected() is False
+        )
+
+        entity = None
+        history_err: Optional[str] = None
+        history_subsystem = "HISTORY"
+        history_status = 502
+        live_ok = False
+
+        if explicit_tg_disconnected:
+            history_err = metrics.get("last_disconnection_reason") or metrics.get("telegram_error") or "Telegram MTProto client is currently disconnected"
+            history_subsystem = "TELEGRAM"
+            history_status = 503
+        else:
             try:
                 entity = await asyncio.wait_for(engine.get_group_entity(group_id), timeout=3.5)
+                if not entity:
+                    history_err = f"Target group peer ({group_id}) could not be resolved via Telegram MTProto"
+                    history_subsystem = "TELEGRAM"
+                    history_status = 404
+            except asyncio.TimeoutError:
+                history_err = "Telegram group peer lookup timed out (3.5s)"
+                history_subsystem = "HISTORY"
+                history_status = 504
+                entity = None
             except Exception as ee:
-                logger.debug(f"Entity lookup timed out or failed for {group_id}: {ee}")
+                err_name = type(ee).__name__
+                history_err = f"Peer lookup error ({err_name}): {ee}"
+                history_subsystem = "TELEGRAM"
+                history_status = 403 if ("Private" in err_name or "Forbidden" in err_name or "AdminRequired" in err_name) else 502
+                logger.warning(f"[{corr_id}] Entity lookup failed for {group_id}: {history_err}")
                 entity = None
 
-            if not entity:
-                if engine.db and hasattr(engine.db, "get_stored_messages"):
-                    return await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
-                return []
-
-            msgs = []
+        msgs = []
+        if entity is not None and not history_err:
             try:
+                engine._last_recent_messages_error = None
                 if after_id and int(after_id) > 0:
-                    msgs = await asyncio.wait_for(engine.get_recent_messages(entity, limit=limit, after_id=after_id), timeout=4.5)
+                    msgs = await asyncio.wait_for(engine.get_recent_messages(entity, limit=safe_limit, after_id=after_id), timeout=7.5)
                 else:
-                    msgs = await asyncio.wait_for(engine.get_recent_messages(entity, limit=limit), timeout=4.5)
+                    msgs = await asyncio.wait_for(engine.get_recent_messages(entity, limit=safe_limit), timeout=7.5)
+                internal_err = getattr(engine, "_last_recent_messages_error", None)
+                if internal_err:
+                    history_err = f"MTProto history retrieval degraded ({internal_err})"
+                    history_subsystem = "TELEGRAM"
+                    history_status = 504 if "Timeout" in str(internal_err) else 502
+                else:
+                    live_ok = True
+            except asyncio.TimeoutError:
+                history_err = "Telegram MTProto history request timed out (7.5s)"
+                history_subsystem = "HISTORY"
+                history_status = 504
+                logger.warning(f"[{corr_id}] Live get_recent_messages timed out for {group_id}")
+                msgs = []
             except Exception as me:
-                logger.warning(f"Live get_recent_messages timed out/failed for {group_id}: {me}")
+                err_name = type(me).__name__
+                history_err = f"History retrieval error ({err_name}): {me}"
+                history_subsystem = "TELEGRAM"
+                if "FloodWait" in err_name:
+                    history_status = 429
+                elif "Private" in err_name or "AdminRequired" in err_name:
+                    history_status = 403
+                else:
+                    history_status = 502
+                logger.warning(f"[{corr_id}] Live get_recent_messages failed for {group_id}: {history_err}")
                 msgs = []
 
-            if after_id and int(after_id) > 0 and engine.db and hasattr(engine.db, "get_stored_messages"):
-                stored_delta = await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
-                if stored_delta:
-                    by_mid = {int(m["message_id"]): m for m in (msgs or []) if m.get("message_id")}
-                    for sm in stored_delta:
-                        sm_id = int(sm.get("message_id") or 0)
-                        if sm_id and sm_id not in by_mid:
-                            by_mid[sm_id] = sm
-                    return sorted(by_mid.values(), key=lambda x: int(x.get("message_id") or 0))
+        stored_msgs = []
+        db_ok = True
+        db_err: Optional[str] = None
+        if engine.db and hasattr(engine.db, "get_stored_messages"):
+            if (after_id and int(after_id) > 0) or (not live_ok) or (not msgs):
+                try:
+                    stored_msgs = await asyncio.wait_for(
+                        engine.db.get_stored_messages(group_id, limit=safe_limit, after_id=after_id),
+                        timeout=3.5,
+                    )
+                except Exception as dbe:
+                    db_ok = False
+                    db_err = f"{type(dbe).__name__}: {dbe}"
+                    logger.error(f"[{corr_id}] Database get_stored_messages failed for {group_id}: {db_err}")
 
-            if not msgs and engine.db and hasattr(engine.db, "get_stored_messages"):
-                return await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
-            return msgs
-        except Exception as e:
-            logger.error(f"Failed to fetch messages for group {group_id}: {e}")
-            if engine.db and hasattr(engine.db, "get_stored_messages"):
-                return await engine.db.get_stored_messages(group_id, limit=limit, after_id=after_id)
-            return []
+        if after_id and int(after_id) > 0 and stored_msgs:
+            by_mid = {int(m["message_id"]): m for m in (msgs or []) if m.get("message_id")}
+            for sm in stored_msgs:
+                sm_id = int(sm.get("message_id") or 0)
+                if sm_id and sm_id not in by_mid:
+                    by_mid[sm_id] = sm
+            msgs = sorted(by_mid.values(), key=lambda x: int(x.get("message_id") or 0))
+
+        final_msgs = msgs if msgs else (stored_msgs or [])
+        if isinstance(metrics, dict):
+            metrics["last_history_correlation_id"] = corr_id
+
+        base_headers = {
+            "X-Correlation-ID": corr_id,
+            "X-Telegram-Connected": str(is_tg_connected).lower(),
+        }
+
+        if live_ok:
+            if isinstance(metrics, dict):
+                metrics["last_successful_history_request_at"] = time.time()
+                metrics["last_history_error"] = None
+            return JSONResponse(
+                content=final_msgs,
+                headers={**base_headers, "X-History-Source": "mtproto"},
+            )
+
+        if history_err and isinstance(metrics, dict):
+            metrics["last_history_error"] = history_err
+
+        if db_ok and final_msgs:
+            clean_reason = " ".join(str(history_err or "Telegram client unavailable").split())[:180]
+            return JSONResponse(
+                content=final_msgs,
+                headers={
+                    **base_headers,
+                    "X-History-Source": "database_fallback",
+                    "X-History-Degraded": "true",
+                    "X-History-Reason": clean_reason,
+                },
+            )
+
+        if after_id and int(after_id) > 0 and db_ok:
+            return JSONResponse(
+                content=[],
+                headers={**base_headers, "X-History-Source": "database_delta"},
+            )
+
+        if not db_ok:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": f"Database unavailable while loading history ({db_err})",
+                    "subsystem": "DATABASE",
+                    "error_code": "DATABASE_UNAVAILABLE",
+                    "correlation_id": corr_id,
+                    "telegram_connected": is_tg_connected,
+                },
+                headers={**base_headers, "X-History-Source": "error"},
+            )
+
+        return JSONResponse(
+            status_code=history_status,
+            content={
+                "detail": history_err or f"Unable to fetch message history for group {group_id}",
+                "subsystem": history_subsystem,
+                "error_code": "HISTORY_FETCH_FAILED",
+                "correlation_id": corr_id,
+                "telegram_connected": is_tg_connected,
+            },
+            headers={**base_headers, "X-History-Source": "error"},
+        )
 
     @app.get("/api/messages/ingestion/health")
     async def get_ingestion_health(group_id: Optional[int] = None):
@@ -2676,6 +2807,9 @@ def create_app(engine: SuperBanEngine):
             "last_processing_started_at": metrics.get("last_processing_started_at"),
             "last_message_persisted_at": metrics.get("last_message_persisted_at"),
             "last_ws_broadcast_at": metrics.get("last_ws_broadcast_at"),
+            "last_successful_history_request_at": metrics.get("last_successful_history_request_at"),
+            "last_history_error": metrics.get("last_history_error"),
+            "last_history_correlation_id": metrics.get("last_history_correlation_id"),
             "last_heartbeat_at": metrics.get("last_heartbeat_at"),
             "last_reconciliation_at": metrics.get("last_reconciliation_at"),
             "disconnected_at": metrics.get("disconnected_at"),
@@ -2688,6 +2822,9 @@ def create_app(engine: SuperBanEngine):
             "last_recovery_summary": metrics.get("last_recovery_summary"),
             "handler_healthy": bool(metrics.get("handler_healthy", False)),
             "websocket_clients": len(connected_clients),
+            "websocket_state": "CONNECTED" if len(connected_clients) > 0 else "IDLE",
+            "boot_id": _server_boot_id,
+            "mtproto_listener_independent": True,
             "retry_queue_depth": retry_depth,
         }
         return base
@@ -2731,9 +2868,14 @@ def create_app(engine: SuperBanEngine):
                 "message_processing_started_at": metrics.get("last_processing_started_at"),
                 "database_committed_at": metrics.get("last_message_persisted_at"),
                 "website_broadcast_at": metrics.get("last_ws_broadcast_at"),
+                "last_successful_history_request_at": metrics.get("last_successful_history_request_at"),
+                "last_history_error": metrics.get("last_history_error"),
+                "last_history_correlation_id": metrics.get("last_history_correlation_id"),
                 "last_successful_request_at": metrics.get("last_successful_request_at"),
                 "disconnected_at": metrics.get("disconnected_at"),
             },
+            "websocket_state": app_metrics.get("ws_state", "IDLE"),
+            "boot_id": _server_boot_id,
             "events": events,
         }
 
@@ -3225,7 +3367,9 @@ def create_app(engine: SuperBanEngine):
             for ag in allowed_groups:
                 allowed_variants.update(DatabaseManager.get_group_id_variants(ag))
 
+        ws_id = uuid.uuid4().hex[:8]
         meta: Dict[str, Any] = {
+            "ws_id": ws_id,
             "token": token,
             "username": session_user,
             "role": session_role,
@@ -3238,21 +3382,50 @@ def create_app(engine: SuperBanEngine):
         await websocket.accept()
         connected_clients.add(websocket)
         ws_client_meta[websocket] = meta
+        app_metrics["ws_state"] = "CONNECTED"
+        if hasattr(engine, "sync_metrics") and isinstance(engine.sync_metrics, dict):
+            engine.sync_metrics["websocket_clients"] = len(connected_clients)
+
+        async def _replay_since(since_seq: int, client_boot_id: Optional[str] = None, send_ack: bool = False):
+            oldest_seq = _ws_event_buffer[0][0] if _ws_event_buffer else (_ws_seq_counter + 1)
+            boot_mismatch = bool(client_boot_id and client_boot_id != _server_boot_id)
+            seq_gap = (since_seq > _ws_seq_counter) or (since_seq > 0 and since_seq < (oldest_seq - 1))
+            if boot_mismatch or seq_gap:
+                await websocket.send_json({
+                    "type": "resync_required",
+                    "reason": "server_restarted" if boot_mismatch else "sequence_buffer_gap",
+                    "current_seq": _ws_seq_counter,
+                    "boot_id": _server_boot_id,
+                })
+                return
+            replayed = 0
+            for b_seq, b_variants, b_evt in list(_ws_event_buffer):
+                if b_seq > since_seq and _is_ws_authorized_for_variants(meta, b_variants):
+                    await websocket.send_json(b_evt)
+                    replayed += 1
+            if send_ack:
+                await websocket.send_json({
+                    "type": "resumed",
+                    "replayed": replayed,
+                    "current_seq": _ws_seq_counter,
+                    "boot_id": _server_boot_id,
+                })
+
         try:
             await websocket.send_json({
                 "type": "initial",
+                "ws_id": ws_id,
+                "boot_id": _server_boot_id,
                 "telemetry": engine.telemetry,
                 "current_seq": _ws_seq_counter,
                 "sync_metrics": getattr(engine, "sync_metrics", {}),
             })
 
             raw_since_seq = websocket.query_params.get("since_seq")
+            raw_boot_id = websocket.query_params.get("boot_id")
             if raw_since_seq:
                 try:
-                    since_seq = int(raw_since_seq)
-                    for b_seq, b_variants, b_evt in list(_ws_event_buffer):
-                        if b_seq > since_seq and _is_ws_authorized_for_variants(meta, b_variants):
-                            await websocket.send_json(b_evt)
+                    await _replay_since(int(raw_since_seq), client_boot_id=raw_boot_id)
                 except Exception:
                     pass
 
@@ -3278,8 +3451,16 @@ def create_app(engine: SuperBanEngine):
                 elif ctype == "subscribe":
                     scope = ctrl.get("scope", "current")
                     req_gid = ctrl.get("group_id")
+                    want_ack = bool(ctrl.get("ack"))
                     if scope == "all" or not req_gid:
                         meta["subscribed_variants"] = None
+                        if want_ack:
+                            await websocket.send_json({
+                                "type": "subscribed",
+                                "scope": "all",
+                                "group_id": None,
+                                "ts": time.time(),
+                            })
                     else:
                         req_variants = set(DatabaseManager.get_group_id_variants(req_gid))
                         # Reject unauthorized group scope attempts server-side
@@ -3291,12 +3472,21 @@ def create_app(engine: SuperBanEngine):
                             })
                         else:
                             meta["subscribed_variants"] = req_variants
+                            if want_ack:
+                                await websocket.send_json({
+                                    "type": "subscribed",
+                                    "scope": "current",
+                                    "group_id": req_gid,
+                                    "ts": time.time(),
+                                })
                 elif ctype == "resume":
                     try:
                         since_seq = int(ctrl.get("since_seq", 0) or 0)
-                        for b_seq, b_variants, b_evt in list(_ws_event_buffer):
-                            if b_seq > since_seq and _is_ws_authorized_for_variants(meta, b_variants):
-                                await websocket.send_json(b_evt)
+                        await _replay_since(
+                            since_seq,
+                            client_boot_id=ctrl.get("boot_id"),
+                            send_ack=bool(ctrl.get("ack")),
+                        )
                     except Exception:
                         pass
         except WebSocketDisconnect:
@@ -3306,7 +3496,10 @@ def create_app(engine: SuperBanEngine):
         finally:
             connected_clients.discard(websocket)
             ws_client_meta.pop(websocket, None)
+            app_metrics["ws_state"] = "CONNECTED" if connected_clients else "IDLE"
             app_metrics["ws_disconnects_total"] = int(app_metrics.get("ws_disconnects_total", 0)) + 1
+            if hasattr(engine, "sync_metrics") and isinstance(engine.sync_metrics, dict):
+                engine.sync_metrics["websocket_clients"] = len(connected_clients)
 
     # ═══════════════════════════════════════════════════════
     #   SOVEREIGN NON-ADMIN INTELLIGENCE & SPYCRAFT SUITE
@@ -4533,6 +4726,12 @@ def create_app(engine: SuperBanEngine):
             "last_processing_started_at": metrics.get("last_processing_started_at"),
             "last_message_persisted_at": metrics.get("last_message_persisted_at"),
             "last_ws_broadcast_at": metrics.get("last_ws_broadcast_at"),
+            "last_successful_history_request_at": metrics.get("last_successful_history_request_at"),
+            "last_history_error": metrics.get("last_history_error"),
+            "last_history_correlation_id": metrics.get("last_history_correlation_id"),
+            "websocket_state": app_metrics.get("ws_state", "IDLE"),
+            "boot_id": _server_boot_id,
+            "mtproto_listener_independent": True,
             "last_catch_up_at": metrics.get("last_catch_up_at"),
             "last_reconciliation_at": metrics.get("last_reconciliation_at"),
             "disconnected_at": metrics.get("disconnected_at"),
@@ -4562,6 +4761,8 @@ def create_app(engine: SuperBanEngine):
             },
             "database": db_health,
             "realtime": {
+                "ws_state": app_metrics.get("ws_state", "IDLE"),
+                "boot_id": _server_boot_id,
                 "active_websockets": len(connected_clients),
                 "ws_disconnects_total": int(app_metrics.get("ws_disconnects_total", 0)),
                 "ws_broadcasts_total": int(app_metrics.get("ws_broadcasts_total", 0)),
