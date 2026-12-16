@@ -16332,7 +16332,9 @@ body.theme-light .kage-skeleton-line::after {
 
     const diagTip = [
       `State: ${connState || h.sync_status || label}`,
+      h.failure_class ? `Class: ${h.failure_class}` : null,
       tgErr ? `Detail: ${tgErr}` : null,
+      h.worker_id ? `Worker: ${h.worker_id}` : null,
       h.reconnect_attempts ? `Reconnects: ${h.reconnect_attempts}` : null,
       h.recovery_status && h.recovery_status !== 'idle' ? `Recovery: ${h.recovery_status}` : null,
     ].filter(Boolean).join(' | ');

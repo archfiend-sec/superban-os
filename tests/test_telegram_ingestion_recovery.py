@@ -10,7 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from telethon import TelegramClient
 from telethon.errors import AuthKeyDuplicatedError, ChannelPrivateError, FloodWaitError
+from telethon.sessions import StringSession
 from telethon.tl.functions.updates import GetStateRequest
 
 from core.db import DatabaseManager
@@ -514,6 +516,158 @@ class TestTelegramIngestionRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.engine.client, new_client)
         finally:
             OWNER_TOKENS.pop("session-switch-token", None)
+
+    async def test_13_forensic_timeline_sanitization_and_stage_timestamps(self):
+        """Scenario 13: Persistent forensic events redact secrets & expose all 4 pipeline timestamps."""
+        app = create_app(self.engine)
+        tester = _AsyncAsgiTester(app)
+        OWNER_TOKENS["forensic-token"] = time.time() + 3600
+        try:
+            # Record event with sensitive-looking session, hash, and phone
+            secret_msg = (
+                "Failed with session 1BJWap1sBuzAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM "
+                "api_hash=0123456789abcdef0123456789abcdef phone +15559876543"
+            )
+            await self.db.record_forensic_event(
+                "TEST_REDACTION",
+                process_id=12345,
+                worker_id="test-worker-1",
+                failure_class="A_MTPROTO_DISCONNECT",
+                error_message=secret_msg,
+            )
+
+            # Process real message through Sentinel -> DB -> WebSocket broadcast
+            ev = SimpleNamespace(
+                id=1901,
+                chat_id=-100190100,
+                sender_id=420,
+                raw_text="pipeline timestamp telemetry check",
+                message="pipeline timestamp telemetry check",
+                text="pipeline timestamp telemetry check",
+                date=datetime.now(timezone.utc),
+                media=None,
+                action=None,
+                reply_to=None,
+                out=False,
+                get_sender=lambda: asyncio.sleep(0, result=SimpleNamespace(id=420, first_name="Forensic", last_name="User", username="forensic_u", bot=False, premium=False, verified=False)),
+                get_chat=lambda: asyncio.sleep(0, result=SimpleNamespace(id=-100190100, title="Telemetry Group")),
+            )
+            await self.engine.sentinel._process_incoming_message(ev)
+
+            status, data = await tester.http(
+                "GET",
+                "/api/messages/ingestion/forensics",
+                headers={"X-Owner-Token": "forensic-token"},
+            )
+            self.assertEqual(status, 200)
+            ts = data["pipeline_timestamps"]
+            self.assertIsNotNone(ts["telegram_update_received_at"])
+            self.assertIsNotNone(ts["message_processing_started_at"])
+            self.assertIsNotNone(ts["database_committed_at"])
+            self.assertIsNotNone(ts["website_broadcast_at"])
+
+            redacted_events = [e for e in data["events"] if e["event_type"] == "TEST_REDACTION"]
+            self.assertEqual(len(redacted_events), 1)
+            err_txt = redacted_events[0]["error_message"]
+            self.assertIn("[REDACTED_SESSION]", err_txt)
+            self.assertIn("[REDACTED_CRED]", err_txt)
+            self.assertIn("[REDACTED_PHONE]", err_txt)
+            self.assertNotIn("1BJWap1sBuz", err_txt)
+            self.assertNotIn("15559876543", err_txt)
+        finally:
+            OWNER_TOKENS.pop("forensic-token", None)
+
+    async def test_14_telethon_internal_reconnect_ping_and_zombie_handle_repair(self):
+        """Scenario 14: Telethon MTProtoSender._reconnect ping reset, auto-reconnect GetState/catch_up, and zombie _updates_handle detection."""
+        real_tc = TelegramClient(StringSession(), 123456, "0123456789abcdef0123456789abcdef")
+        try:
+            self.engine.set_client(real_tc)
+            self.assertTrue(getattr(real_tc, "_kage_telethon_patched", False))
+
+            # 1. Verify patched MTProtoSender._reconnect clears stuck _ping so 60s keepalive loop cannot storm
+            called_orig = {"cnt": 0}
+            real_tc._sender._ping = 777666555
+
+            async def _fake_inner_reconnect(last_error):
+                called_orig["cnt"] += 1
+                real_tc._sender._ping = 123123  # Simulate un-cleared ping state
+
+            # Wrap original inside already-patched closure test: invoke helper directly cleanly
+            real_tc2 = TelegramClient(StringSession(), 123456, "0123456789abcdef0123456789abcdef")
+            real_tc2._sender._reconnect = _fake_inner_reconnect
+            real_tc2._sender._ping = 999888
+            self.engine._patch_telethon_client_reliability(real_tc2)
+            await real_tc2._sender._reconnect(ConnectionError("simulated tcp reset"))
+            self.assertEqual(called_orig["cnt"], 1)
+            self.assertIsNone(real_tc2._sender._ping)
+
+            # 2. Verify mid-connect timeout zombie state (is_connected=True while _updates_handle is None) is detected
+            real_tc._sender._user_connected = True
+            real_tc._updates_handle = None
+            live_ok, is_auth, reason = await self.engine._verify_mtproto_liveness(real_tc)
+            self.assertFalse(live_ok)
+            self.assertIn("_updates_handle is None", reason)
+
+            # 3. Verify silent MTProto session_id change triggers GetStateRequest + catch_up
+            real_tc._updates_handle = asyncio.create_task(asyncio.sleep(10))
+            real_tc._sender._state._id = 1001
+            self.engine._last_mtproto_session_id = 1000  # Different from current 1001
+            real_tc.is_user_authorized = lambda: asyncio.sleep(0, result=True)
+            rpc_calls = []
+
+            async def _fake_call(sender, req, ordered=False, flood_sleep_threshold=None):
+                rpc_calls.append(type(req).__name__)
+                return SimpleNamespace(pts=1)
+
+            async def _fake_catch_up():
+                rpc_calls.append("catch_up")
+
+            real_tc._call = _fake_call
+            real_tc.catch_up = _fake_catch_up
+            live_ok2, is_auth2, reason2 = await self.engine._verify_mtproto_liveness(real_tc)
+            self.assertTrue(live_ok2)
+            self.assertTrue(is_auth2)
+            self.assertIsNone(reason2)
+            self.assertEqual(self.engine._last_mtproto_session_id, 1001)
+            self.assertIn("GetStateRequest", rpc_calls)
+            self.assertIn("catch_up", rpc_calls)
+            real_tc._updates_handle.cancel()
+        finally:
+            real_tc._sender._user_connected = False
+
+    async def test_15_pytgcalls_client_reset_and_serialized_api_connect(self):
+        """Scenario 15: Switching client clears stale PyTgCalls binding and /api/auth/status + /api/dialogs use ensure_connected."""
+        self.engine.call_py = SimpleNamespace(marker="stale_pytgcalls")
+        self.engine._call_py_started = True
+        new_client = _FakeTelethonClient(connected=True, authorized=True)
+        await self.engine.switch_client(new_client, disconnect_previous=True)
+        self.assertIsNone(self.engine.call_py)
+        self.assertFalse(self.engine._call_py_started)
+
+        app = create_app(self.engine)
+        tester = _AsyncAsgiTester(app)
+        OWNER_TOKENS["api-lock-token"] = time.time() + 3600
+        try:
+            new_client._connected = False
+            ensure_calls = {"n": 0}
+            orig_ensure = self.engine.ensure_connected
+
+            async def _counted_ensure(*args, **kwargs):
+                ensure_calls["n"] += 1
+                return await orig_ensure(*args, **kwargs)
+
+            self.engine.ensure_connected = _counted_ensure
+            s1, d1 = await tester.http("GET", "/api/auth/status", headers={"X-Owner-Token": "api-lock-token"})
+            self.assertEqual(s1, 200)
+            self.assertEqual(ensure_calls["n"], 1)
+
+            new_client._connected = False
+            s2, d2 = await tester.http("GET", "/api/dialogs", headers={"X-Owner-Token": "api-lock-token"})
+            self.assertEqual(s2, 200)
+            self.assertEqual(ensure_calls["n"], 3)
+            self.assertEqual(new_client.connect_calls, 2)  # Reconnected cleanly via ensure_connected(), never bypassed lock
+        finally:
+            OWNER_TOKENS.pop("api-lock-token", None)
 
 
 if __name__ == "__main__":

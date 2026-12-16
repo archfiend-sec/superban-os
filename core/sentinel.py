@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import time
 import logging
 import re
@@ -206,6 +207,16 @@ class SentinelShield:
                 except Exception as e:
                     if self.engine and hasattr(self.engine, "sync_metrics"):
                         self.engine.sync_metrics["failed_operations"] = int(self.engine.sync_metrics.get("failed_operations", 0)) + 1
+                    now_f = time.time()
+                    if self.engine and hasattr(self.engine, "record_forensic") and (now_f - getattr(self, "_last_db_forensic_at", 0.0)) >= 10.0:
+                        self._last_db_forensic_at = now_f
+                        self.engine.record_forensic(
+                            "DB_WRITE_FAILURE",
+                            failure_class="D_DB_PERSISTENCE_FAILURE",
+                            exception_class=type(e).__name__,
+                            error_message=str(e),
+                            reconnect_result=f"retry_attempt_{retry_count + 1}",
+                        )
                     if retry_count + 1 < getattr(self, "_retry_max_attempts", 10):
                         item["_retry_count"] = retry_count + 1
                         try:
@@ -293,6 +304,11 @@ class SentinelShield:
             if not hasattr(self, "_bound_client_ids"):
                 self._bound_client_ids = set()
             self._bound_client_ids.add(id(client))
+            if self.engine and hasattr(self.engine, "record_forensic"):
+                self.engine.record_forensic(
+                    "HANDLER_REGISTERED",
+                    reconnect_result=f"handlers_count_{len(self._active_handlers)}",
+                )
         logger.info("🛡️ SentinelShield event handlers successfully bound to active Telegram client.")
 
     async def emit_sentinel_event(self, event_type: str, data: Dict[str, Any]):
@@ -310,9 +326,18 @@ class SentinelShield:
             return
 
         def _bind_handler(event_builder, fn):
-            wrapped = self.client.on(event_builder)(fn)
-            self._active_handlers.append((wrapped or fn, event_builder))
-            return wrapped or fn
+            @functools.wraps(fn)
+            async def _tracked_handler(event):
+                metrics_obj = getattr(self.engine, "sync_metrics", None) if self.engine else None
+                if isinstance(metrics_obj, dict):
+                    now_rx = time.time()
+                    metrics_obj["last_telegram_update_at"] = now_rx
+                    metrics_obj["last_heartbeat_at"] = now_rx
+                return await fn(event)
+
+            wrapped = self.client.on(event_builder)(_tracked_handler)
+            self._active_handlers.append((wrapped or _tracked_handler, event_builder))
+            return wrapped or _tracked_handler
 
         async def on_chat_action(event):
             if self.engine and hasattr(self.engine, "mark_telegram_update"):
@@ -875,6 +900,11 @@ class SentinelShield:
 
     async def _process_incoming_message(self, event):
         try:
+            if self.engine and hasattr(self.engine, "sync_metrics"):
+                now_proc = time.time()
+                self.engine.sync_metrics["last_processing_started_at"] = now_proc
+                if not self.engine.sync_metrics.get("last_telegram_update_at"):
+                    self.engine.sync_metrics["last_telegram_update_at"] = now_proc
             group_id = getattr(event, 'chat_id', None)
             if group_id is None:
                 peer = getattr(event, 'peer_id', None) or getattr(getattr(event, 'message', None), 'peer_id', None)
@@ -1109,6 +1139,16 @@ class SentinelShield:
                         self.engine.sync_metrics["last_message_persisted_at"] = time.time()
                 except Exception as pre_err:
                     logger.warning(f"Fast pre-broadcast DB save deferred for #{msg_id} ({type(pre_err).__name__}); queueing durable retry")
+                    now_f = time.time()
+                    if self.engine and hasattr(self.engine, "record_forensic") and (now_f - getattr(self, "_last_db_forensic_at", 0.0)) >= 10.0:
+                        self._last_db_forensic_at = now_f
+                        self.engine.record_forensic(
+                            "DB_WRITE_FAILURE",
+                            failure_class="D_DB_PERSISTENCE_FAILURE",
+                            exception_class=type(pre_err).__name__,
+                            error_message=str(pre_err),
+                            reconnect_result="queued_for_retry",
+                        )
                     self._enqueue_retry_message({
                         "group_id": group_id,
                         "group_title": group_title,
@@ -1489,7 +1529,7 @@ class SentinelShield:
                         # Plan H: Autonomous MTProto Report directly to Telegram Trust & Safety
                         if hasattr(self, 'engine') and self.engine:
                             try:
-                                asyncio.create_task(self.engine.report_threat_to_telegram(
+                                self._spawn_guarded_task(self.engine.report_threat_to_telegram(
                                     group_id, event.id, reason="spam",
                                     details=f"Automated threat neutralization: {threat_type} (confidence: {confidence}%)"
                                 ))

@@ -238,6 +238,29 @@ PG_SCHEMA_STATEMENTS: List[str] = [
     );
     """,
     """
+    CREATE TABLE IF NOT EXISTS ingestion_forensic_events (
+        id BIGSERIAL PRIMARY KEY,
+        process_id BIGINT DEFAULT 0,
+        process_started_at TIMESTAMP,
+        worker_id TEXT DEFAULT '',
+        client_instance_id TEXT DEFAULT '',
+        mtproto_session_id TEXT DEFAULT '',
+        event_type TEXT NOT NULL,
+        failure_class TEXT DEFAULT '',
+        connection_state TEXT DEFAULT '',
+        exception_class TEXT DEFAULT '',
+        error_message TEXT DEFAULT '',
+        reconnect_attempt INTEGER DEFAULT 0,
+        reconnect_result TEXT DEFAULT '',
+        queue_size INTEGER DEFAULT 0,
+        processing_state TEXT DEFAULT '',
+        metadata TEXT DEFAULT '{}',
+        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_forensic_events_ts ON ingestion_forensic_events(timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_forensic_events_type ON ingestion_forensic_events(event_type);",
+    """
     CREATE TABLE IF NOT EXISTS historical_group_cursors (
         group_id BIGINT PRIMARY KEY,
         group_title TEXT,

@@ -327,6 +327,28 @@ class DatabaseManager:
                 known_coverage_gaps TEXT DEFAULT '[]'
             );
 
+            CREATE TABLE IF NOT EXISTS ingestion_forensic_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                process_id INTEGER DEFAULT 0,
+                process_started_at TIMESTAMP,
+                worker_id TEXT DEFAULT '',
+                client_instance_id TEXT DEFAULT '',
+                mtproto_session_id TEXT DEFAULT '',
+                event_type TEXT NOT NULL,
+                failure_class TEXT DEFAULT '',
+                connection_state TEXT DEFAULT '',
+                exception_class TEXT DEFAULT '',
+                error_message TEXT DEFAULT '',
+                reconnect_attempt INTEGER DEFAULT 0,
+                reconnect_result TEXT DEFAULT '',
+                queue_size INTEGER DEFAULT 0,
+                processing_state TEXT DEFAULT '',
+                metadata TEXT DEFAULT '{}',
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_forensic_events_ts ON ingestion_forensic_events(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_forensic_events_type ON ingestion_forensic_events(event_type);
+
             CREATE TABLE IF NOT EXISTS surveillance_watchlists (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 target_type TEXT, -- 'keyword' or 'user'
@@ -1686,6 +1708,182 @@ class DatabaseManager:
                 return result
             except Exception as e:
                 logger.debug(f"get_ingestion_checkpoints error: {e}")
+                return []
+
+    @staticmethod
+    def _sanitize_forensic_text(val: Optional[Any], max_len: int = 400) -> str:
+        """Sanitize forensic strings so credentials, MTProto session strings, tokens, and phone numbers are never stored."""
+        if val is None:
+            return ""
+        s = str(val).replace("\x00", "")
+        s = re.sub(r"\b1[A-Za-z0-9+/=_-]{40,}\b", "[REDACTED_SESSION]", s)
+        s = re.sub(r"(?:session_string|api_hash|owner_pin|password|token|authorization)\s*[=:]\s*['\"]?[^\s'\";]+", "[REDACTED_CRED]", s, flags=re.IGNORECASE)
+        s = re.sub(r"\b[0-9a-fA-F]{32,}\b", "[REDACTED_HEX]", s)
+        s = re.sub(r"\+\d{7,15}\b", "+[REDACTED_PHONE]", s)
+        return s[:max_len]
+
+    async def record_forensic_event(
+        self,
+        event_type: str,
+        *,
+        process_id: int = 0,
+        process_started_at: Optional[Any] = None,
+        worker_id: str = "",
+        client_instance_id: str = "",
+        mtproto_session_id: str = "",
+        failure_class: str = "",
+        connection_state: str = "",
+        exception_class: str = "",
+        error_message: str = "",
+        reconnect_attempt: int = 0,
+        reconnect_result: str = "",
+        queue_size: int = 0,
+        processing_state: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
+        """Persist a sanitized, structured ingestion lifecycle/diagnostic event for post-mortem analysis."""
+        if getattr(self, "_closed", False):
+            return
+        async with self.lock:
+            try:
+                now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+                proc_ts = self._to_naive_dt(process_started_at) if process_started_at else None
+                safe_meta = {}
+                if isinstance(metadata, dict):
+                    for k, v in metadata.items():
+                        safe_meta[self._sanitize_forensic_text(k, 64)] = (
+                            self._sanitize_forensic_text(v, 240)
+                            if isinstance(v, str)
+                            else v
+                        )
+                await self._db_execute(
+                    '''INSERT INTO ingestion_forensic_events
+                       (process_id, process_started_at, worker_id, client_instance_id, mtproto_session_id,
+                        event_type, failure_class, connection_state, exception_class, error_message,
+                        reconnect_attempt, reconnect_result, queue_size, processing_state, metadata, timestamp)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                    (
+                        self._clean_int(process_id),
+                        proc_ts,
+                        self._sanitize_forensic_text(worker_id, 128),
+                        self._sanitize_forensic_text(client_instance_id, 64),
+                        self._sanitize_forensic_text(mtproto_session_id, 64),
+                        self._sanitize_forensic_text(event_type, 80),
+                        self._sanitize_forensic_text(failure_class, 64),
+                        self._sanitize_forensic_text(connection_state, 64),
+                        self._sanitize_forensic_text(exception_class, 80),
+                        self._sanitize_forensic_text(error_message, 400),
+                        self._clean_int(reconnect_attempt),
+                        self._sanitize_forensic_text(reconnect_result, 120),
+                        self._clean_int(queue_size),
+                        self._sanitize_forensic_text(processing_state, 120),
+                        json.dumps(safe_meta),
+                        now_dt,
+                    ),
+                )
+                self._forensic_write_counter = getattr(self, "_forensic_write_counter", 0) + 1
+                if (self._forensic_write_counter % 100) == 0:
+                    await self._db_execute(
+                        '''DELETE FROM ingestion_forensic_events
+                           WHERE id NOT IN (
+                               SELECT id FROM ingestion_forensic_events ORDER BY id DESC LIMIT 4000
+                           )'''
+                    )
+            except Exception as e:
+                logger.debug(f"record_forensic_event note: {e}")
+
+    def record_forensic_event_sync(
+        self,
+        event_type: str,
+        *,
+        process_id: int = 0,
+        worker_id: str = "",
+        failure_class: str = "",
+        connection_state: str = "",
+        error_message: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
+        """Best-effort synchronous forensic insert for OS signal handlers (SIGTERM/SIGINT) on SQLite."""
+        if getattr(self, "_closed", False) or self.backend != "sqlite" or self.conn is None:
+            return
+        try:
+            now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+            self.cursor.execute(
+                '''INSERT INTO ingestion_forensic_events
+                   (process_id, worker_id, event_type, failure_class, connection_state, error_message, metadata, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    self._clean_int(process_id),
+                    self._sanitize_forensic_text(worker_id, 128),
+                    self._sanitize_forensic_text(event_type, 80),
+                    self._sanitize_forensic_text(failure_class, 64),
+                    self._sanitize_forensic_text(connection_state, 64),
+                    self._sanitize_forensic_text(error_message, 400),
+                    json.dumps(metadata or {}),
+                    now_dt,
+                ),
+            )
+            self.conn.commit()
+        except Exception:
+            pass
+
+    async def get_forensic_events(
+        self,
+        limit: int = 100,
+        event_type: Optional[str] = None,
+        failure_class: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Retrieve sanitized recent ingestion forensic events newest-first."""
+        async with self.lock:
+            try:
+                clauses: List[str] = []
+                params: List[Any] = []
+                if event_type:
+                    clauses.append("event_type = ?")
+                    params.append(self._clean_str(event_type))
+                if failure_class:
+                    clauses.append("failure_class = ?")
+                    params.append(self._clean_str(failure_class))
+                where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+                safe_limit = max(1, min(int(limit or 100), 500))
+                params.append(safe_limit)
+                rows = await self._db_fetchall(
+                    f'''SELECT id, process_id, process_started_at, worker_id, client_instance_id,
+                               mtproto_session_id, event_type, failure_class, connection_state,
+                               exception_class, error_message, reconnect_attempt, reconnect_result,
+                               queue_size, processing_state, metadata, timestamp
+                        FROM ingestion_forensic_events{where_sql}
+                        ORDER BY id DESC LIMIT ?''',
+                    tuple(params),
+                )
+                out = []
+                for r in rows:
+                    try:
+                        meta_obj = json.loads(r[15] or "{}")
+                    except Exception:
+                        meta_obj = {}
+                    out.append({
+                        "id": r[0],
+                        "process_id": r[1],
+                        "process_started_at": str(r[2]) if r[2] else None,
+                        "worker_id": r[3] or "",
+                        "client_instance_id": r[4] or "",
+                        "mtproto_session_id": r[5] or "",
+                        "event_type": r[6],
+                        "failure_class": r[7] or "",
+                        "connection_state": r[8] or "",
+                        "exception_class": r[9] or "",
+                        "error_message": r[10] or "",
+                        "reconnect_attempt": r[11] or 0,
+                        "reconnect_result": r[12] or "",
+                        "queue_size": r[13] or 0,
+                        "processing_state": r[14] or "",
+                        "metadata": meta_obj,
+                        "timestamp": str(r[16]) if r[16] else None,
+                    })
+                return out
+            except Exception as e:
+                logger.debug(f"get_forensic_events error: {e}")
                 return []
 
     async def log_ingestion_audit(self, event_type: str, group_id: int, group_title: str,

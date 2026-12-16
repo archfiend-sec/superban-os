@@ -217,6 +217,22 @@ def create_app(engine: SuperBanEngine):
                 engine.recon_scheduler.start()
             except Exception as sched_err:
                 logger.warning(f"ReconScheduler startup note: {sched_err}")
+        if db_obj and hasattr(db_obj, "record_forensic_event"):
+            try:
+                await db_obj.record_forensic_event(
+                    "APP_STARTED",
+                    process_id=os.getpid(),
+                    worker_id=getattr(engine, "_worker_id", ""),
+                    client_instance_id=hex(id(engine.client)) if getattr(engine, "client", None) else "",
+                    connection_state=str((getattr(engine, "sync_metrics", {}) or {}).get("connection_state", "")),
+                    metadata={
+                        "render_service_id": os.environ.get("RENDER_SERVICE_ID", ""),
+                        "render_instance_id": os.environ.get("RENDER_INSTANCE_ID", ""),
+                        "db_backend": getattr(db_obj, "backend", "sqlite"),
+                    },
+                )
+            except Exception:
+                pass
         try:
             yield
         finally:
@@ -1232,7 +1248,10 @@ def create_app(engine: SuperBanEngine):
         creds = Config.get_credentials() or {}
         try:
             if not engine.client.is_connected():
-                await engine.client.connect()
+                if hasattr(engine, "ensure_connected"):
+                    await engine.ensure_connected()
+                else:
+                    await engine.client.connect()
             is_auth = await engine.client.is_user_authorized()
             me = await engine.client.get_me() if is_auth else None
             if me:
@@ -1305,7 +1324,10 @@ def create_app(engine: SuperBanEngine):
 
         try:
             if not engine.client.is_connected():
-                await engine.client.connect()
+                if hasattr(engine, "ensure_connected"):
+                    await engine.ensure_connected()
+                else:
+                    await engine.client.connect()
 
             # If force_new requested, clear Telethon's internal code hash dict to trigger fresh SendCodeRequest
             if force_new and hasattr(engine.client, "_phone_code_hash"):
@@ -1722,7 +1744,10 @@ def create_app(engine: SuperBanEngine):
     async def get_dialogs():
         try:
             if not engine.client.is_connected():
-                await engine.client.connect()
+                if hasattr(engine, "ensure_connected"):
+                    await engine.ensure_connected()
+                else:
+                    await engine.client.connect()
         except Exception as e:
             logger.warning(f"Engine client auto-connect in get_dialogs: {e}")
 
@@ -2637,13 +2662,23 @@ def create_app(engine: SuperBanEngine):
         base["backlog_size"] = retry_depth
         base["connection_health"] = {
             "connection_state": metrics.get("connection_state", TelegramConnectionState.CONNECTING),
+            "failure_class": metrics.get("failure_class"),
+            "process_id": metrics.get("process_id"),
+            "process_started_at": metrics.get("process_started_at"),
+            "worker_id": metrics.get("worker_id"),
+            "client_instance_id": metrics.get("client_instance_id"),
+            "mtproto_session_id": metrics.get("mtproto_session_id"),
             "telegram_connected": bool(engine.client and hasattr(engine.client, "is_connected") and engine.client.is_connected()),
             "telegram_authorized": bool(metrics.get("telegram_authorized", False)),
             "last_successful_connection_at": metrics.get("last_successful_connection_at"),
+            "last_successful_request_at": metrics.get("last_successful_request_at"),
             "last_telegram_update_at": metrics.get("last_telegram_update_at"),
+            "last_processing_started_at": metrics.get("last_processing_started_at"),
             "last_message_persisted_at": metrics.get("last_message_persisted_at"),
+            "last_ws_broadcast_at": metrics.get("last_ws_broadcast_at"),
             "last_heartbeat_at": metrics.get("last_heartbeat_at"),
             "last_reconciliation_at": metrics.get("last_reconciliation_at"),
+            "disconnected_at": metrics.get("disconnected_at"),
             "reconnect_attempts": int(metrics.get("reconnect_attempts", 0)),
             "consecutive_failures": int(metrics.get("consecutive_failures", 0)),
             "current_retry_delay": float(metrics.get("current_retry_delay", 0.0)),
@@ -2663,6 +2698,44 @@ def create_app(engine: SuperBanEngine):
         if engine.db and hasattr(engine.db, "get_ingestion_audit_logs"):
             return await engine.db.get_ingestion_audit_logs(limit=limit)
         return []
+
+    @app.get("/api/messages/ingestion/forensics")
+    async def get_ingestion_forensic_timeline(
+        limit: int = 100,
+        event_type: Optional[str] = None,
+        failure_class: Optional[str] = None,
+    ):
+        """Retrieve persistent sanitized ingestion forensic timeline & stage-by-stage pipeline timestamps."""
+        metrics = getattr(engine, "sync_metrics", {}) if hasattr(engine, "sync_metrics") else {}
+        sentinel_obj = getattr(engine, "sentinel", None)
+        retry_q = getattr(sentinel_obj, "_ingestion_retry_queue", None) if sentinel_obj else None
+        retry_depth = retry_q.qsize() if (retry_q and hasattr(retry_q, "qsize")) else 0
+        events = []
+        if engine.db and hasattr(engine.db, "get_forensic_events"):
+            events = await engine.db.get_forensic_events(
+                limit=limit, event_type=event_type, failure_class=failure_class
+            )
+        return {
+            "worker_id": metrics.get("worker_id"),
+            "process_id": metrics.get("process_id"),
+            "process_started_at": metrics.get("process_started_at"),
+            "client_instance_id": metrics.get("client_instance_id"),
+            "mtproto_session_id": metrics.get("mtproto_session_id"),
+            "connection_state": metrics.get("connection_state"),
+            "failure_class": metrics.get("failure_class"),
+            "handler_healthy": bool(metrics.get("handler_healthy", False)),
+            "retry_queue_depth": retry_depth,
+            "websocket_clients": len(connected_clients),
+            "pipeline_timestamps": {
+                "telegram_update_received_at": metrics.get("last_telegram_update_at"),
+                "message_processing_started_at": metrics.get("last_processing_started_at"),
+                "database_committed_at": metrics.get("last_message_persisted_at"),
+                "website_broadcast_at": metrics.get("last_ws_broadcast_at"),
+                "last_successful_request_at": metrics.get("last_successful_request_at"),
+                "disconnected_at": metrics.get("disconnected_at"),
+            },
+            "events": events,
+        }
 
     class RecoverGapReq(BaseModel):
         group_id: int
@@ -4455,11 +4528,19 @@ def create_app(engine: SuperBanEngine):
             "websocket_clients": len(connected_clients),
             "last_successful_connection_at": metrics.get("last_successful_connection_at"),
             "last_heartbeat_at": metrics.get("last_heartbeat_at"),
+            "last_successful_request_at": metrics.get("last_successful_request_at"),
             "last_telegram_update_at": metrics.get("last_telegram_update_at"),
+            "last_processing_started_at": metrics.get("last_processing_started_at"),
             "last_message_persisted_at": metrics.get("last_message_persisted_at"),
             "last_ws_broadcast_at": metrics.get("last_ws_broadcast_at"),
             "last_catch_up_at": metrics.get("last_catch_up_at"),
             "last_reconciliation_at": metrics.get("last_reconciliation_at"),
+            "disconnected_at": metrics.get("disconnected_at"),
+            "failure_class": metrics.get("failure_class"),
+            "process_id": metrics.get("process_id"),
+            "worker_id": metrics.get("worker_id"),
+            "client_instance_id": metrics.get("client_instance_id"),
+            "mtproto_session_id": metrics.get("mtproto_session_id"),
             "last_sync_latency_ms": metrics.get("last_sync_latency_ms"),
             "reconnect_attempts": metrics.get("reconnect_attempts", 0),
             "consecutive_failures": metrics.get("consecutive_failures", 0),

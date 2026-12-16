@@ -248,6 +248,24 @@ async def main():
         backlog=512,
     )
     server = uvicorn.Server(config)
+    if engine.db and hasattr(engine.db, "record_forensic_event"):
+        try:
+            await engine.db.record_forensic_event(
+                "PROCESS_BOOT",
+                process_id=os.getpid(),
+                worker_id=getattr(engine, "_worker_id", ""),
+                client_instance_id=hex(id(placeholder_client)),
+                connection_state=str((getattr(engine, "sync_metrics", {}) or {}).get("connection_state", "")),
+                error_message="WebLauncher process boot",
+                metadata={
+                    "render_service_id": os.environ.get("RENDER_SERVICE_ID", ""),
+                    "render_instance_id": os.environ.get("RENDER_INSTANCE_ID", ""),
+                    "render_git_commit": (os.environ.get("RENDER_GIT_COMMIT") or "")[:12],
+                    "db_backend": getattr(db, "backend", "sqlite"),
+                },
+            )
+        except Exception:
+            pass
     try:
         await server.serve()
     finally:

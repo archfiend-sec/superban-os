@@ -212,6 +212,19 @@ class SuperBanEngine:
         self.active_drip_tasks: Dict[str, asyncio.Task] = {}
         self._cancel_drip_tasks: Set[str] = set()
 
+        # Process & Worker Identity for Cross-Restart Forensics (Sanitized, Zero Secrets)
+        self._process_id: int = os.getpid()
+        self._process_started_at: float = time.time()
+        try:
+            _host_lbl = os.uname().nodename
+        except Exception:
+            _host_lbl = "host"
+        self._worker_id: str = (
+            os.environ.get("RENDER_INSTANCE_ID")
+            or f"{_host_lbl}:{self._process_id}"
+        )
+        self._last_mtproto_session_id: Optional[int] = None
+
         # Real-time Synchronization Telemetry & Outbound Correlation
         init_connected = bool(client and hasattr(client, "is_connected") and client.is_connected())
         self.sync_metrics: Dict[str, Any] = {
@@ -219,13 +232,24 @@ class SuperBanEngine:
             "telegram_authorized": False,
             "telegram_error": None,
             "connection_state": TelegramConnectionState.CONNECTING,
+            "process_id": self._process_id,
+            "process_started_at": self._process_started_at,
+            "worker_id": self._worker_id,
+            "client_instance_id": hex(id(client)) if client else None,
+            "mtproto_session_id": None,
+            "render_service_id": os.environ.get("RENDER_SERVICE_ID") or None,
+            "render_git_commit": (os.environ.get("RENDER_GIT_COMMIT") or "")[:12] or None,
             "last_successful_connection_at": time.time() if init_connected else None,
             "last_heartbeat_at": None,
+            "last_successful_request_at": None,
             "last_telegram_update_at": None,
+            "last_processing_started_at": None,
             "last_message_persisted_at": None,
             "last_ws_broadcast_at": None,
             "last_catch_up_at": None,
             "last_reconciliation_at": None,
+            "disconnected_at": None,
+            "failure_class": None,
             "last_sync_latency_ms": None,
             "reconnect_attempts": 0,
             "consecutive_failures": 0,
@@ -254,6 +278,7 @@ class SuperBanEngine:
         # Real-Time Autonomous Sentinel
         self.sentinel = SentinelShield(self.client, self.db, engine=self)
         self.sentinel.engine = self
+        self._patch_telethon_client_reliability(client)
         def _forward_sentinel_telemetry(evt):
             # Guard against duplicating high-frequency or dedicated wiretap events over WebSocket
             if evt.get("type") not in (
@@ -372,12 +397,152 @@ class SuperBanEngine:
             self.sync_metrics["current_retry_delay"] = 0.0
             self.sync_metrics["flood_wait_until"] = None
 
+    @staticmethod
+    def _get_mtproto_session_tag(client: Any) -> str:
+        sender = getattr(client, "_sender", None)
+        state = getattr(sender, "_state", None)
+        sid = getattr(state, "_id", None)
+        if sid is not None:
+            return f"sid_{abs(int(sid)) % 100000000:08d}"
+        return ""
+
+    def record_forensic(
+        self,
+        event_type: str,
+        *,
+        failure_class: str = "",
+        exception_class: str = "",
+        error_message: str = "",
+        reconnect_attempt: Optional[int] = None,
+        reconnect_result: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
+        """Schedule non-blocking persistence of a sanitized forensic ingestion event."""
+        if not self.db or not hasattr(self.db, "record_forensic_event"):
+            return
+        sentinel_obj = getattr(self, "sentinel", None)
+        retry_q = getattr(sentinel_obj, "_ingestion_retry_queue", None) if sentinel_obj else None
+        q_size = retry_q.qsize() if (retry_q and hasattr(retry_q, "qsize")) else 0
+        metrics = getattr(self, "sync_metrics", {}) or {}
+        if failure_class:
+            metrics["failure_class"] = failure_class
+        try:
+            proc_dt = datetime.fromtimestamp(self._process_started_at, tz=timezone.utc).replace(tzinfo=None)
+        except Exception:
+            proc_dt = None
+        try:
+            self._track_bg_task(
+                self.db.record_forensic_event(
+                    event_type,
+                    process_id=getattr(self, "_process_id", os.getpid()),
+                    process_started_at=proc_dt,
+                    worker_id=getattr(self, "_worker_id", ""),
+                    client_instance_id=hex(id(self.client)) if getattr(self, "client", None) else "",
+                    mtproto_session_id=self._get_mtproto_session_tag(getattr(self, "client", None)),
+                    failure_class=failure_class,
+                    connection_state=str(metrics.get("connection_state", "")),
+                    exception_class=exception_class,
+                    error_message=error_message,
+                    reconnect_attempt=int(reconnect_attempt if reconnect_attempt is not None else metrics.get("reconnect_attempts", 0)),
+                    reconnect_result=reconnect_result,
+                    queue_size=q_size,
+                    processing_state=str(metrics.get("recovery_status", "idle")),
+                    metadata=metadata,
+                )
+            )
+        except RuntimeError:
+            pass
+
+    def _patch_telethon_client_reliability(self, client: Any):
+        """
+        Patch two confirmed Telethon 1.45.0 internal reconnection defects on the authoritative client:
+        1. MTProtoSender._reconnect resets MTProtoState without resetting _ping = None, causing
+           infinite 60s _keepalive_ping reconnect storms when an in-flight ping dropped on TCP reset.
+        2. UpdateMethods._handle_auto_reconnect returns after get_me() without calling GetStateRequest
+           or catch_up(), leaving new MTProto sessions unsubscribed from server updates.
+        """
+        if not client or not isinstance(client, TelegramClient):
+            return
+        if getattr(client, "_kage_telethon_patched", False):
+            return
+        try:
+            sender = getattr(client, "_sender", None)
+            if sender and hasattr(sender, "_reconnect") and not getattr(sender, "_kage_reconnect_patched", False):
+                orig_reconnect = sender._reconnect
+                engine_ref = self
+
+                async def _patched_sender_reconnect(last_error):
+                    sender._ping = None
+                    try:
+                        await orig_reconnect(last_error)
+                    finally:
+                        sender._ping = None
+                    if getattr(sender, "_user_connected", False) and engine_ref.client is client:
+                        engine_ref.record_forensic(
+                            "MTPROTO_INTERNAL_RECONNECT",
+                            failure_class="A_MTPROTO_DISCONNECT",
+                            exception_class=type(last_error).__name__ if last_error else "",
+                            error_message=str(last_error or "Telethon internal sender reconnect"),
+                            reconnect_result="sender_reconnected" if sender.is_connected() else "sender_failed",
+                        )
+
+                sender._reconnect = _patched_sender_reconnect
+                sender._kage_reconnect_patched = True
+
+            if hasattr(client, "_handle_auto_reconnect") and not getattr(client, "_kage_auto_reconn_patched", False):
+                orig_auto_reconn = client._handle_auto_reconnect
+                engine_ref = self
+
+                async def _patched_handle_auto_reconnect():
+                    if getattr(client, "_sender", None) is not None:
+                        client._sender._ping = None
+                    try:
+                        await orig_auto_reconn()
+                    except Exception:
+                        pass
+                    if engine_ref.client is not client or getattr(engine_ref, "_shutting_down", False):
+                        return
+                    try:
+                        if client.is_connected() and await asyncio.wait_for(client.is_user_authorized(), timeout=8.0):
+                            await asyncio.wait_for(client(GetStateRequest()), timeout=8.0)
+                            engine_ref.sync_metrics["last_successful_request_at"] = time.time()
+                            engine_ref.sync_metrics["last_heartbeat_at"] = time.time()
+                            engine_ref._last_mtproto_session_id = getattr(getattr(getattr(client, "_sender", None), "_state", None), "_id", None)
+                            engine_ref.sync_metrics["mtproto_session_id"] = engine_ref._get_mtproto_session_tag(client)
+                            if not getattr(engine_ref, "_active_deep_scans_in_flight", None):
+                                await asyncio.wait_for(client.catch_up(), timeout=10.0)
+                                engine_ref.sync_metrics["last_catch_up_at"] = time.time()
+                                engine_ref._schedule_reconciliation("mtproto_internal_reconnect")
+                            engine_ref.record_forensic(
+                                "MTPROTO_AUTO_RECONNECTED",
+                                failure_class="A_MTPROTO_DISCONNECT",
+                                reconnect_result="get_state_and_catch_up_ok",
+                            )
+                    except Exception as post_err:
+                        engine_ref.record_forensic(
+                            "MTPROTO_AUTO_RECONNECT_ERROR",
+                            failure_class="B_LISTENER_STALL",
+                            exception_class=type(post_err).__name__,
+                            error_message=str(post_err),
+                        )
+
+                client._handle_auto_reconnect = _patched_handle_auto_reconnect
+                client._kage_auto_reconn_patched = True
+
+            client._kage_telethon_patched = True
+        except Exception as patch_err:
+            logger.debug(f"Telethon reliability patch note: {patch_err}")
+
     def set_client(self, client: TelegramClient):
         """Update authoritative client reference and rebind SentinelShield event handlers dynamically."""
         prev_client = getattr(self, "client", None)
-        if prev_client is not None and prev_client is not client and hasattr(self, "sentinel") and self.sentinel:
-            if hasattr(self.sentinel, "detach_client"):
+        if prev_client is not None and prev_client is not client:
+            if hasattr(self, "sentinel") and self.sentinel and hasattr(self.sentinel, "detach_client"):
                 self.sentinel.detach_client(prev_client)
+            # Clear PyTgCalls binding if active client instance changed so voice calls never use stale client
+            if getattr(self, "call_py", None) is not None:
+                self.call_py = None
+                self._call_py_started = False
         self.client = client
         self.clients = [client]
         self._me_id = None
@@ -385,12 +550,17 @@ class SuperBanEngine:
         self._mtproto_reconnect_failures = 0
         self._reconnect_flood_wait_until = 0.0
         self._startup_reconcile_done = False
+        self._patch_telethon_client_reliability(client)
+        self._last_mtproto_session_id = getattr(getattr(getattr(client, "_sender", None), "_state", None), "_id", None)
         is_conn = bool(client and hasattr(client, "is_connected") and client.is_connected())
         self.sync_metrics["telegram_error"] = None
         self.sync_metrics["telegram_connected"] = is_conn
+        self.sync_metrics["client_instance_id"] = hex(id(client)) if client else None
+        self.sync_metrics["mtproto_session_id"] = self._get_mtproto_session_tag(client)
         self.sync_metrics["consecutive_failures"] = 0
         self.sync_metrics["current_retry_delay"] = 0.0
         self.sync_metrics["flood_wait_until"] = None
+        self.sync_metrics["failure_class"] = None
         self.sync_metrics["connection_state"] = (
             TelegramConnectionState.CONNECTING if client is not None else TelegramConnectionState.AUTHENTICATION_REQUIRED
         )
@@ -400,6 +570,7 @@ class SuperBanEngine:
                 client is not None and id(client) in getattr(self.sentinel, "_bound_client_ids", set())
             )
         self._attach_vc_event_listeners()
+        self.record_forensic("CLIENT_INITIALIZED", reconnect_result="client_bound")
 
     async def switch_client(self, new_client: TelegramClient, disconnect_previous: bool = True):
         """Safely switch the authoritative TelegramClient under lock, preventing dual active sessions."""
@@ -459,6 +630,8 @@ class SuperBanEngine:
         is_conn = bool(self.client and hasattr(self.client, "is_connected") and self.client.is_connected())
         self.sync_metrics["telegram_connected"] = is_conn
         if is_conn and self.sync_metrics.get("telegram_authorized"):
+            self.sync_metrics["failure_class"] = None
+            self.sync_metrics["disconnected_at"] = None
             self._set_connection_state(TelegramConnectionState.CONNECTED)
         if isinstance(event_ts, (int, float)) and 0 < event_ts <= now_ts + 5:
             latency_ms = max(0.0, round((now_ts - float(event_ts)) * 1000.0, 1))
@@ -467,10 +640,11 @@ class SuperBanEngine:
     async def _verify_mtproto_liveness(self, client: Any, force_rpc: bool = False) -> Tuple[bool, bool, Optional[str]]:
         """
         Verify real MTProto health beyond cached TCP/memory flags:
-        1. Socket connected
-        2. Telethon update receiver task not dead/errored
+        1. Socket connected & sender send/recv loops alive
+        2. Telethon update receiver task exists and is not dead/errored (catches mid-handshake zombie sockets)
         3. User authorization confirmed
-        4. Periodic live GetStateRequest RPC heartbeat when channel has been quiet
+        4. Detect background MTProto session_id swaps (Telethon internal reconnects) and force GetState + reconciliation
+        5. Periodic live GetStateRequest RPC heartbeat when channel has been quiet (>=35s)
         """
         if not client or not hasattr(client, "is_connected") or not client.is_connected():
             return False, False, "MTProto socket disconnected"
@@ -490,18 +664,52 @@ class SuperBanEngine:
                 pass
             return False, False, f"MTProto update loop terminated{exc_info}"
 
+        # Catch mid-connect timeout bug where sender connected but _updates_handle was never created
+        if isinstance(client, TelegramClient) and updates_handle is None:
+            return False, False, "MTProto update loop never started (_updates_handle is None)"
+
+        sender = getattr(client, "_sender", None)
+        if isinstance(client, TelegramClient) and sender is not None:
+            recv_h = getattr(sender, "_recv_loop_handle", None)
+            send_h = getattr(sender, "_send_loop_handle", None)
+            if isinstance(recv_h, asyncio.Task) and recv_h.done() and not getattr(sender, "_reconnecting", False):
+                return False, False, "MTProto receive loop terminated unexpectedly"
+            if isinstance(send_h, asyncio.Task) and send_h.done() and not getattr(sender, "_reconnecting", False):
+                return False, False, "MTProto send loop terminated unexpectedly"
+
         is_auth = await asyncio.wait_for(client.is_user_authorized(), timeout=8.0)
         if not is_auth:
             return True, False, "Telegram userbot authentication required"
 
+        # Detect silent background MTProto session_id reset (internal Telethon reconnect without disconnect())
+        cur_sid = getattr(getattr(sender, "_state", None), "_id", None) if sender else None
+        prev_sid = getattr(self, "_last_mtproto_session_id", None)
+        session_swapped = bool(cur_sid is not None and prev_sid is not None and cur_sid != prev_sid)
+        if cur_sid is not None:
+            self._last_mtproto_session_id = cur_sid
+            self.sync_metrics["mtproto_session_id"] = self._get_mtproto_session_tag(client)
+
         now_ts = time.time()
         last_hb = float(self.sync_metrics.get("last_heartbeat_at") or 0.0)
         last_upd = float(self.sync_metrics.get("last_telegram_update_at") or 0.0)
-        needs_rpc_ping = force_rpc or ((now_ts - last_hb) >= 45.0 and (now_ts - last_upd) >= 35.0)
+        needs_rpc_ping = force_rpc or session_swapped or ((now_ts - last_hb) >= 35.0 and (now_ts - last_upd) >= 30.0)
         if needs_rpc_ping and callable(client):
+            if sender is not None and hasattr(sender, "_ping"):
+                # Clear stale un-ponged keepalive marker on healthy verification so 60s loop never false-triggers
+                sender._ping = None
             res = client(GetStateRequest())
             if inspect.isawaitable(res):
                 await asyncio.wait_for(res, timeout=8.0)
+                self.sync_metrics["last_successful_request_at"] = time.time()
+
+        if session_swapped:
+            if hasattr(client, "catch_up") and not getattr(self, "_active_deep_scans_in_flight", None):
+                try:
+                    await asyncio.wait_for(client.catch_up(), timeout=10.0)
+                    self.sync_metrics["last_catch_up_at"] = time.time()
+                except Exception:
+                    pass
+            self._schedule_reconciliation("session_id_changed")
 
         self.sync_metrics["last_heartbeat_at"] = time.time()
         return True, True, None
@@ -621,11 +829,14 @@ class SuperBanEngine:
                             )
                             continue
                         else:
-                            # Socket reported connected, but update loop or RPC heartbeat failed (half-open connection)
+                            # Socket reported connected, but update loop or RPC heartbeat failed (half-open/zombie connection)
                             if getattr(self, "_active_deep_scans_in_flight", None) and self.client.is_connected():
                                 self._set_connection_state(TelegramConnectionState.DEGRADED, reason=liveness_err or "Heartbeat delayed during scan")
+                                self.record_forensic("LISTENER_DEGRADED_DURING_SCAN", failure_class="H_MODULE_INTERFERENCE", error_message=liveness_err or "")
                                 continue
+                            self.sync_metrics["disconnected_at"] = time.time()
                             self._set_connection_state(TelegramConnectionState.RECONNECTING, reason=liveness_err or "Half-open socket detected")
+                            self.record_forensic("LISTENER_STALL_DETECTED", failure_class="B_LISTENER_STALL", error_message=liveness_err or "Half-open socket detected")
                             async with self._get_connection_lock():
                                 try:
                                     await asyncio.wait_for(self.client.disconnect(), timeout=4.0)
@@ -637,7 +848,9 @@ class SuperBanEngine:
                             self._permanent_auth_error = True
                             self.sync_metrics["telegram_connected"] = False
                             self.sync_metrics["telegram_authorized"] = False
+                            self.sync_metrics["disconnected_at"] = time.time()
                             self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason=f"{type(check_err).__name__}: {check_err}")
+                            self.record_forensic("AUTH_INVALIDATED", failure_class="G_AUTH_INVALID", exception_class=type(check_err).__name__, error_message=str(check_err))
                             continue
                         fw_sec = self._extract_flood_wait_seconds(check_err)
                         if fw_sec is not None:
@@ -648,12 +861,15 @@ class SuperBanEngine:
                                 reason=f"FloodWaitError: wait {fw_sec}s",
                                 retry_delay=fw_sec,
                             )
+                            self.record_forensic("FLOODWAIT_PAUSED", failure_class="A_MTPROTO_DISCONNECT", exception_class="FloodWaitError", error_message=f"wait {fw_sec}s")
                             continue
                         if getattr(self, "_active_deep_scans_in_flight", None) and self.client.is_connected():
                             self._set_connection_state(TelegramConnectionState.DEGRADED, reason=f"Transient timeout during active scan: {check_err}")
                             continue
                         err_msg = f"{type(check_err).__name__}: {check_err}"
+                        self.sync_metrics["disconnected_at"] = time.time()
                         self._set_connection_state(TelegramConnectionState.RECONNECTING, reason=err_msg)
+                        self.record_forensic("CONNECTION_LOST", failure_class="A_MTPROTO_DISCONNECT", exception_class=type(check_err).__name__, error_message=str(check_err))
                         async with self._get_connection_lock():
                             try:
                                 if hasattr(self.client, "disconnect"):
@@ -662,6 +878,9 @@ class SuperBanEngine:
                                 pass
                         is_conn = False
 
+                if was_connected:
+                    self.sync_metrics["disconnected_at"] = time.time()
+                    self.record_forensic("CONNECTION_LOST", failure_class="A_MTPROTO_DISCONNECT", error_message=self.sync_metrics.get("telegram_error") or "MTProto socket disconnected")
                 was_connected = False
                 self.sync_metrics["telegram_connected"] = False
 
@@ -676,6 +895,7 @@ class SuperBanEngine:
                         TelegramConnectionState.FAILED,
                         reason=self.sync_metrics.get("telegram_error") or "Maximum consecutive reconnect attempts reached",
                     )
+                    self.record_forensic("RECONNECT_EXHAUSTED", failure_class="A_MTPROTO_DISCONNECT", error_message=self.sync_metrics.get("telegram_error") or "", reconnect_result="exhausted")
                     continue
 
                 base_delay = min(60.0, 5.0 * (2 ** min(self._mtproto_reconnect_failures, 4)))
@@ -693,6 +913,8 @@ class SuperBanEngine:
                         if live_ok and is_auth:
                             now_ok = time.time()
                             self.sync_metrics["telegram_error"] = None
+                            self.sync_metrics["failure_class"] = None
+                            self.sync_metrics["disconnected_at"] = None
                             self.sync_metrics["last_successful_connection_at"] = now_ok
                             self._mtproto_reconnect_failures = 0
                             self.sync_metrics["consecutive_failures"] = 0
@@ -712,6 +934,7 @@ class SuperBanEngine:
                                     pass
                             was_connected = True
                             self._startup_reconcile_done = True
+                            self.record_forensic("RECONNECT_SUCCEEDED", reconnect_result="connected_and_verified")
                             self._schedule_reconciliation("reconnect")
                             await self.emit_telemetry("sync_status_changed", {
                                 "sync_status": "LIVE",
@@ -722,10 +945,12 @@ class SuperBanEngine:
                             })
                         elif live_ok and not is_auth:
                             self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason="Telegram authorization expired")
+                            self.record_forensic("AUTH_INVALIDATED", failure_class="G_AUTH_INVALID", reconnect_result="unauthorized")
                         else:
                             self._mtproto_reconnect_failures += 1
                             self.sync_metrics["consecutive_failures"] = self._mtproto_reconnect_failures
                             self._set_connection_state(TelegramConnectionState.DEGRADED, reason=liveness_err or "Verification failed after connect", retry_delay=backoff)
+                            self.record_forensic("RECONNECT_FAILED", failure_class="B_LISTENER_STALL", error_message=liveness_err or "Verification failed", reconnect_result="degraded")
                     except Exception as rec_err:
                         self._mtproto_reconnect_failures += 1
                         self.sync_metrics["consecutive_failures"] = self._mtproto_reconnect_failures
@@ -734,6 +959,7 @@ class SuperBanEngine:
                         if self._is_permanent_auth_error(rec_err):
                             self._permanent_auth_error = True
                             self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason=err_str)
+                            self.record_forensic("AUTH_INVALIDATED", failure_class="G_AUTH_INVALID", exception_class=err_name, error_message=str(rec_err), reconnect_result="permanent_auth_error")
                             logger.error(f"MTProto session invalidated ({err_name}); stopping auto-reconnect until re-authenticated.")
                             await self.emit_telemetry("sync_status_changed", {
                                 "sync_status": "AUTH_REQUIRED",
@@ -753,6 +979,7 @@ class SuperBanEngine:
                                     reason=err_str,
                                     retry_delay=fw_sec,
                                 )
+                                self.record_forensic("FLOODWAIT_PAUSED", failure_class="A_MTPROTO_DISCONNECT", exception_class=err_name, error_message=str(rec_err), reconnect_result=f"floodwait_{fw_sec}s")
                                 logger.warning(f"MTProto reconnect hit FloodWait ({fw_sec}s); pausing reconnects.")
                                 await asyncio.sleep(min(float(fw_sec), 60.0))
                             else:
@@ -762,6 +989,7 @@ class SuperBanEngine:
                                     else TelegramConnectionState.DEGRADED
                                 )
                                 self._set_connection_state(next_state, reason=err_str, retry_delay=backoff)
+                                self.record_forensic("RECONNECT_FAILED", failure_class="A_MTPROTO_DISCONNECT", exception_class=err_name, error_message=str(rec_err), reconnect_result=next_state.lower())
                                 logger.warning(f"MTProto reconnect failed ({err_name}), attempt {self._mtproto_reconnect_failures}/{self.max_reconnect_failures}, next backoff {backoff:.1f}s")
                                 await asyncio.sleep(max(0.0, backoff - interval))
             except asyncio.CancelledError:
@@ -841,7 +1069,12 @@ class SuperBanEngine:
                 connected_now = bool(self.client.is_connected())
                 self.sync_metrics["telegram_connected"] = connected_now
                 if connected_now:
+                    self._patch_telethon_client_reliability(self.client)
+                    self._last_mtproto_session_id = getattr(getattr(getattr(self.client, "_sender", None), "_state", None), "_id", None)
+                    self.sync_metrics["mtproto_session_id"] = self._get_mtproto_session_tag(self.client)
                     self.sync_metrics["telegram_error"] = None
+                    self.sync_metrics["failure_class"] = None
+                    self.sync_metrics["disconnected_at"] = None
                     self._mtproto_reconnect_failures = 0
                     self.sync_metrics["consecutive_failures"] = 0
                     now_ok = time.time()
@@ -861,8 +1094,15 @@ class SuperBanEngine:
                         )
                     except Exception:
                         pass
+                    self.record_forensic("CONNECTION_ESTABLISHED", reconnect_result="connected")
                 return connected_now
             except Exception as e:
+                # If connect() timed out mid-handshake after _sender connected, tear down partial socket so _updates_handle is never stranded as None
+                if isinstance(self.client, TelegramClient) and getattr(self.client, "is_connected", lambda: False)():
+                    try:
+                        await asyncio.wait_for(self.client.disconnect(), timeout=3.0)
+                    except Exception:
+                        pass
                 err_name = type(e).__name__
                 err_str = f"{err_name}: {e}"
                 self.sync_metrics["telegram_connected"] = False
@@ -871,14 +1111,17 @@ class SuperBanEngine:
                 if self._is_permanent_auth_error(e):
                     self._permanent_auth_error = True
                     self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason=err_str)
+                    self.record_forensic("AUTH_INVALIDATED", failure_class="G_AUTH_INVALID", exception_class=err_name, error_message=str(e))
                 else:
                     fw_sec = self._extract_flood_wait_seconds(e)
                     if fw_sec is not None:
                         self._reconnect_flood_wait_until = time.time() + fw_sec
                         self.sync_metrics["flood_wait_until"] = self._reconnect_flood_wait_until
                         self._set_connection_state(TelegramConnectionState.WAITING_FOR_FLOODWAIT, reason=err_str, retry_delay=fw_sec)
+                        self.record_forensic("FLOODWAIT_PAUSED", failure_class="A_MTPROTO_DISCONNECT", exception_class=err_name, error_message=str(e))
                     else:
                         self._set_connection_state(TelegramConnectionState.DEGRADED, reason=err_str)
+                        self.record_forensic("CONNECTION_FAILED", failure_class="A_MTPROTO_DISCONNECT", exception_class=err_name, error_message=str(e))
                 logger.warning(f"Engine client auto-reconnect attempt: {e}")
                 return False
 
@@ -4086,10 +4329,10 @@ class SuperBanEngine:
                 except Exception as ge:
                     logger.debug(f"Ghost overlay lookup bypass: {ge}")
 
-            # Background persistence of newly retrieved live messages into SQLite
+            # Background persistence of newly retrieved live messages into SQLite/PG
             if res and self.db and hasattr(self.db, "batch_save_intercepted_messages"):
                 try:
-                    asyncio.create_task(self.db.batch_save_intercepted_messages([{
+                    self._track_bg_task(self.db.batch_save_intercepted_messages([{
                         "group_id": gid,
                         "group_title": getattr(group_entity, 'title', '') if hasattr(group_entity, 'title') else "",
                         "message_id": m["message_id"],
@@ -7514,9 +7757,28 @@ class SuperBanEngine:
         }
 
     async def async_shutdown(self, timeout: float = 10.0):
-        """Gracefully halt background tasks, preserve active recordings, and disconnect VC sessions."""
+        """Gracefully halt background tasks, record forensic shutdown event, preserve recordings, and disconnect VC sessions."""
         self._shutting_down = True
         self.stop_mtproto_watchdog()
+        if self.db and hasattr(self.db, "record_forensic_event"):
+            try:
+                proc_dt = datetime.fromtimestamp(getattr(self, "_process_started_at", time.time()), tz=timezone.utc).replace(tzinfo=None)
+                await asyncio.wait_for(
+                    self.db.record_forensic_event(
+                        "PROCESS_SHUTDOWN",
+                        process_id=getattr(self, "_process_id", os.getpid()),
+                        process_started_at=proc_dt,
+                        worker_id=getattr(self, "_worker_id", ""),
+                        client_instance_id=hex(id(self.client)) if getattr(self, "client", None) else "",
+                        mtproto_session_id=self._get_mtproto_session_tag(getattr(self, "client", None)),
+                        failure_class="F_PROCESS_RESTART",
+                        connection_state=str((getattr(self, "sync_metrics", {}) or {}).get("connection_state", "")),
+                        error_message="Graceful engine shutdown",
+                    ),
+                    timeout=min(1.5, timeout),
+                )
+            except Exception:
+                pass
         if hasattr(self, "recon_scheduler") and self.recon_scheduler:
             try:
                 self.recon_scheduler.stop()
