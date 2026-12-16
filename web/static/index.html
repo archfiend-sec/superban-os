@@ -83,6 +83,14 @@
   --radius-card: 20px;        /* Cards & panels (18-24px) */
   --radius-container: 26px;   /* Large containers & modals (24-30px) */
   --radius-pill: 999px;       /* Pill buttons, tags & capsules */
+
+  /* KAGE Motion & Focus System */
+  --ease-smooth: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-fast: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-mid: 210ms;
+  --dur-slow: 280ms;
+  --focus-ring: 0 0 0 2px rgba(56, 189, 248, 0.72), 0 0 0 4px rgba(56, 189, 248, 0.2);
 }
 *, *::before, *::after { box-sizing: border-box; }
 html {
@@ -7503,6 +7511,362 @@ body.theme-light input[type="checkbox"]:checked {
   background: #ffffff !important;
   transform: translateX(14px) !important;
 }
+
+/* ── KAGE SMOOTHNESS, GPU TRANSITIONS, ACCESSIBILITY & COMPOSITOR POLISH ── */
+
+@keyframes kageViewEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes kageTabEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes kageBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes kageModalSheetIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes kageDropdownIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes kageShimmerMove {
+  from { transform: translate3d(-100%, 0, 0); }
+  to { transform: translate3d(100%, 0, 0); }
+}
+
+@keyframes kageLiveCardIn {
+  from { opacity: 0; transform: translate3d(0, 4px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+.kage-panel-entering {
+  animation: kageTabEnter 180ms var(--ease-smooth) both;
+}
+
+.wiretap-card-live-enter {
+  animation: kageLiveCardIn 160ms var(--ease-out-fast) both;
+}
+
+/* Modal & Dropdown Smooth Appearance */
+.kage-modal-overlay[style*="display: flex"],
+.kage-modal-overlay[style*="display:flex"],
+.kage-modal-overlay.active {
+  animation: kageBackdropIn 160ms ease-out both;
+}
+
+.kage-modal-overlay[style*="display: flex"] > .kage-modal,
+.kage-modal-overlay[style*="display:flex"] > .kage-modal,
+.kage-modal-overlay.active > .kage-modal,
+.kage-modal-overlay[style*="display: flex"] > .modal-box,
+.kage-modal-overlay[style*="display:flex"] > .modal-box {
+  animation: kageModalSheetIn 210ms var(--ease-smooth) both;
+}
+
+#nav-tools-dropdown[style*="display: flex"],
+#nav-tools-dropdown[style*="display:flex"] {
+  animation: kageDropdownIn 150ms var(--ease-smooth) both;
+  transform-origin: top right;
+}
+
+/* Modal radius & desktop/tablet viewport bounds */
+@media (min-width: 768px) {
+  .kage-modal-overlay {
+    padding: clamp(12px, 2vw, 24px) !important;
+  }
+  .kage-modal {
+    max-width: min(1040px, 94vw) !important;
+    max-height: min(90dvh, 880px) !important;
+    border-radius: var(--radius-container) !important;
+  }
+}
+
+/* Consistent rounded geometry & smooth surface hover elevation (no layout jumps) */
+.kage-metric-card,
+.vc-box,
+.intel-card,
+.threat-feed-card,
+#recon-auto-schedule-panel,
+#deep-scan-progress-panel,
+#recon-table-wrap {
+  border-radius: var(--radius-card) !important;
+  transition:
+    border-color var(--dur-mid) var(--ease-smooth),
+    background-color var(--dur-mid) var(--ease-smooth),
+    box-shadow var(--dur-mid) var(--ease-smooth),
+    transform var(--dur-mid) var(--ease-smooth);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .kage-metric-card:hover,
+  .intel-card:hover {
+    border-color: rgba(255, 255, 255, 0.22) !important;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+    transform: translate3d(0, -1px, 0);
+  }
+}
+
+/* Interactive Control Micro-Feedback (Buttons, Tabs, Pills, Dropdown Items, Sidebar Actions) */
+.kage-btn,
+.kage-sub-btn,
+.kage-btn-outline,
+.kage-btn-pill,
+.btn-xs-outline,
+.kage-hud-tab,
+.hud-action-btn,
+.flt-btn,
+.act-pill,
+.react-pill,
+.kage-dropdown-item,
+.auth-tab,
+.view-pill-btn {
+  transition:
+    background-color var(--dur-fast) var(--ease-out-fast),
+    border-color var(--dur-fast) var(--ease-out-fast),
+    color var(--dur-fast) var(--ease-out-fast),
+    box-shadow var(--dur-fast) var(--ease-out-fast),
+    transform var(--dur-fast) var(--ease-out-fast),
+    opacity var(--dur-fast) ease !important;
+}
+
+.kage-btn:active:not(:disabled),
+.kage-sub-btn:active:not(:disabled),
+.kage-btn-outline:active:not(:disabled),
+.btn-xs-outline:active:not(:disabled),
+.act-pill:active:not(:disabled),
+.react-pill:active:not(:disabled),
+.flt-btn:active:not(:disabled),
+.kage-hud-tab:active:not(:disabled),
+.hud-action-btn:active:not(:disabled),
+.kage-dropdown-item:active:not(:disabled) {
+  transform: scale(0.98) !important;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .hud-action-btn:hover:not(:disabled) {
+    transform: translate3d(2px, 0, 0) !important;
+  }
+  .kage-dropdown-item:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.09) !important;
+  }
+}
+
+button:disabled,
+[aria-disabled="true"],
+.kage-btn:disabled,
+.kage-sub-btn:disabled,
+.btn-xs-outline:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Accessible Focus Rings across Keyboard Navigation */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid rgba(56, 189, 248, 0.85) !important;
+  outline-offset: 2px !important;
+}
+
+/* Compositor Optimization: Reduce heavy multi-layer stacked backdrop-filter blur inside scrolling panels */
+.hud-col-left .hud-box,
+.hud-col-left .hud-stat-cell,
+.hud-col input[type="text"],
+.hud-col input[type="password"],
+.hud-col select,
+.hud-col textarea,
+.wiretap-sub-header,
+.kage-metric-card,
+.toast {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.hud-col-left .hud-box,
+.hud-col-left .hud-stat-cell {
+  background: rgba(14, 19, 30, 0.72) !important;
+}
+
+/* Tabular Counter Stability (Zero Horizontal Jitter during Live Telemetry) */
+#deep-scan-stage-metrics,
+#deep-scan-counts-label,
+#deep-scan-speed-label,
+#deep-scan-eta-label,
+.hud-stat-cell b,
+#wiretap-count,
+.kage-metric-card .num,
+.num {
+  font-variant-numeric: tabular-nums !important;
+}
+
+#deep-scan-progress-fill {
+  transition: width 260ms var(--ease-out-fast) !important;
+  will-change: width;
+}
+
+.recon-row {
+  transition: background-color 140ms ease;
+}
+
+/* Lightweight GPU Skeleton Shimmer Loaders */
+.kage-skeleton-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 4px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.kage-skeleton-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-card);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(15, 21, 33, 0.74);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kage-skeleton-line {
+  position: relative;
+  overflow: hidden;
+  height: 11px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.kage-skeleton-line.short { width: 32%; height: 9px; }
+.kage-skeleton-line.med { width: 64%; }
+.kage-skeleton-line.long { width: 90%; }
+
+.kage-skeleton-card::after,
+.kage-skeleton-line::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.08) 50%, transparent 100%);
+  transform: translate3d(-100%, 0, 0);
+  animation: kageShimmerMove 1.4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+body.theme-light .kage-skeleton-card {
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+body.theme-light .kage-skeleton-line {
+  background: rgba(15, 23, 42, 0.09);
+}
+
+body.theme-light .kage-skeleton-card::after,
+body.theme-light .kage-skeleton-line::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.6) 50%, transparent 100%);
+}
+
+/* Prevent vertical flex-compression of cards & panels inside scrollable center tabs */
+#tab-content-recon > *,
+#tab-content-intel > *,
+#tab-content-ghost > *,
+#tab-content-alpha > * {
+  flex-shrink: 0 !important;
+}
+
+/* Large Mobile & Small Tablet Overflow Guardrails (430px - 600px) */
+@media (max-width: 600px) {
+  #deep-scan-progress-panel,
+  #recon-auto-schedule-panel {
+    padding: 10px 12px !important;
+  }
+  #deep-scan-stage-metrics {
+    gap: 8px 10px !important;
+    font-size: 9px !important;
+  }
+  #btn-pause-deep-scan,
+  #btn-resume-deep-scan,
+  #btn-abort-deep-scan,
+  .act-pill,
+  .kage-sub-btn {
+    min-height: 32px !important;
+  }
+}
+
+/* Ultra-Small Phone Safety (320px - 430px) */
+@media (max-width: 430px) {
+  .hud-col-left .hud-box,
+  #recon-auto-schedule-panel,
+  #deep-scan-progress-panel {
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    overflow-x: hidden !important;
+  }
+  .recon-actions-cell {
+    flex-wrap: wrap !important;
+    gap: 4px !important;
+  }
+  .kage-modal-header,
+  .vc-box {
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+}
+
+/* Strict Accessibility: Honor OS Reduced Motion Preference */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .kage-skeleton-card::after,
+  .kage-skeleton-line::after {
+    animation: none !important;
+    display: none !important;
+  }
+}
 </style>
 </head>
 
@@ -10955,6 +11319,45 @@ body.theme-light input[type="checkbox"]:checked {
     return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
   }
 
+  function kagePrefersReducedMotion() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function animateKagePanelEntry(el) {
+    if (!el || kagePrefersReducedMotion()) return;
+    el.classList.remove('kage-panel-entering');
+    requestAnimationFrame(() => {
+      el.classList.add('kage-panel-entering');
+    });
+  }
+
+  // Unified Escape Key Dismissal for Modals & Dropdown Popovers
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    const confirmModal = document.getElementById('kage-confirm-modal');
+    if (confirmModal && confirmModal.style.display === 'flex') return; // Handled by showKageConfirm listener
+
+    const toolsDd = document.getElementById('nav-tools-dropdown');
+    if (toolsDd && toolsDd.style.display === 'flex') {
+      closeNavToolsDropdown();
+      return;
+    }
+
+    const openOverlays = Array.from(document.querySelectorAll('.kage-modal-overlay')).filter(
+      (ov) => ov.style.display === 'flex' || ov.classList.contains('active')
+    );
+    if (openOverlays.length > 0) {
+      openOverlays.sort((a, b) => (parseInt(getComputedStyle(a).zIndex || '0', 10) - parseInt(getComputedStyle(b).zIndex || '0', 10)));
+      const topOverlay = openOverlays[openOverlays.length - 1];
+      topOverlay.classList.remove('active');
+      topOverlay.style.display = 'none';
+    }
+  });
+
   let _lucideGlobalScheduled = false;
   function safeCreateIcons(root) {
     try {
@@ -11234,6 +11637,8 @@ body.theme-light input[type="checkbox"]:checked {
           options: {
             responsive: true,
             maintainAspectRatio: false,
+            animation: { duration: kagePrefersReducedMotion() ? 0 : 220, easing: 'easeOutQuart' },
+            interaction: { mode: 'index', intersect: false },
             plugins: { legend: { display: false } },
             scales: {
               x: { display: false },
@@ -16225,6 +16630,7 @@ body.theme-light input[type="checkbox"]:checked {
       if (warRoomView) {
         warRoomView.classList.remove('kage-view-hidden');
         warRoomView.style.setProperty('display', 'flex', 'important');
+        animateKagePanelEntry(warRoomView);
       }
       if (sanctuaryBtn) sanctuaryBtn.classList.remove('active');
       if (warRoomBtn) warRoomBtn.classList.add('active');
@@ -16259,6 +16665,7 @@ body.theme-light input[type="checkbox"]:checked {
       if (sanctuaryView) {
         sanctuaryView.classList.remove('kage-view-hidden');
         sanctuaryView.style.setProperty('display', 'block', 'important');
+        animateKagePanelEntry(sanctuaryView);
       }
       if (warRoomView) {
         warRoomView.classList.add('kage-view-hidden');
@@ -16443,9 +16850,13 @@ body.theme-light input[type="checkbox"]:checked {
       const newInitState = document.createElement('div');
       newInitState.className = 'wiretap-init-state';
       newInitState.innerHTML = `
-        <i data-lucide="radio" style="width: 28px; height: 28px; color: var(--muted); opacity: 0.6;"></i>
-        <p>Synchronizing wiretap with <b>${escapeHtml(targetName)}</b>...</p>
-        <span style="font-size: 10px; color: var(--muted);">Target isolation active. Incoming messages from other groups are blocked.</span>
+        <i data-lucide="radio" style="width: 24px; height: 24px; color: var(--muted); opacity: 0.75;"></i>
+        <p style="margin: 4px 0 2px 0;">Synchronizing wiretap with <b>${escapeHtml(targetName)}</b>...</p>
+        <span style="font-size: 10px; color: var(--muted); margin-bottom: 10px;">Target isolation active. Incoming messages from other groups are blocked.</span>
+        <div class="kage-skeleton-stack" style="max-width: 520px;">
+          <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line long"></div><div class="kage-skeleton-line med"></div></div>
+          <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line med"></div></div>
+        </div>
       `;
       stream.appendChild(newInitState);
       safeCreateIcons(newInitState);
@@ -17376,6 +17787,9 @@ body.theme-light input[type="checkbox"]:checked {
 
     const card = createWiretapMessageCard({ ...data, group_id: effectiveGid });
     if (!card) return;
+    if (!kagePrefersReducedMotion()) {
+      card.classList.add('wiretap-card-live-enter');
+    }
 
     insertWiretapCardSorted(stream, card);
     wiretapMessageCount++;
@@ -18059,6 +18473,7 @@ body.theme-light input[type="checkbox"]:checked {
 
   const _kageTabScrollPositions = {};
   function switchCenterTab(tab, skipHistory = false) {
+    const tabChanged = activeCenterTab !== tab;
     if (activeCenterTab) {
       const prevEl = activeCenterTab === 'wiretap'
         ? document.getElementById('wiretap-stream')
@@ -18073,6 +18488,10 @@ body.theme-light input[type="checkbox"]:checked {
         try {
           window.history.pushState({ kageNav: true, tab: tab }, '', '#' + tab);
         } catch (e) {}
+      } else if (window.location.hash) {
+        try {
+          window.history.replaceState({ kageNav: true, tab: 'wiretap' }, '', window.location.pathname);
+        } catch (e) {}
       }
     }
     const tabs = ['wiretap', 'intel', 'ghost', 'recon', 'alpha'];
@@ -18083,6 +18502,7 @@ body.theme-light input[type="checkbox"]:checked {
         if (t === tab) {
           content.style.setProperty('display', 'flex', 'important');
           content.classList.remove('kage-tab-hidden');
+          if (tabChanged) animateKagePanelEntry(content);
         } else {
           content.style.setProperty('display', 'none', 'important');
           content.classList.add('kage-tab-hidden');
@@ -18174,7 +18594,14 @@ body.theme-light input[type="checkbox"]:checked {
     const container = document.getElementById('center-ghost-messages-container');
     if (!container) return;
     const gid = getActiveGroupId();
-    container.innerHTML = '<div style="text-align: center; color: var(--muted); padding: 40px;"><span class="loading-spin"></span> Accessing Ghost Vault archive...</div>';
+    container.innerHTML = `
+      <div class="kage-skeleton-stack" style="padding: 18px 14px;">
+        <div style="text-align: center; color: var(--muted); font-size: 11px; margin-bottom: 4px;"><span class="loading-spin"></span> Accessing Ghost Vault archive...</div>
+        <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line long"></div><div class="kage-skeleton-line med"></div></div>
+        <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line med"></div></div>
+        <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line long"></div></div>
+      </div>
+    `;
     try {
       const url = gid ? `/api/ghost/messages?group_id=${gid}&limit=150` : `/api/ghost/messages?limit=150`;
       const res = await fetch(url);
@@ -18428,6 +18855,19 @@ body.theme-light input[type="checkbox"]:checked {
     return 'IDLE';
   }
 
+  function _setScanBtnSpinnerState(el, labelTxt, spinSizePx = 12) {
+    if (!el) return;
+    let spin = el.querySelector(':scope > .loading-spin');
+    let textEl = el.querySelector(':scope > .kage-scan-btn-text');
+    if (!spin || !textEl) {
+      el.innerHTML = `<span class="loading-spin" style="width:${spinSizePx}px;height:${spinSizePx}px;display:inline-block;vertical-align:middle;margin-right:6px;"></span><span class="kage-scan-btn-text"></span>`;
+      textEl = el.querySelector(':scope > .kage-scan-btn-text');
+    }
+    if (textEl && textEl.textContent !== labelTxt) {
+      textEl.textContent = labelTxt;
+    }
+  }
+
   function updateScanButtonsState(unifiedState, data = {}) {
     currentScanState = unifiedState;
     if (data.job_id) currentScanActiveJobId = data.job_id;
@@ -18547,7 +18987,7 @@ body.theme-light input[type="checkbox"]:checked {
           btn100k.disabled = true;
           btn100k.setAttribute('aria-busy', 'true');
           btn100k.classList.add('btn-locked-busy');
-          btn100k.innerHTML = '<span class="loading-spin" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:6px;"></span> STARTING SCAN...';
+          _setScanBtnSpinnerState(btn100k, 'STARTING SCAN...', 12);
           btn100k.style.background = 'linear-gradient(135deg, #374151, #4b5563)';
           btn100k.style.borderColor = '#6b7280';
           btn100k.style.boxShadow = 'none';
@@ -18560,10 +19000,12 @@ body.theme-light input[type="checkbox"]:checked {
         }
         placeholders.forEach(p => {
           p.disabled = true;
-          p.innerHTML = '<span class="loading-spin" style="width:11px;height:11px;display:inline-block;vertical-align:middle;margin-right:5px;"></span> Starting scan...';
+          _setScanBtnSpinnerState(p, 'Starting scan...', 11);
         });
         if (panel) panel.style.display = 'block';
-        if (titleEl) titleEl.innerText = 'STARTING DEEP REPUTATION SCAN...';
+        if (titleEl && titleEl.textContent !== 'STARTING DEEP REPUTATION SCAN...') {
+          titleEl.textContent = 'STARTING DEEP REPUTATION SCAN...';
+        }
         if (abortBtn) abortBtn.disabled = false;
         break;
 
@@ -18590,7 +19032,7 @@ body.theme-light input[type="checkbox"]:checked {
           btn100k.disabled = true;
           btn100k.setAttribute('aria-busy', 'true');
           btn100k.classList.add('btn-locked-busy');
-          btn100k.innerHTML = `<span class="loading-spin" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:6px;"></span> ${btnTextMap[unifiedState]}`;
+          _setScanBtnSpinnerState(btn100k, btnTextMap[unifiedState], 12);
           btn100k.style.background = unifiedState === 'RUNNING'
             ? 'linear-gradient(135deg, #0284c7, #0ea5e9)'
             : 'linear-gradient(135deg, #b45309, #d97706)';
@@ -18604,14 +19046,16 @@ body.theme-light input[type="checkbox"]:checked {
           btn10k.disabled = true;
           btn10k.setAttribute('aria-busy', 'true');
           btn10k.classList.add('btn-locked-busy');
-          btn10k.innerHTML = '⚡ SCANNING...';
+          if (btn10k.textContent !== '⚡ SCANNING...') btn10k.textContent = '⚡ SCANNING...';
         }
         placeholders.forEach(p => {
           p.disabled = true;
-          p.innerHTML = `<span class="loading-spin" style="width:11px;height:11px;display:inline-block;vertical-align:middle;margin-right:5px;"></span> ${btnTextMap[unifiedState]}`;
+          _setScanBtnSpinnerState(p, btnTextMap[unifiedState], 11);
         });
         if (panel) panel.style.display = 'block';
-        if (titleEl) titleEl.innerText = stateTitleMap[unifiedState];
+        if (titleEl && titleEl.textContent !== stateTitleMap[unifiedState]) {
+          titleEl.textContent = stateTitleMap[unifiedState];
+        }
         if (abortBtn) abortBtn.disabled = false;
         break;
       }
@@ -18655,7 +19099,7 @@ body.theme-light input[type="checkbox"]:checked {
           btn100k.disabled = true;
           btn100k.setAttribute('aria-busy', 'true');
           btn100k.classList.add('btn-locked-busy');
-          btn100k.innerHTML = '<span class="loading-spin" style="width:12px;height:12px;display:inline-block;vertical-align:middle;margin-right:6px;"></span> STOPPING...';
+          _setScanBtnSpinnerState(btn100k, 'STOPPING...', 12);
           btn100k.style.background = 'linear-gradient(135deg, #dc2626, #b91c1c)';
           btn100k.style.borderColor = '#f87171';
           btn100k.style.boxShadow = 'none';
@@ -18666,7 +19110,7 @@ body.theme-light input[type="checkbox"]:checked {
         }
         placeholders.forEach(p => {
           p.disabled = true;
-          p.innerHTML = '<span class="loading-spin" style="width:11px;height:11px;display:inline-block;vertical-align:middle;margin-right:5px;"></span> Stopping...';
+          _setScanBtnSpinnerState(p, 'Stopping...', 11);
         });
         if (panel) panel.style.display = 'block';
         if (titleEl) titleEl.innerText = 'STOPPING SCAN...';
@@ -19254,6 +19698,16 @@ body.theme-light input[type="checkbox"]:checked {
     const wrap = document.getElementById('recon-table-wrap');
     isReconRunning = true;
     if (btn) setButtonBusy(btn, true, 'SCANNING...');
+    if (wrap && (!cachedReconMembers || cachedReconMembers.length === 0)) {
+      wrap.innerHTML = `
+        <div class="kage-skeleton-stack" style="padding: 18px 16px;">
+          <div style="color: var(--muted); font-size: 11px; font-family: var(--font-mono);">Profiling active group participants...</div>
+          <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line long"></div></div>
+          <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line med"></div></div>
+          <div class="kage-skeleton-card"><div class="kage-skeleton-line short"></div><div class="kage-skeleton-line long"></div></div>
+        </div>
+      `;
+    }
 
     try {
       // First, check if we already have 100k indexed reputation data
@@ -19774,7 +20228,7 @@ body.theme-light input[type="checkbox"]:checked {
         <span>DISPLAYING ${Math.min(members.length, 250)} OF ${members.length.toLocaleString()} MEMBERS</span>
       </div>
     `;
-    safeCreateIcons();
+    safeCreateIcons(wrap);
   }
 
   function sanitizeCsvField(val) {
@@ -24428,7 +24882,11 @@ body.theme-light input[type="checkbox"]:checked {
     };
     
     Object.keys(cols).forEach(k => {
-      if (cols[k]) cols[k].classList.toggle('mobile-active', k === col);
+      if (cols[k]) {
+        const wasActive = cols[k].classList.contains('mobile-active');
+        cols[k].classList.toggle('mobile-active', k === col);
+        if (k === col && !wasActive) animateKagePanelEntry(cols[k]);
+      }
       if (tabs[k]) tabs[k].classList.toggle('active', k === col);
     });
 
