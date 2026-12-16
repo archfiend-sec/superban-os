@@ -13401,6 +13401,17 @@ body.theme-light .kage-skeleton-line::after {
           if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
           return;
         }
+        if (msg.type === 'messages_reconciled') {
+          const recData = msg.data || msg;
+          lastBackendHealth = {
+            ...(lastBackendHealth || {}),
+            last_recovery_summary: recData,
+            recovery_status: recData.status || 'completed',
+          };
+          if (typeof syncWiretapCatchup === 'function') syncWiretapCatchup();
+          if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+          return;
+        }
         if (msg.type === 'deep_scan_progress' || msg.type === 'scan_progress' || msg.type === 'deep_scan_started') {
           if (typeof handleDeepScanProgress === 'function') handleDeepScanProgress(msg.data || msg);
         } else if (msg.type === 'deep_scan_complete' || msg.type === 'scan_complete') {
@@ -16260,6 +16271,7 @@ body.theme-light .kage-skeleton-line::after {
     const tgConn = h.telegram_connected;
     const tgAuth = h.telegram_authorized;
     const tgErr = h.telegram_error;
+    const connState = String(h.connection_state || '').toUpperCase();
 
     let label = 'CHECKING';
     let color = '#94a3b8';
@@ -16273,55 +16285,69 @@ body.theme-light .kage-skeleton-line::after {
       dockText = 'MTPROTO SENSOR // STANDBY';
       dotClass = 'hud-pulse-dot-green status-degraded';
       healthBadgeText = '🔒 SYNC: LOCKED';
-    } else if (tgConn === false) {
-      if (h.sync_status === 'AUTH_REQUIRED' || (tgErr && /AuthKey|not authorized|SessionRevoked/i.test(tgErr))) {
-        label = 'TG AUTH REQ';
-        color = '#ef4444';
-        dockText = 'MTPROTO SENSOR // AUTH REQUIRED';
-        dotClass = 'hud-pulse-dot-green status-offline';
-        healthBadgeText = '🔐 TG AUTH REQUIRED';
-      } else {
-        label = 'TG OFFLINE';
-        color = '#ef4444';
-        dockText = 'MTPROTO SENSOR // OFFLINE';
-        dotClass = 'hud-pulse-dot-green status-offline';
-        healthBadgeText = '⚠️ TG OFFLINE';
-      }
-    } else if (tgAuth === false && tgConn === true) {
+    } else if (connState === 'AUTHENTICATION_REQUIRED' || (tgConn === false && (h.sync_status === 'AUTH_REQUIRED' || (tgErr && /AuthKey|not authorized|SessionRevoked/i.test(tgErr)))) || (tgAuth === false && tgConn === true)) {
       label = 'TG AUTH REQ';
+      color = '#ef4444';
+      dockText = 'MTPROTO SENSOR // AUTH REQUIRED';
+      dotClass = 'hud-pulse-dot-green status-offline';
+      healthBadgeText = '🔐 TG AUTH REQUIRED';
+    } else if (connState === 'WAITING_FOR_FLOODWAIT' || h.sync_status === 'FLOODWAIT') {
+      label = 'TG FLOODWAIT';
       color = '#f59e0b';
-      dockText = 'MTPROTO SENSOR // UNAUTHORIZED';
+      dockText = 'MTPROTO SENSOR // FLOODWAIT';
       dotClass = 'hud-pulse-dot-green status-degraded';
-      healthBadgeText = '🔐 TG UNAUTHORIZED';
+      healthBadgeText = '⏳ TG FLOODWAIT';
+    } else if (connState === 'RECONNECTING' || h.sync_status === 'RECONNECTING') {
+      label = 'TG RECONNECTING';
+      color = '#f59e0b';
+      dockText = 'MTPROTO SENSOR // RECONNECTING';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = '↻ TG RECONNECTING';
+    } else if (connState === 'FAILED' || tgConn === false) {
+      label = 'TG OFFLINE';
+      color = '#ef4444';
+      dockText = 'MTPROTO SENSOR // OFFLINE';
+      dotClass = 'hud-pulse-dot-green status-offline';
+      healthBadgeText = '⚠️ TG OFFLINE';
     } else if (!wsOpen) {
-      label = wsConnecting ? 'RECONNECTING' : 'WS OFFLINE';
+      label = wsConnecting ? 'WS RECONNECT' : 'WS OFFLINE';
       color = '#f59e0b';
-      dockText = wsConnecting ? 'MTPROTO SENSOR // SYNCING WS' : 'MTPROTO SENSOR // WS OFFLINE';
+      dockText = tgConn && tgAuth ? 'MTPROTO LIVE // WS OFFLINE' : (wsConnecting ? 'MTPROTO SENSOR // SYNCING WS' : 'MTPROTO SENSOR // WS OFFLINE');
       dotClass = 'hud-pulse-dot-green status-degraded';
-      healthBadgeText = wsConnecting ? '↻ SYNC: RECONNECTING' : '⚠️ WS DISCONNECTED';
+      healthBadgeText = wsConnecting ? '↻ WS: RECONNECTING' : '⚠️ WS OFFLINE';
+    } else if (connState === 'DEGRADED' || tgErr) {
+      label = 'DEGRADED';
+      color = '#f59e0b';
+      dockText = 'MTPROTO SENSOR // DEGRADED';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = '⚠️ SYNC: DEGRADED';
     } else if (tgConn && tgAuth) {
-      if (tgErr) {
-        label = 'DEGRADED';
-        color = '#f59e0b';
-        dockText = 'MTPROTO SENSOR // DEGRADED';
-        dotClass = 'hud-pulse-dot-green status-degraded';
-        healthBadgeText = '⚠️ SYNC: DEGRADED';
-      } else {
-        label = 'LIVE';
-        color = '#34d399';
-        dockText = 'MTPROTO SENSOR // LIVE';
-        dotClass = 'hud-pulse-dot-green';
-        healthBadgeText = '📡 INGESTION: LIVE';
-      }
+      const recStatus = h.recovery_status;
+      label = recStatus === 'reconciling' ? 'RECONCILING' : 'LIVE';
+      color = '#34d399';
+      dockText = recStatus === 'reconciling' ? 'MTPROTO SENSOR // RECONCILING' : 'MTPROTO SENSOR // LIVE';
+      dotClass = 'hud-pulse-dot-green';
+      healthBadgeText = recStatus === 'reconciling' ? '↻ INGESTION: RECONCILING' : '📡 INGESTION: LIVE';
     }
+
+    const diagTip = [
+      `State: ${connState || h.sync_status || label}`,
+      tgErr ? `Detail: ${tgErr}` : null,
+      h.reconnect_attempts ? `Reconnects: ${h.reconnect_attempts}` : null,
+      h.recovery_status && h.recovery_status !== 'idle' ? `Recovery: ${h.recovery_status}` : null,
+    ].filter(Boolean).join(' | ');
 
     if (ingestEl) {
       ingestEl.innerText = label;
       ingestEl.style.color = color;
+      ingestEl.title = diagTip;
     }
     if (dockLbl) dockLbl.innerText = dockText;
     if (dockDot) dockDot.className = dotClass;
-    if (healthBtnTxt) healthBtnTxt.innerText = healthBadgeText;
+    if (healthBtnTxt) {
+      healthBtnTxt.innerText = healthBadgeText;
+      healthBtnTxt.title = diagTip;
+    }
   }
 
   let isUserInteractingWithWiretap = false;
@@ -24003,9 +24029,22 @@ body.theme-light .kage-skeleton-line::after {
       const tgStatus = document.getElementById('health-tg-status');
       const tgDot = document.getElementById('health-tg-dot');
       if (tgStatus && tgDot) {
-        if (data.telegram_connected) {
+        const cs = String(data.connection_state || '').toUpperCase();
+        if (data.telegram_connected && data.telegram_authorized !== false && cs !== 'DEGRADED') {
           tgStatus.innerText = "TG: ONLINE";
           tgDot.className = "health-dot active";
+        } else if (cs === 'WAITING_FOR_FLOODWAIT') {
+          tgStatus.innerText = "TG: FLOODWAIT";
+          tgDot.className = "health-dot idle";
+        } else if (cs === 'RECONNECTING' || cs === 'CONNECTING') {
+          tgStatus.innerText = "TG: RETRYING";
+          tgDot.className = "health-dot idle";
+        } else if (cs === 'AUTHENTICATION_REQUIRED') {
+          tgStatus.innerText = "TG: AUTH REQ";
+          tgDot.className = "health-dot error";
+        } else if (cs === 'DEGRADED') {
+          tgStatus.innerText = "TG: DEGRADED";
+          tgDot.className = "health-dot idle";
         } else {
           tgStatus.innerText = "TG: OFFLINE";
           tgDot.className = "health-dot error";

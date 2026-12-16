@@ -12,7 +12,7 @@ from telethon.crypto import AuthKey
 
 from core.config import Config, SESSION_FILE
 from core.db import DatabaseManager
-from core.engine import SuperBanEngine
+from core.engine import SuperBanEngine, TELETHON_CLIENT_KWARGS, TelegramConnectionState
 from web.app import create_app
 
 logging.basicConfig(
@@ -37,12 +37,11 @@ async def _connect_with_ipv6_fallback(session_obj, api_id: int, api_hash: str):
         session_obj,
         api_id,
         api_hash,
-        timeout=10,
         entity_cache_limit=1500,
-        flood_sleep_threshold=20,
+        **TELETHON_CLIENT_KWARGS,
     )
     try:
-        await asyncio.wait_for(client.connect(), timeout=12.0)
+        await asyncio.wait_for(client.connect(), timeout=15.0)
         return client
     except (asyncio.TimeoutError, TimeoutError, OSError, ConnectionError) as net_err:
         try:
@@ -63,11 +62,10 @@ async def _connect_with_ipv6_fallback(session_obj, api_id: int, api_hash: str):
                 api_hash,
                 use_ipv6=True,
                 connection=connection.ConnectionTcpAbridged,
-                timeout=10,
                 entity_cache_limit=1500,
-                flood_sleep_threshold=20,
+                **TELETHON_CLIENT_KWARGS,
             )
-            await asyncio.wait_for(v6_client.connect(), timeout=12.0)
+            await asyncio.wait_for(v6_client.connect(), timeout=15.0)
             return v6_client
         raise net_err
 
@@ -101,11 +99,10 @@ async def init_client():
             str(SESSION_FILE),
             creds["api_id"],
             creds["api_hash"],
-            timeout=10,
             entity_cache_limit=1500,
-            flood_sleep_threshold=20,
+            **TELETHON_CLIENT_KWARGS,
         )
-        await asyncio.wait_for(client.connect(), timeout=12.0)
+        await asyncio.wait_for(client.connect(), timeout=15.0)
         if await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
             print("⚡ Restored permanent session file!")
             client._kage_connect_error = None
@@ -124,12 +121,11 @@ async def init_client():
         StringSession(),
         creds["api_id"],
         creds["api_hash"],
-        timeout=10,
         entity_cache_limit=1500,
-        flood_sleep_threshold=20,
+        **TELETHON_CLIENT_KWARGS,
     )
     try:
-        await asyncio.wait_for(client.connect(), timeout=10.0)
+        await asyncio.wait_for(client.connect(), timeout=12.0)
     except Exception as e:
         if not last_connect_err:
             last_connect_err = f"{type(e).__name__}: {e}"
@@ -149,9 +145,8 @@ async def main():
         StringSession(),
         creds["api_id"],
         creds["api_hash"],
-        timeout=10,
         entity_cache_limit=1500,
-        flood_sleep_threshold=20,
+        **TELETHON_CLIENT_KWARGS,
     )
     engine = SuperBanEngine(placeholder_client, db)
     app = create_app(engine)
@@ -171,12 +166,7 @@ async def main():
                     pass
 
             if real_client is not placeholder_client:
-                try:
-                    if placeholder_client and placeholder_client.is_connected():
-                        await placeholder_client.disconnect()
-                except Exception:
-                    pass
-                engine.set_client(real_client)
+                await engine.switch_client(real_client, disconnect_previous=True)
 
             startup_err = getattr(real_client, "_kage_connect_error", None)
             if startup_err:
@@ -184,11 +174,16 @@ async def main():
 
             if real_client and real_client.is_connected() and await asyncio.wait_for(real_client.is_user_authorized(), timeout=8.0):
                 me = await asyncio.wait_for(real_client.get_me(), timeout=8.0)
+                now_ts = time.time()
                 if me:
                     engine._me_id = me.id
-                    engine.sync_metrics["telegram_connected"] = True
-                    engine.sync_metrics["telegram_authorized"] = True
-                    engine.sync_metrics["telegram_error"] = None
+                engine.sync_metrics["telegram_connected"] = True
+                engine.sync_metrics["telegram_authorized"] = True
+                engine.sync_metrics["telegram_error"] = None
+                engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
+                engine.sync_metrics["last_successful_connection_at"] = now_ts
+                engine.sync_metrics["last_heartbeat_at"] = now_ts
+                if me:
                     logger.info(f"⚡ MTProto Session Active: {getattr(me, 'first_name', '')} (@{getattr(me, 'username', '')}) [ID: {getattr(me, 'id', '')}]")
 
                 try:
@@ -206,6 +201,8 @@ async def main():
                     await asyncio.wait_for(real_client.get_input_entity(owner_id), timeout=6.0)
                 except Exception:
                     pass
+                if hasattr(engine, "_schedule_reconciliation"):
+                    engine._schedule_reconciliation("startup")
                 if hasattr(engine, "recover_and_resume_interrupted_scans"):
                     if hasattr(engine, "_track_bg_task"):
                         engine._track_bg_task(engine.recover_and_resume_interrupted_scans())

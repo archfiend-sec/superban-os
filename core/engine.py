@@ -14,6 +14,7 @@ from typing import List, Dict, Any, Optional, Callable, Set, Tuple
 from telethon import TelegramClient, events, types, utils as tl_utils
 from telethon.tl.functions.channels import EditBannedRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import GetFullChatRequest, GetHistoryRequest
+from telethon.tl.functions.updates import GetStateRequest
 from telethon.tl.functions import phone
 from telethon.tl.types import (
     Channel, Chat, User, MessageEmpty,
@@ -98,6 +99,24 @@ class VCConnectionState:
     FAILED = "FAILED"
     PERMISSION_DENIED = "PERMISSION_DENIED"
     NO_ACTIVE_CALL = "NO_ACTIVE_CALL"
+
+class TelegramConnectionState:
+    CONNECTING = "CONNECTING"
+    CONNECTED = "CONNECTED"
+    DEGRADED = "DEGRADED"
+    RECONNECTING = "RECONNECTING"
+    WAITING_FOR_FLOODWAIT = "WAITING_FOR_FLOODWAIT"
+    AUTHENTICATION_REQUIRED = "AUTHENTICATION_REQUIRED"
+    FAILED = "FAILED"
+
+TELETHON_CLIENT_KWARGS: Dict[str, Any] = {
+    "timeout": 15,
+    "request_retries": 5,
+    "connection_retries": 10,
+    "retry_delay": 2,
+    "auto_reconnect": True,
+    "flood_sleep_threshold": 15,
+}
 
 class SuperBanEngine:
     """Mission-Critical Telegram Administrative Engine with Live Control & Multi-Actions."""
@@ -194,17 +213,29 @@ class SuperBanEngine:
         self._cancel_drip_tasks: Set[str] = set()
 
         # Real-time Synchronization Telemetry & Outbound Correlation
+        init_connected = bool(client and hasattr(client, "is_connected") and client.is_connected())
         self.sync_metrics: Dict[str, Any] = {
-            "telegram_connected": bool(client and hasattr(client, "is_connected") and client.is_connected()),
+            "telegram_connected": init_connected,
             "telegram_authorized": False,
             "telegram_error": None,
+            "connection_state": TelegramConnectionState.CONNECTING,
+            "last_successful_connection_at": time.time() if init_connected else None,
+            "last_heartbeat_at": None,
             "last_telegram_update_at": None,
             "last_message_persisted_at": None,
             "last_ws_broadcast_at": None,
             "last_catch_up_at": None,
+            "last_reconciliation_at": None,
             "last_sync_latency_ms": None,
             "reconnect_attempts": 0,
+            "consecutive_failures": 0,
+            "current_retry_delay": 0.0,
+            "flood_wait_until": None,
+            "last_disconnection_reason": None,
+            "recovery_status": "idle",
+            "last_recovery_summary": None,
             "failed_operations": 0,
+            "handler_healthy": False,
             "started_at": time.time(),
         }
         self._shutting_down: bool = False
@@ -213,6 +244,12 @@ class SuperBanEngine:
         self._mtproto_watchdog_stop: bool = False
         self._mtproto_reconnect_failures: int = 0
         self._permanent_auth_error: bool = False
+        self._connection_lock: asyncio.Lock = asyncio.Lock()
+        self._reconcile_lock: asyncio.Lock = asyncio.Lock()
+        self._reconcile_task: Optional[asyncio.Task] = None
+        self._reconnect_flood_wait_until: float = 0.0
+        self.max_reconnect_failures: int = 12
+        self._startup_reconcile_done: bool = False
 
         # Real-Time Autonomous Sentinel
         self.sentinel = SentinelShield(self.client, self.db, engine=self)
@@ -258,7 +295,7 @@ class SuperBanEngine:
                     if hasattr(event, 'call') and isinstance(event.call, types.GroupCallDiscarded):
                         logger.info("🎙️ MTProto UpdateGroupCall: GroupCallDiscarded received from Telegram server.")
                         if self.active_vc_session:
-                            asyncio.create_task(self.leave_voice_call(auto_send_saved=True))
+                            self._track_bg_task(self.leave_voice_call(auto_send_saved=True))
                 except Exception as e:
                     logger.debug(f"Note on UpdateGroupCall: {e}")
 
@@ -266,18 +303,130 @@ class SuperBanEngine:
         except Exception as e:
             logger.debug(f"Note attaching group call update listeners: {e}")
 
+    def _get_connection_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_connection_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._connection_lock = lock
+        return lock
+
+    def _get_reconcile_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_reconcile_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._reconcile_lock = lock
+        return lock
+
+    @staticmethod
+    def _is_permanent_auth_error(err: Exception) -> bool:
+        err_name = type(err).__name__
+        if err_name in (
+            "AuthKeyNotFound",
+            "AuthKeyDuplicatedError",
+            "AuthKeyUnregisteredError",
+            "AuthKeyInvalidError",
+            "UserDeactivatedError",
+            "UserDeactivatedBanError",
+            "SessionRevokedError",
+            "SessionExpiredError",
+        ):
+            return True
+        msg = str(err or "").upper()
+        return any(tok in msg for tok in (
+            "AUTH_KEY_UNREGISTERED",
+            "AUTH_KEY_DUPLICATED",
+            "AUTH_KEY_INVALID",
+            "SESSION_REVOKED",
+            "SESSION_EXPIRED",
+            "USER_DEACTIVATED",
+        ))
+
+    @staticmethod
+    def _extract_flood_wait_seconds(err: Exception) -> Optional[int]:
+        if isinstance(err, FloodWaitError) or type(err).__name__ == "FloodWaitError":
+            return max(1, int(getattr(err, "seconds", 30) or 30))
+        msg = str(err or "")
+        m = re.search(r"wait of (\d+) seconds", msg, re.IGNORECASE)
+        if m:
+            return max(1, int(m.group(1)))
+        return None
+
+    def _set_connection_state(self, state: str, reason: Optional[str] = None,
+                              retry_delay: Optional[float] = None):
+        if not hasattr(self, "sync_metrics") or not isinstance(self.sync_metrics, dict):
+            return
+        self.sync_metrics["connection_state"] = state
+        if reason is not None:
+            self.sync_metrics["telegram_error"] = reason
+            if state in (
+                TelegramConnectionState.DEGRADED,
+                TelegramConnectionState.RECONNECTING,
+                TelegramConnectionState.WAITING_FOR_FLOODWAIT,
+                TelegramConnectionState.AUTHENTICATION_REQUIRED,
+                TelegramConnectionState.FAILED,
+            ):
+                self.sync_metrics["last_disconnection_reason"] = reason
+        if retry_delay is not None:
+            self.sync_metrics["current_retry_delay"] = round(float(retry_delay), 2)
+        if state == TelegramConnectionState.CONNECTED:
+            self.sync_metrics["current_retry_delay"] = 0.0
+            self.sync_metrics["flood_wait_until"] = None
+
     def set_client(self, client: TelegramClient):
-        """Update client reference and rebind SentinelShield event handlers dynamically."""
+        """Update authoritative client reference and rebind SentinelShield event handlers dynamically."""
+        prev_client = getattr(self, "client", None)
+        if prev_client is not None and prev_client is not client and hasattr(self, "sentinel") and self.sentinel:
+            if hasattr(self.sentinel, "detach_client"):
+                self.sentinel.detach_client(prev_client)
         self.client = client
         self.clients = [client]
         self._me_id = None
         self._permanent_auth_error = False
         self._mtproto_reconnect_failures = 0
+        self._reconnect_flood_wait_until = 0.0
+        self._startup_reconcile_done = False
+        is_conn = bool(client and hasattr(client, "is_connected") and client.is_connected())
         self.sync_metrics["telegram_error"] = None
-        self.sync_metrics["telegram_connected"] = bool(client and hasattr(client, "is_connected") and client.is_connected())
+        self.sync_metrics["telegram_connected"] = is_conn
+        self.sync_metrics["consecutive_failures"] = 0
+        self.sync_metrics["current_retry_delay"] = 0.0
+        self.sync_metrics["flood_wait_until"] = None
+        self.sync_metrics["connection_state"] = (
+            TelegramConnectionState.CONNECTING if client is not None else TelegramConnectionState.AUTHENTICATION_REQUIRED
+        )
         if hasattr(self, 'sentinel') and self.sentinel:
             self.sentinel.attach_client(client)
+            self.sync_metrics["handler_healthy"] = bool(
+                client is not None and id(client) in getattr(self.sentinel, "_bound_client_ids", set())
+            )
         self._attach_vc_event_listeners()
+
+    async def switch_client(self, new_client: TelegramClient, disconnect_previous: bool = True):
+        """Safely switch the authoritative TelegramClient under lock, preventing dual active sessions."""
+        async with self._get_connection_lock():
+            prev_client = getattr(self, "client", None)
+            if disconnect_previous and prev_client is not None and prev_client is not new_client:
+                if hasattr(self, "sentinel") and self.sentinel and hasattr(self.sentinel, "detach_client"):
+                    self.sentinel.detach_client(prev_client)
+                try:
+                    if hasattr(prev_client, "is_connected") and prev_client.is_connected():
+                        await asyncio.wait_for(prev_client.disconnect(), timeout=5.0)
+                except Exception as disc_err:
+                    logger.debug(f"Previous client disconnect note during session switch: {disc_err}")
+            self.set_client(new_client)
+            if new_client and hasattr(new_client, "is_connected") and new_client.is_connected():
+                try:
+                    is_auth = await asyncio.wait_for(new_client.is_user_authorized(), timeout=8.0)
+                    self.sync_metrics["telegram_authorized"] = bool(is_auth)
+                    if is_auth:
+                        now_ts = time.time()
+                        self.sync_metrics["last_successful_connection_at"] = now_ts
+                        self.sync_metrics["last_heartbeat_at"] = now_ts
+                        self._set_connection_state(TelegramConnectionState.CONNECTED)
+                    else:
+                        self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason="Session not authorized")
+                except Exception as e:
+                    self._set_connection_state(TelegramConnectionState.DEGRADED, reason=f"{type(e).__name__}: {e}")
 
     def record_outbound_message(self, group_id: Any, message_id: Optional[int], source: str = "website", extra: Optional[Dict[str, Any]] = None):
         """Record an outbound website-triggered message ID for deterministic echo correlation."""
@@ -306,10 +455,70 @@ class SuperBanEngine:
         """Update live MTProto receipt timestamp and measured ingest delay."""
         now_ts = time.time()
         self.sync_metrics["last_telegram_update_at"] = now_ts
-        self.sync_metrics["telegram_connected"] = bool(self.client and hasattr(self.client, "is_connected") and self.client.is_connected())
+        self.sync_metrics["last_heartbeat_at"] = now_ts
+        is_conn = bool(self.client and hasattr(self.client, "is_connected") and self.client.is_connected())
+        self.sync_metrics["telegram_connected"] = is_conn
+        if is_conn and self.sync_metrics.get("telegram_authorized"):
+            self._set_connection_state(TelegramConnectionState.CONNECTED)
         if isinstance(event_ts, (int, float)) and 0 < event_ts <= now_ts + 5:
             latency_ms = max(0.0, round((now_ts - float(event_ts)) * 1000.0, 1))
             self.sync_metrics["last_sync_latency_ms"] = latency_ms
+
+    async def _verify_mtproto_liveness(self, client: Any, force_rpc: bool = False) -> Tuple[bool, bool, Optional[str]]:
+        """
+        Verify real MTProto health beyond cached TCP/memory flags:
+        1. Socket connected
+        2. Telethon update receiver task not dead/errored
+        3. User authorization confirmed
+        4. Periodic live GetStateRequest RPC heartbeat when channel has been quiet
+        """
+        if not client or not hasattr(client, "is_connected") or not client.is_connected():
+            return False, False, "MTProto socket disconnected"
+
+        updates_err = getattr(client, "_updates_error", None)
+        if updates_err is not None:
+            return False, False, f"Update loop error: {updates_err}"
+
+        updates_handle = getattr(client, "_updates_handle", None)
+        if isinstance(updates_handle, asyncio.Task) and updates_handle.done():
+            exc_info = ""
+            try:
+                exc = updates_handle.exception()
+                if exc:
+                    exc_info = f" ({type(exc).__name__}: {exc})"
+            except Exception:
+                pass
+            return False, False, f"MTProto update loop terminated{exc_info}"
+
+        is_auth = await asyncio.wait_for(client.is_user_authorized(), timeout=8.0)
+        if not is_auth:
+            return True, False, "Telegram userbot authentication required"
+
+        now_ts = time.time()
+        last_hb = float(self.sync_metrics.get("last_heartbeat_at") or 0.0)
+        last_upd = float(self.sync_metrics.get("last_telegram_update_at") or 0.0)
+        needs_rpc_ping = force_rpc or ((now_ts - last_hb) >= 45.0 and (now_ts - last_upd) >= 35.0)
+        if needs_rpc_ping and callable(client):
+            res = client(GetStateRequest())
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=8.0)
+
+        self.sync_metrics["last_heartbeat_at"] = time.time()
+        return True, True, None
+
+    def _schedule_reconciliation(self, reason: str = "reconnect"):
+        """Schedule a single non-overlapping background gap reconciliation pass."""
+        if getattr(self, "_shutting_down", False):
+            return
+        existing = getattr(self, "_reconcile_task", None)
+        if existing and not existing.done():
+            return
+        try:
+            asyncio.get_running_loop()
+            self.sync_metrics["recovery_status"] = f"scheduled:{reason}"
+            self._reconcile_task = self._track_bg_task(self.reconcile_recent_group_gaps())
+        except RuntimeError:
+            pass
 
     def start_mtproto_watchdog(self, interval: float = 20.0):
         """Start background MTProto health/reconnect watchdog idempotently."""
@@ -329,106 +538,232 @@ class SuperBanEngine:
             self._mtproto_watchdog_task.cancel()
 
     async def _mtproto_watchdog_loop(self, interval: float = 20.0):
-        """Maintain single authoritative MTProto socket health, reconnect with backoff, and catch up missed updates."""
+        """Maintain single authoritative MTProto socket health, reconnect with jittered backoff, and reconcile gaps."""
         was_connected = bool(self.client and hasattr(self.client, "is_connected") and self.client.is_connected())
-        while not self._mtproto_watchdog_stop:
+        while not self._mtproto_watchdog_stop and not getattr(self, "_shutting_down", False):
             try:
                 await asyncio.sleep(interval)
+                if self._mtproto_watchdog_stop or getattr(self, "_shutting_down", False):
+                    break
+
                 if not self.client:
                     self.sync_metrics["telegram_connected"] = False
                     self.sync_metrics["telegram_authorized"] = False
+                    self.sync_metrics["handler_healthy"] = False
+                    self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason="No Telegram client initialized")
+                    continue
+
+                if self._permanent_auth_error:
+                    self.sync_metrics["telegram_connected"] = False
+                    self.sync_metrics["telegram_authorized"] = False
+                    self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED)
+                    continue
+
+                now_ts = time.time()
+                if self._reconnect_flood_wait_until > now_ts:
+                    wait_rem = round(self._reconnect_flood_wait_until - now_ts, 1)
+                    self.sync_metrics["flood_wait_until"] = self._reconnect_flood_wait_until
+                    self._set_connection_state(
+                        TelegramConnectionState.WAITING_FOR_FLOODWAIT,
+                        reason=f"FloodWait active ({wait_rem:.0f}s remaining)",
+                        retry_delay=wait_rem,
+                    )
                     continue
 
                 is_conn = bool(hasattr(self.client, "is_connected") and self.client.is_connected())
                 if is_conn:
                     try:
-                        is_auth = await asyncio.wait_for(self.client.is_user_authorized(), timeout=8.0)
-                        self.sync_metrics["telegram_connected"] = True
+                        live_ok, is_auth, liveness_err = await self._verify_mtproto_liveness(self.client, force_rpc=False)
+                        self.sync_metrics["telegram_connected"] = bool(live_ok)
                         self.sync_metrics["telegram_authorized"] = bool(is_auth)
-                        if is_auth:
+                        if live_ok and is_auth:
                             self.sync_metrics["telegram_error"] = None
                             self._mtproto_reconnect_failures = 0
+                            self.sync_metrics["consecutive_failures"] = 0
                             self._permanent_auth_error = False
                             if not getattr(self, "_me_id", None):
                                 await self.get_me_id()
                             if hasattr(self, "sentinel") and self.sentinel:
                                 self.sentinel.attach_client(self.client)
-                            if not was_connected:
+                                self.sync_metrics["handler_healthy"] = bool(
+                                    id(self.client) in getattr(self.sentinel, "_bound_client_ids", set())
+                                )
+                            self._attach_vc_event_listeners()
+                            self._set_connection_state(TelegramConnectionState.CONNECTED)
+                            if not self.sync_metrics.get("last_successful_connection_at"):
+                                self.sync_metrics["last_successful_connection_at"] = time.time()
+
+                            if not was_connected or not getattr(self, "_startup_reconcile_done", False):
+                                reconnected_event = not was_connected
                                 was_connected = True
-                                if hasattr(self.client, "catch_up") and not getattr(self, "_active_deep_scans_in_flight", None):
+                                self._startup_reconcile_done = True
+                                if reconnected_event and hasattr(self.client, "catch_up") and not getattr(self, "_active_deep_scans_in_flight", None):
                                     try:
                                         await asyncio.wait_for(self.client.catch_up(), timeout=10.0)
                                         self.sync_metrics["last_catch_up_at"] = time.time()
                                     except Exception as ce:
                                         logger.debug(f"Watchdog catch_up note: {ce}")
+                                self._schedule_reconciliation("reconnect" if reconnected_event else "startup")
                                 await self.emit_telemetry("sync_status_changed", {
                                     "sync_status": "LIVE",
-                                    "reason": "mtproto_reconnected",
+                                    "connection_state": TelegramConnectionState.CONNECTED,
+                                    "reason": "mtproto_reconnected" if reconnected_event else "mtproto_verified",
                                     "telegram_connected": True,
                                     "telegram_authorized": True,
                                 })
-                        continue
+                            continue
+                        elif live_ok and not is_auth:
+                            was_connected = False
+                            has_key = bool(getattr(getattr(self.client, "session", None), "auth_key", None))
+                            self._set_connection_state(
+                                TelegramConnectionState.AUTHENTICATION_REQUIRED,
+                                reason="Session requires authorization" if has_key else "Session key missing",
+                            )
+                            continue
+                        else:
+                            # Socket reported connected, but update loop or RPC heartbeat failed (half-open connection)
+                            if getattr(self, "_active_deep_scans_in_flight", None) and self.client.is_connected():
+                                self._set_connection_state(TelegramConnectionState.DEGRADED, reason=liveness_err or "Heartbeat delayed during scan")
+                                continue
+                            self._set_connection_state(TelegramConnectionState.RECONNECTING, reason=liveness_err or "Half-open socket detected")
+                            async with self._get_connection_lock():
+                                try:
+                                    await asyncio.wait_for(self.client.disconnect(), timeout=4.0)
+                                except Exception:
+                                    pass
+                            is_conn = False
                     except Exception as check_err:
-                        # Do not tear down or reconnect an active socket on transient timeout while heavy scan RPCs are running
+                        if self._is_permanent_auth_error(check_err):
+                            self._permanent_auth_error = True
+                            self.sync_metrics["telegram_connected"] = False
+                            self.sync_metrics["telegram_authorized"] = False
+                            self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason=f"{type(check_err).__name__}: {check_err}")
+                            continue
+                        fw_sec = self._extract_flood_wait_seconds(check_err)
+                        if fw_sec is not None:
+                            self._reconnect_flood_wait_until = time.time() + fw_sec
+                            self.sync_metrics["flood_wait_until"] = self._reconnect_flood_wait_until
+                            self._set_connection_state(
+                                TelegramConnectionState.WAITING_FOR_FLOODWAIT,
+                                reason=f"FloodWaitError: wait {fw_sec}s",
+                                retry_delay=fw_sec,
+                            )
+                            continue
                         if getattr(self, "_active_deep_scans_in_flight", None) and self.client.is_connected():
+                            self._set_connection_state(TelegramConnectionState.DEGRADED, reason=f"Transient timeout during active scan: {check_err}")
                             continue
                         err_msg = f"{type(check_err).__name__}: {check_err}"
-                        self.sync_metrics["telegram_error"] = err_msg
+                        self._set_connection_state(TelegramConnectionState.RECONNECTING, reason=err_msg)
+                        async with self._get_connection_lock():
+                            try:
+                                if hasattr(self.client, "disconnect"):
+                                    await asyncio.wait_for(self.client.disconnect(), timeout=4.0)
+                            except Exception:
+                                pass
                         is_conn = False
 
                 was_connected = False
                 self.sync_metrics["telegram_connected"] = False
-                if self._permanent_auth_error:
-                    continue
 
-                # Avoid pointless reconnect attempts when there is no saved session or auth key
                 has_auth_key = bool(getattr(getattr(self.client, "session", None), "auth_key", None))
                 if not has_auth_key:
+                    self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason="No saved Telegram session")
                     continue
 
-                backoff = min(60.0, 5.0 * (2 ** min(self._mtproto_reconnect_failures, 4)))
+                if self._mtproto_reconnect_failures >= self.max_reconnect_failures:
+                    self.sync_metrics["recovery_status"] = "reconnect_exhausted"
+                    self._set_connection_state(
+                        TelegramConnectionState.FAILED,
+                        reason=self.sync_metrics.get("telegram_error") or "Maximum consecutive reconnect attempts reached",
+                    )
+                    continue
+
+                base_delay = min(60.0, 5.0 * (2 ** min(self._mtproto_reconnect_failures, 4)))
+                jitter = random.uniform(0.0, min(5.0, base_delay * 0.25))
+                backoff = round(base_delay + jitter, 2)
+                self._set_connection_state(TelegramConnectionState.RECONNECTING, retry_delay=backoff)
                 self.sync_metrics["reconnect_attempts"] = int(self.sync_metrics.get("reconnect_attempts", 0)) + 1
-                try:
-                    await asyncio.wait_for(self.client.connect(), timeout=12.0)
-                    is_auth = await asyncio.wait_for(self.client.is_user_authorized(), timeout=8.0)
-                    self.sync_metrics["telegram_connected"] = bool(self.client.is_connected())
-                    self.sync_metrics["telegram_authorized"] = bool(is_auth)
-                    self.sync_metrics["telegram_error"] = None
-                    self._mtproto_reconnect_failures = 0
-                    if is_auth:
-                        await self.get_me_id()
-                        if hasattr(self, "sentinel") and self.sentinel:
-                            self.sentinel.attach_client(self.client)
-                        if hasattr(self.client, "catch_up"):
-                            try:
-                                await asyncio.wait_for(self.client.catch_up(), timeout=10.0)
-                                self.sync_metrics["last_catch_up_at"] = time.time()
-                            except Exception:
-                                pass
-                        was_connected = True
-                        await self.emit_telemetry("sync_status_changed", {
-                            "sync_status": "LIVE",
-                            "reason": "mtproto_reconnected",
-                            "telegram_connected": True,
-                            "telegram_authorized": True,
-                        })
-                except Exception as rec_err:
-                    self._mtproto_reconnect_failures += 1
-                    err_name = type(rec_err).__name__
-                    self.sync_metrics["telegram_error"] = f"{err_name}: {rec_err}"
-                    if err_name in ("AuthKeyNotFound", "AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "UserDeactivatedError", "SessionRevokedError"):
-                        self._permanent_auth_error = True
-                        logger.error(f"MTProto session invalidated ({err_name}); stopping auto-reconnect until re-authenticated.")
-                        await self.emit_telemetry("sync_status_changed", {
-                            "sync_status": "AUTH_REQUIRED",
-                            "reason": err_name,
-                            "telegram_connected": False,
-                            "telegram_authorized": False,
-                            "telegram_error": self.sync_metrics["telegram_error"],
-                        })
-                    else:
-                        logger.warning(f"MTProto reconnect failed ({err_name}), next backoff {backoff:.0f}s")
-                        await asyncio.sleep(max(0.0, backoff - interval))
+
+                async with self._get_connection_lock():
+                    try:
+                        await asyncio.wait_for(self.client.connect(), timeout=12.0)
+                        live_ok, is_auth, liveness_err = await self._verify_mtproto_liveness(self.client, force_rpc=True)
+                        self.sync_metrics["telegram_connected"] = bool(live_ok)
+                        self.sync_metrics["telegram_authorized"] = bool(is_auth)
+                        if live_ok and is_auth:
+                            now_ok = time.time()
+                            self.sync_metrics["telegram_error"] = None
+                            self.sync_metrics["last_successful_connection_at"] = now_ok
+                            self._mtproto_reconnect_failures = 0
+                            self.sync_metrics["consecutive_failures"] = 0
+                            await self.get_me_id()
+                            if hasattr(self, "sentinel") and self.sentinel:
+                                self.sentinel.attach_client(self.client)
+                                self.sync_metrics["handler_healthy"] = bool(
+                                    id(self.client) in getattr(self.sentinel, "_bound_client_ids", set())
+                                )
+                            self._attach_vc_event_listeners()
+                            self._set_connection_state(TelegramConnectionState.CONNECTED)
+                            if hasattr(self.client, "catch_up"):
+                                try:
+                                    await asyncio.wait_for(self.client.catch_up(), timeout=10.0)
+                                    self.sync_metrics["last_catch_up_at"] = time.time()
+                                except Exception:
+                                    pass
+                            was_connected = True
+                            self._startup_reconcile_done = True
+                            self._schedule_reconciliation("reconnect")
+                            await self.emit_telemetry("sync_status_changed", {
+                                "sync_status": "LIVE",
+                                "connection_state": TelegramConnectionState.CONNECTED,
+                                "reason": "mtproto_reconnected",
+                                "telegram_connected": True,
+                                "telegram_authorized": True,
+                            })
+                        elif live_ok and not is_auth:
+                            self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason="Telegram authorization expired")
+                        else:
+                            self._mtproto_reconnect_failures += 1
+                            self.sync_metrics["consecutive_failures"] = self._mtproto_reconnect_failures
+                            self._set_connection_state(TelegramConnectionState.DEGRADED, reason=liveness_err or "Verification failed after connect", retry_delay=backoff)
+                    except Exception as rec_err:
+                        self._mtproto_reconnect_failures += 1
+                        self.sync_metrics["consecutive_failures"] = self._mtproto_reconnect_failures
+                        err_name = type(rec_err).__name__
+                        err_str = f"{err_name}: {rec_err}"
+                        if self._is_permanent_auth_error(rec_err):
+                            self._permanent_auth_error = True
+                            self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason=err_str)
+                            logger.error(f"MTProto session invalidated ({err_name}); stopping auto-reconnect until re-authenticated.")
+                            await self.emit_telemetry("sync_status_changed", {
+                                "sync_status": "AUTH_REQUIRED",
+                                "connection_state": TelegramConnectionState.AUTHENTICATION_REQUIRED,
+                                "reason": err_name,
+                                "telegram_connected": False,
+                                "telegram_authorized": False,
+                                "telegram_error": err_str,
+                            })
+                        else:
+                            fw_sec = self._extract_flood_wait_seconds(rec_err)
+                            if fw_sec is not None:
+                                self._reconnect_flood_wait_until = time.time() + fw_sec
+                                self.sync_metrics["flood_wait_until"] = self._reconnect_flood_wait_until
+                                self._set_connection_state(
+                                    TelegramConnectionState.WAITING_FOR_FLOODWAIT,
+                                    reason=err_str,
+                                    retry_delay=fw_sec,
+                                )
+                                logger.warning(f"MTProto reconnect hit FloodWait ({fw_sec}s); pausing reconnects.")
+                                await asyncio.sleep(min(float(fw_sec), 60.0))
+                            else:
+                                next_state = (
+                                    TelegramConnectionState.FAILED
+                                    if self._mtproto_reconnect_failures >= self.max_reconnect_failures
+                                    else TelegramConnectionState.DEGRADED
+                                )
+                                self._set_connection_state(next_state, reason=err_str, retry_delay=backoff)
+                                logger.warning(f"MTProto reconnect failed ({err_name}), attempt {self._mtproto_reconnect_failures}/{self.max_reconnect_failures}, next backoff {backoff:.1f}s")
+                                await asyncio.sleep(max(0.0, backoff - interval))
             except asyncio.CancelledError:
                 break
             except Exception as w_err:
@@ -450,21 +785,102 @@ class SuperBanEngine:
             except Exception as e:
                 logger.debug(f"Telemetry listener error: {e}")
 
-    async def ensure_connected(self):
-        """Ensure client is actively connected to Telegram MTProto network."""
-        if self.client and not self.client.is_connected():
+    async def ensure_connected(self, force_verify: bool = False, reset_failures: bool = False) -> bool:
+        """Single serialized entrypoint ensuring client is actively connected to Telegram MTProto network."""
+        if getattr(self, "_shutting_down", False) or not self.client:
+            if not self.client and hasattr(self, "sync_metrics"):
+                self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason="No Telegram client")
+            return False
+
+        async with self._get_connection_lock():
+            if reset_failures:
+                self._mtproto_reconnect_failures = 0
+                if hasattr(self, "sync_metrics"):
+                    self.sync_metrics["consecutive_failures"] = 0
+
+            if self._permanent_auth_error:
+                self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED)
+                return False
+
+            now_ts = time.time()
+            if self._reconnect_flood_wait_until > now_ts:
+                rem = round(self._reconnect_flood_wait_until - now_ts, 1)
+                self._set_connection_state(TelegramConnectionState.WAITING_FOR_FLOODWAIT, reason=f"FloodWait {rem}s", retry_delay=rem)
+                return False
+
+            is_conn = bool(hasattr(self.client, "is_connected") and self.client.is_connected())
+            if is_conn and force_verify:
+                try:
+                    live_ok, is_auth, liveness_err = await self._verify_mtproto_liveness(self.client, force_rpc=True)
+                    if not live_ok:
+                        self._set_connection_state(TelegramConnectionState.RECONNECTING, reason=liveness_err or "Dead socket")
+                        try:
+                            await asyncio.wait_for(self.client.disconnect(), timeout=4.0)
+                        except Exception:
+                            pass
+                        is_conn = False
+                except Exception as ver_err:
+                    self._set_connection_state(TelegramConnectionState.RECONNECTING, reason=f"{type(ver_err).__name__}: {ver_err}")
+                    try:
+                        await asyncio.wait_for(self.client.disconnect(), timeout=4.0)
+                    except Exception:
+                        pass
+                    is_conn = False
+
+            if is_conn:
+                self.sync_metrics["telegram_connected"] = True
+                self.sync_metrics["telegram_error"] = None
+                if hasattr(self, "sentinel") and self.sentinel:
+                    self.sentinel.attach_client(self.client)
+                self._attach_vc_event_listeners()
+                return True
+
+            self._set_connection_state(TelegramConnectionState.CONNECTING)
             try:
-                await asyncio.wait_for(self.client.connect(), timeout=10.0)
-                self.sync_metrics["telegram_connected"] = bool(self.client.is_connected())
-                if self.client.is_connected():
+                await asyncio.wait_for(self.client.connect(), timeout=12.0)
+                connected_now = bool(self.client.is_connected())
+                self.sync_metrics["telegram_connected"] = connected_now
+                if connected_now:
                     self.sync_metrics["telegram_error"] = None
+                    self._mtproto_reconnect_failures = 0
+                    self.sync_metrics["consecutive_failures"] = 0
+                    now_ok = time.time()
+                    self.sync_metrics["last_successful_connection_at"] = now_ok
+                    self.sync_metrics["last_heartbeat_at"] = now_ok
+                    if hasattr(self, "sentinel") and self.sentinel:
+                        self.sentinel.attach_client(self.client)
+                        self.sync_metrics["handler_healthy"] = bool(
+                            id(self.client) in getattr(self.sentinel, "_bound_client_ids", set())
+                        )
+                    self._attach_vc_event_listeners()
+                    try:
+                        is_auth = await asyncio.wait_for(self.client.is_user_authorized(), timeout=6.0)
+                        self.sync_metrics["telegram_authorized"] = bool(is_auth)
+                        self._set_connection_state(
+                            TelegramConnectionState.CONNECTED if is_auth else TelegramConnectionState.AUTHENTICATION_REQUIRED
+                        )
+                    except Exception:
+                        pass
+                return connected_now
             except Exception as e:
                 err_name = type(e).__name__
+                err_str = f"{err_name}: {e}"
                 self.sync_metrics["telegram_connected"] = False
-                self.sync_metrics["telegram_error"] = f"{err_name}: {e}"
-                if err_name in ("AuthKeyNotFound", "AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "SessionRevokedError"):
+                self._mtproto_reconnect_failures += 1
+                self.sync_metrics["consecutive_failures"] = self._mtproto_reconnect_failures
+                if self._is_permanent_auth_error(e):
                     self._permanent_auth_error = True
+                    self._set_connection_state(TelegramConnectionState.AUTHENTICATION_REQUIRED, reason=err_str)
+                else:
+                    fw_sec = self._extract_flood_wait_seconds(e)
+                    if fw_sec is not None:
+                        self._reconnect_flood_wait_until = time.time() + fw_sec
+                        self.sync_metrics["flood_wait_until"] = self._reconnect_flood_wait_until
+                        self._set_connection_state(TelegramConnectionState.WAITING_FOR_FLOODWAIT, reason=err_str, retry_delay=fw_sec)
+                    else:
+                        self._set_connection_state(TelegramConnectionState.DEGRADED, reason=err_str)
                 logger.warning(f"Engine client auto-reconnect attempt: {e}")
+                return False
 
     async def get_dialogs(self, force: bool = False):
         """Fetch accessible groups and supergroups with 60s TTL cache."""
@@ -3699,46 +4115,222 @@ class SuperBanEngine:
                 return await self.db.get_stored_messages(gid_val, limit=limit, after_id=after_id)
         return res
 
-    async def recover_coverage_gap(self, group_id: int, start_id: int, end_id: int) -> Dict[str, Any]:
-        """Recover missed messages within a detected coverage gap using Telegram historical retrieval."""
+    def _serialize_telethon_msg(self, msg: Any, group_id: int, group_title: str,
+                                event_type: str = "recovered", processing_status: str = "recovered",
+                                processing_result: str = "gap_resolved", origin: str = "GAP_RECONCILIATION") -> Dict[str, Any]:
+        sender = getattr(msg, "sender", None)
+        fn = getattr(sender, "first_name", "") or ""
+        ln = getattr(sender, "last_name", "") or ""
+        reply_to = getattr(msg, "reply_to", None)
+        return {
+            "group_id": group_id,
+            "group_title": group_title or "",
+            "message_id": int(msg.id),
+            "user_id": getattr(msg, "sender_id", 0) or 0,
+            "full_name": f"{fn} {ln}".strip() or "User",
+            "username": getattr(sender, "username", "") or "",
+            "text": getattr(msg, "raw_text", "") or getattr(msg, "message", "") or "",
+            "media_type": "media" if getattr(msg, "media", None) else "text",
+            "date_sent": getattr(msg, "date", None),
+            "event_type": event_type,
+            "processing_status": processing_status,
+            "processing_result": processing_result,
+            "reply_to_msg_id": getattr(reply_to, "reply_to_msg_id", None) if reply_to else None,
+            "raw_metadata": {"origin": origin},
+        }
+
+    async def recover_coverage_gap(self, group_id: int, start_id: int, end_id: int, max_messages: int = 5000) -> Dict[str, Any]:
+        """Recover missed messages within a detected coverage gap using bounded Telegram historical pagination."""
         if not self.client or not await self.client.is_user_authorized():
             return {"status": "error", "recovered": 0, "detail": "Telegram client not authorized"}
+        recovered_total = 0
+        saved_total = 0
+        group_title = ""
         try:
             group_entity = await self.get_group_entity(group_id)
             if not group_entity:
+                if self.db and hasattr(self.db, "record_coverage_gap"):
+                    await self.db.record_coverage_gap(group_id, start_id, end_id, status="inaccessible", detail="Could not resolve entity")
                 return {"status": "error", "recovered": 0, "detail": f"Could not resolve entity for {group_id}"}
-            recovered_msgs = []
-            async for msg in self.client.iter_messages(group_entity, min_id=start_id - 1, max_id=end_id + 1, limit=500):
-                sender = getattr(msg, 'sender', None)
-                fn = getattr(sender, 'first_name', '') or ''
-                ln = getattr(sender, 'last_name', '') or ''
-                reply_to = getattr(msg, 'reply_to', None)
-                recovered_msgs.append({
-                    "group_id": group_id,
-                    "group_title": getattr(group_entity, 'title', '') or "",
-                    "message_id": msg.id,
-                    "user_id": getattr(msg, 'sender_id', 0) or 0,
-                    "full_name": f"{fn} {ln}".strip() or "User",
-                    "username": getattr(sender, 'username', '') or "",
-                    "text": getattr(msg, 'raw_text', '') or getattr(msg, 'message', '') or "",
-                    "media_type": "media" if getattr(msg, 'media', None) else "text",
-                    "date_sent": getattr(msg, 'date', None),
-                    "event_type": "recovered",
-                    "processing_status": "recovered",
-                    "processing_result": "gap_resolved",
-                    "reply_to_msg_id": getattr(reply_to, 'reply_to_msg_id', None) if reply_to else None
-                })
-            saved_count = 0
-            if recovered_msgs and self.db:
-                saved_count = await self.db.batch_save_intercepted_messages(recovered_msgs)
-                await self.db.resolve_coverage_gap(group_id, start_id, end_id)
-                await self.db.log_ingestion_audit("recovery", group_id, getattr(group_entity, 'title', ''), start_id, "recovered", f"Recovered {len(recovered_msgs)} messages across gap {start_id}-{end_id}")
-            return {"status": "success", "recovered": len(recovered_msgs), "saved": saved_count}
+            group_title = getattr(group_entity, "title", "") or ""
+            batch: List[Dict[str, Any]] = []
+            lowest_id: Optional[int] = None
+            async for msg in self.client.iter_messages(group_entity, min_id=max(0, start_id - 1), max_id=end_id + 1, limit=max_messages):
+                if getattr(self, "_shutting_down", False):
+                    break
+                if isinstance(msg, MessageEmpty) or not getattr(msg, "id", None):
+                    continue
+                mid = int(msg.id)
+                lowest_id = mid if lowest_id is None else min(lowest_id, mid)
+                batch.append(self._serialize_telethon_msg(msg, group_id, group_title))
+                recovered_total += 1
+                if len(batch) >= 200:
+                    if self.db:
+                        saved_total += await self.db.batch_save_intercepted_messages(batch)
+                    batch.clear()
+                    await asyncio.sleep(0.02)
+
+            if batch and self.db:
+                saved_total += await self.db.batch_save_intercepted_messages(batch)
+
+            if self.db:
+                await self.db.resolve_coverage_gap(group_id, start_id, end_id, status="recovered")
+                await self.db.log_ingestion_audit(
+                    "recovery", group_id, group_title, start_id, "recovered",
+                    f"Recovered {recovered_total} messages ({saved_total} new) across gap {start_id}-{end_id}"
+                )
+            return {"status": "success", "recovered": recovered_total, "saved": saved_total}
+        except (ChannelPrivateError, ChatAdminRequiredError, UserNotParticipantError) as perm_err:
+            if self.db and hasattr(self.db, "record_coverage_gap"):
+                await self.db.record_coverage_gap(group_id, start_id, end_id, status="inaccessible", detail=f"{type(perm_err).__name__}: {perm_err}")
+                await self.db.log_ingestion_audit("recovery", group_id, group_title, start_id, "inaccessible", str(perm_err))
+            return {"status": "inaccessible", "recovered": recovered_total, "saved": saved_total, "detail": str(perm_err)}
+        except FloodWaitError as fw:
+            if self.db and hasattr(self.db, "record_coverage_gap"):
+                await self.db.record_coverage_gap(group_id, start_id, end_id, status="unrecovered", detail=f"Deferred by FloodWait ({getattr(fw, 'seconds', 0)}s)")
+            return {"status": "deferred", "recovered": recovered_total, "saved": saved_total, "detail": f"FloodWait {getattr(fw, 'seconds', 0)}s"}
         except Exception as e:
             logger.error(f"recover_coverage_gap error: {e}")
             if self.db:
-                await self.db.log_ingestion_audit("recovery", group_id, "", start_id, "failed", str(e))
-            return {"status": "failed", "recovered": 0, "detail": str(e)}
+                await self.db.log_ingestion_audit("recovery", group_id, group_title, start_id, "failed", str(e))
+            return {"status": "failed", "recovered": recovered_total, "saved": saved_total, "detail": str(e)}
+
+    async def reconcile_recent_group_gaps(self, max_groups: int = 12, page_limit: int = 200) -> Dict[str, Any]:
+        """Reconcile missed accessible Telegram messages since last durable DB checkpoints without blocking live updates."""
+        if getattr(self, "_shutting_down", False) or not self.client:
+            return {"status": "skipped", "reason": "no_client_or_shutting_down"}
+        if getattr(self, "_active_deep_scans_in_flight", None):
+            return {"status": "deferred", "reason": "deep_scan_in_flight"}
+        if not self.db or not hasattr(self.db, "get_ingestion_checkpoints"):
+            return {"status": "skipped", "reason": "no_checkpoint_store"}
+
+        async with self._get_reconcile_lock():
+            if not self.client or not self.client.is_connected():
+                return {"status": "skipped", "reason": "disconnected"}
+            try:
+                if not await asyncio.wait_for(self.client.is_user_authorized(), timeout=8.0):
+                    return {"status": "skipped", "reason": "unauthorized"}
+            except Exception as auth_err:
+                return {"status": "failed", "reason": str(auth_err)}
+
+            self.sync_metrics["recovery_status"] = "reconciling"
+            checkpoints = await self.db.get_ingestion_checkpoints(limit=max_groups)
+            total_recovered = 0
+            total_saved = 0
+            groups_checked = 0
+            inaccessible: List[Dict[str, Any]] = []
+            max_tail = max(50, min(int(page_limit or 200) * 5, 1000))
+
+            for cp in checkpoints:
+                if getattr(self, "_shutting_down", False) or time.time() < getattr(self, "_reconnect_flood_wait_until", 0.0):
+                    break
+                gid = int(cp.get("group_id") or 0)
+                if not gid:
+                    continue
+                groups_checked += 1
+
+                # 1. Reconcile explicit unrecovered gaps recorded earlier
+                pending_gaps = [g for g in (cp.get("known_coverage_gaps") or []) if g.get("status") == "unrecovered"][:3]
+                for g in pending_gaps:
+                    s_id = int(g.get("start_id") or 0)
+                    e_id = int(g.get("end_id") or 0)
+                    if s_id > 0 and e_id >= s_id:
+                        res = await self.recover_coverage_gap(gid, s_id, e_id)
+                        total_recovered += int(res.get("recovered", 0) or 0)
+                        total_saved += int(res.get("saved", 0) or 0)
+                        if res.get("status") == "inaccessible":
+                            inaccessible.append({"group_id": gid, "reason": res.get("detail", "inaccessible")})
+                            break
+
+                # 2. Catch up messages newer than durable last_message_id (covers container restarts / dropped StringSession pts)
+                last_mid = int(cp.get("last_message_id") or 0)
+                if last_mid <= 0:
+                    continue
+                try:
+                    group_entity = await self.get_group_entity(gid)
+                    if not group_entity:
+                        inaccessible.append({"group_id": gid, "reason": "entity_unresolved"})
+                        continue
+                    group_title = getattr(group_entity, "title", "") or ""
+                    tail_batch: List[Dict[str, Any]] = []
+                    lowest_tail_id: Optional[int] = None
+                    count_tail = 0
+                    async for msg in self.client.iter_messages(group_entity, min_id=last_mid, limit=max_tail):
+                        if getattr(self, "_shutting_down", False):
+                            break
+                        if isinstance(msg, MessageEmpty) or not getattr(msg, "id", None):
+                            continue
+                        mid = int(msg.id)
+                        if mid <= last_mid:
+                            continue
+                        lowest_tail_id = mid if lowest_tail_id is None else min(lowest_tail_id, mid)
+                        tail_batch.append(
+                            self._serialize_telethon_msg(
+                                msg, gid, group_title,
+                                event_type="recovered",
+                                processing_status="recovered",
+                                processing_result="reconciled_after_gap",
+                                origin="GAP_RECONCILIATION",
+                            )
+                        )
+                        count_tail += 1
+                        if len(tail_batch) >= 200:
+                            total_saved += await self.db.batch_save_intercepted_messages(tail_batch)
+                            tail_batch.clear()
+                            await asyncio.sleep(0.02)
+
+                    if tail_batch:
+                        total_saved += await self.db.batch_save_intercepted_messages(tail_batch)
+                    total_recovered += count_tail
+
+                    if count_tail >= max_tail and lowest_tail_id and lowest_tail_id > (last_mid + 1):
+                        if hasattr(self.db, "record_coverage_gap"):
+                            await self.db.record_coverage_gap(
+                                gid, last_mid + 1, lowest_tail_id - 1,
+                                status="unrecovered",
+                                detail="Tail reconciliation capped; remaining gap scheduled",
+                            )
+                    if count_tail > 0:
+                        await self.db.log_ingestion_audit(
+                            "reconciliation", gid, group_title, last_mid, "recovered",
+                            f"Reconciled {count_tail} missed messages after checkpoint #{last_mid}"
+                        )
+                    await asyncio.sleep(0.05)
+                except (ChannelPrivateError, ChatAdminRequiredError, UserNotParticipantError) as perm_err:
+                    inaccessible.append({"group_id": gid, "reason": str(perm_err)})
+                    await self.db.log_ingestion_audit("reconciliation", gid, "", last_mid, "inaccessible", str(perm_err))
+                except FloodWaitError as fw:
+                    fw_sec = max(1, int(getattr(fw, "seconds", 15) or 15))
+                    self._reconnect_flood_wait_until = time.time() + fw_sec
+                    self.sync_metrics["flood_wait_until"] = self._reconnect_flood_wait_until
+                    self.sync_metrics["recovery_status"] = f"deferred_floodwait_{fw_sec}s"
+                    return {
+                        "status": "deferred",
+                        "recovered": total_recovered,
+                        "saved": total_saved,
+                        "groups_checked": groups_checked,
+                        "inaccessible_groups": inaccessible,
+                        "detail": f"FloodWait {fw_sec}s",
+                    }
+                except Exception as grp_err:
+                    logger.debug(f"Gap reconciliation note for group {gid}: {grp_err}")
+
+            now_done = time.time()
+            summary = {
+                "status": "completed" if not inaccessible else "partial",
+                "recovered": total_recovered,
+                "saved": total_saved,
+                "groups_checked": groups_checked,
+                "inaccessible_groups": inaccessible,
+                "completed_at": now_done,
+            }
+            self.sync_metrics["last_reconciliation_at"] = now_done
+            self.sync_metrics["recovery_status"] = summary["status"]
+            self.sync_metrics["last_recovery_summary"] = summary
+            if total_saved > 0:
+                self.sync_metrics["last_message_persisted_at"] = now_done
+                await self.emit_telemetry("messages_reconciled", summary)
+            return summary
 
     async def _transcode_to_mp3(self, source_path: Path, target_mp3: Path) -> bool:
         """Transcode OGG/Opus/OGA voice note to universal MP3 format using ffmpeg."""

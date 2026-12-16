@@ -1319,20 +1319,29 @@ class DatabaseManager:
                         safe_meta[str(mk)] = self._clean_str(mv) if not isinstance(mv, (int, float, bool, list, dict)) else mv
                 raw_meta_str = json.dumps(safe_meta)
 
-                rc = await self._db_execute(
-                    '''INSERT OR IGNORE INTO intercepted_messages
-                    (group_id, group_title, message_id, user_id, full_name, username, text, media_type,
-                     media_path, file_name, file_size, file_hash, date_sent, event_type, ingestion_timestamp,
-                     processing_status, processing_result, reply_to_msg_id, raw_metadata)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                    (c_gid, c_gtitle, c_mid, c_uid, c_fname,
-                     c_uname, c_text, c_mtype,
-                     c_mpath, c_filename, c_fsize, c_fhash,
-                     event_ts, c_event_type, now_dt, c_proc_status,
-                     c_proc_result, c_reply_to, raw_meta_str),
-                    commit=False,
-                )
-                inserted = (rc > 0)
+                inserted = False
+                for attempt in range(3):
+                    try:
+                        rc = await self._db_execute(
+                            '''INSERT OR IGNORE INTO intercepted_messages
+                            (group_id, group_title, message_id, user_id, full_name, username, text, media_type,
+                             media_path, file_name, file_size, file_hash, date_sent, event_type, ingestion_timestamp,
+                             processing_status, processing_result, reply_to_msg_id, raw_metadata)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                            (c_gid, c_gtitle, c_mid, c_uid, c_fname,
+                             c_uname, c_text, c_mtype,
+                             c_mpath, c_filename, c_fsize, c_fhash,
+                             event_ts, c_event_type, now_dt, c_proc_status,
+                             c_proc_result, c_reply_to, raw_meta_str),
+                            commit=False,
+                        )
+                        inserted = (rc > 0)
+                        break
+                    except sqlite3.OperationalError as op_err:
+                        if ("locked" in str(op_err).lower() or "busy" in str(op_err).lower()) and attempt < 2:
+                            await asyncio.sleep(0.05 * (2 ** attempt))
+                            continue
+                        raise
 
                 # Checkpoint & Coverage Gap Tracking
                 if c_gid:
@@ -1344,6 +1353,8 @@ class DatabaseManager:
                         last_id, tot, gaps_str = cp[0] or 0, cp[1] or 0, cp[2] or '[]'
                         try:
                             gaps = json.loads(gaps_str)
+                            if not isinstance(gaps, list):
+                                gaps = []
                         except Exception:
                             gaps = []
                         if c_mid > (last_id + 1) and last_id > 0:
@@ -1355,6 +1366,8 @@ class DatabaseManager:
                             }
                             if not any(g.get("start_id") == gap_entry["start_id"] and g.get("end_id") == gap_entry["end_id"] for g in gaps):
                                 gaps.append(gap_entry)
+                                if len(gaps) > 150:
+                                    gaps = gaps[-150:]
                         new_max = max(last_id, c_mid)
                         await self._db_execute(
                             '''UPDATE message_ingestion_checkpoints
@@ -1386,8 +1399,17 @@ class DatabaseManager:
                     (c_event_type, c_gid, c_gtitle, c_mid, audit_status, audit_detail, now_dt),
                     commit=True,
                 )
+                return inserted
             except Exception as e:
+                if self.backend == "sqlite" and self.conn is not None:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
+                self._last_db_error = str(e)
                 logger.error(f"save_intercepted_message error: {e}")
+                raise
 
     async def update_intercepted_message_media(self, group_id: Any, message_id: int,
                                                media_path: str = "", file_size: int = 0, file_hash: str = ""):
@@ -1541,31 +1563,130 @@ class DatabaseManager:
                 raise
         return inserted_count
 
-    async def resolve_coverage_gap(self, group_id: int, start_id: int, end_id: int):
-        """Mark a known coverage gap as resolved in checkpoints."""
+    async def resolve_coverage_gap(self, group_id: int, start_id: int, end_id: int,
+                                   status: str = "recovered", detail: str = ""):
+        """Mark a known coverage gap as resolved or update its recovery state in checkpoints."""
         async with self.lock:
             try:
+                c_gid = self._clean_int(group_id)
                 row = await self._db_fetchone(
                     '''SELECT known_coverage_gaps FROM message_ingestion_checkpoints WHERE group_id = ?''',
-                    (group_id,)
+                    (c_gid,)
                 )
                 if row and row[0]:
                     try:
                         gaps = json.loads(row[0])
+                        if not isinstance(gaps, list):
+                            gaps = []
                     except Exception:
                         gaps = []
+                    now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
                     new_gaps = []
                     for g in gaps:
                         if g.get("start_id") == start_id and g.get("end_id") == end_id:
-                            g["status"] = "recovered"
-                            g["recovered_at"] = datetime.now().isoformat()
+                            g["status"] = status
+                            if status == "recovered":
+                                g["recovered_at"] = now_iso
+                            if detail:
+                                g["detail"] = self._clean_str(detail)[:240]
                         new_gaps.append(g)
+                    if len(new_gaps) > 150:
+                        new_gaps = new_gaps[-150:]
                     await self._db_execute(
                         '''UPDATE message_ingestion_checkpoints SET known_coverage_gaps = ? WHERE group_id = ?''',
-                        (json.dumps(new_gaps), group_id)
+                        (json.dumps(new_gaps), c_gid)
                     )
             except Exception as e:
                 logger.debug(f"resolve_coverage_gap error: {e}")
+
+    async def record_coverage_gap(self, group_id: int, start_id: int, end_id: int,
+                                  status: str = "unrecovered", detail: str = ""):
+        """Persist a newly detected or inaccessible gap interval in checkpoints cleanly without duplicates."""
+        async with self.lock:
+            try:
+                c_gid = self._clean_int(group_id)
+                s_id = self._clean_int(start_id)
+                e_id = self._clean_int(end_id)
+                if not c_gid or e_id < s_id:
+                    return
+                now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+                row = await self._db_fetchone(
+                    '''SELECT known_coverage_gaps FROM message_ingestion_checkpoints WHERE group_id = ?''',
+                    (c_gid,)
+                )
+                entry = {
+                    "start_id": s_id,
+                    "end_id": e_id,
+                    "detected_at": now_dt.isoformat(),
+                    "status": self._clean_str(status, "unrecovered"),
+                }
+                if detail:
+                    entry["detail"] = self._clean_str(detail)[:240]
+                if row:
+                    try:
+                        gaps = json.loads(row[0] or "[]")
+                        if not isinstance(gaps, list):
+                            gaps = []
+                    except Exception:
+                        gaps = []
+                    updated = False
+                    for g in gaps:
+                        if g.get("start_id") == s_id and g.get("end_id") == e_id:
+                            g["status"] = entry["status"]
+                            if detail:
+                                g["detail"] = entry["detail"]
+                            updated = True
+                            break
+                    if not updated:
+                        gaps.append(entry)
+                    if len(gaps) > 150:
+                        gaps = gaps[-150:]
+                    await self._db_execute(
+                        '''UPDATE message_ingestion_checkpoints SET known_coverage_gaps = ? WHERE group_id = ?''',
+                        (json.dumps(gaps), c_gid)
+                    )
+                else:
+                    await self._db_execute(
+                        '''INSERT INTO message_ingestion_checkpoints
+                           (group_id, last_message_id, last_event_timestamp, last_ingestion_timestamp, total_ingested, known_coverage_gaps)
+                           VALUES (?, 0, ?, ?, 0, ?)
+                           ON CONFLICT(group_id) DO UPDATE SET known_coverage_gaps = excluded.known_coverage_gaps''',
+                        (c_gid, now_dt, now_dt, json.dumps([entry]))
+                    )
+            except Exception as e:
+                logger.debug(f"record_coverage_gap error: {e}")
+
+    async def get_ingestion_checkpoints(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Retrieve persisted per-group message checkpoints for startup/reconnect reconciliation."""
+        async with self.lock:
+            try:
+                rows = await self._db_fetchall(
+                    '''SELECT group_id, last_message_id, last_event_timestamp, last_ingestion_timestamp, total_ingested, known_coverage_gaps
+                       FROM message_ingestion_checkpoints
+                       ORDER BY COALESCE(last_ingestion_timestamp, last_event_timestamp) DESC
+                       LIMIT ?''',
+                    (max(1, min(int(limit or 50), 200)),)
+                )
+                result = []
+                for r in rows:
+                    try:
+                        gaps = json.loads(r[5] or "[]")
+                        if not isinstance(gaps, list):
+                            gaps = []
+                    except Exception:
+                        gaps = []
+                    result.append({
+                        "group_id": r[0],
+                        "last_message_id": r[1] or 0,
+                        "last_event_timestamp": str(r[2]) if r[2] else None,
+                        "last_ingestion_timestamp": str(r[3]) if r[3] else None,
+                        "total_ingested": r[4] or 0,
+                        "known_coverage_gaps": gaps,
+                    })
+                return result
+            except Exception as e:
+                logger.debug(f"get_ingestion_checkpoints error: {e}")
+                return []
 
     async def log_ingestion_audit(self, event_type: str, group_id: int, group_title: str,
                                   message_id: int, status: str, detail: str = ""):
@@ -1962,21 +2083,25 @@ class DatabaseManager:
         existing = await self.mark_message_edited(group_id, message_id, new_text)
         if existing:
             return existing
-        await self.save_intercepted_message(
-            group_id=group_id or 0,
-            group_title=group_title or "",
-            message_id=message_id,
-            user_id=user_id or 0,
-            full_name=full_name or "Anonymous",
-            username=username or "",
-            text="",
-            media_type="text",
-            date_sent=date_sent,
-            event_type="edit",
-            processing_status="edited",
-            processing_result="ok",
-        )
-        return await self.mark_message_edited(group_id, message_id, new_text)
+        try:
+            await self.save_intercepted_message(
+                group_id=group_id or 0,
+                group_title=group_title or "",
+                message_id=message_id,
+                user_id=user_id or 0,
+                full_name=full_name or "Anonymous",
+                username=username or "",
+                text="",
+                media_type="text",
+                date_sent=date_sent,
+                event_type="edit",
+                processing_status="edited",
+                processing_result="ok",
+            )
+            return await self.mark_message_edited(group_id, message_id, new_text)
+        except Exception as e:
+            logger.debug(f"upsert_edited_message error: {e}")
+            return None
 
     async def get_ghost_messages(self, group_id: Optional[int] = None, filter_mode: str = 'all', limit: int = 50) -> List[Dict[str, Any]]:
         """Retrieve deleted and edited messages from the Ghost Vault."""

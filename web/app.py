@@ -34,7 +34,12 @@ from telethon.errors import (
 
 from core.config import Config
 from core.db import DatabaseManager
-from core.engine import SuperBanEngine, OperationState
+from core.engine import (
+    SuperBanEngine,
+    OperationState,
+    TelegramConnectionState,
+    TELETHON_CLIENT_KWARGS,
+)
 from core.forensics import ForensicInspector
 from core.intel import IntelSynthesizer
 
@@ -1338,12 +1343,19 @@ def create_app(engine: SuperBanEngine):
 
                 elif "different ip" in err_str or "auth_key" in err_str or "session" in err_str or "security" in err_str or "unregistered" in err_str:
                     logger.warning(f"Resetting invalid session due to: {e}")
-                    try:
-                        await engine.client.disconnect()
-                    except Exception:
-                        pass
-                    engine.set_client(TelegramClient(StringSession(), api_id, api_hash))
-                    await engine.client.connect()
+                    fresh_client = TelegramClient(StringSession(), api_id, api_hash, **TELETHON_CLIENT_KWARGS)
+                    if hasattr(engine, "switch_client"):
+                        await engine.switch_client(fresh_client, disconnect_previous=True)
+                    else:
+                        try:
+                            await engine.client.disconnect()
+                        except Exception:
+                            pass
+                        engine.set_client(fresh_client)
+                    if hasattr(engine, "ensure_connected"):
+                        await engine.ensure_connected()
+                    else:
+                        await engine.client.connect()
                     res = await engine.client.send_code_request(phone)
                     auth_state["phone"] = phone
                     auth_state["phone_code_hash"] = res.phone_code_hash
@@ -1381,7 +1393,10 @@ def create_app(engine: SuperBanEngine):
 
         try:
             if not engine.client.is_connected():
-                await engine.client.connect()
+                if hasattr(engine, "ensure_connected"):
+                    await engine.ensure_connected()
+                else:
+                    await engine.client.connect()
 
             if req.password:
                 await engine.client.sign_in(password=req.password)
@@ -1420,12 +1435,21 @@ def create_app(engine: SuperBanEngine):
             me = await engine.client.get_me()
             if me:
                 engine._me_id = me.id
-                if hasattr(engine, "sync_metrics"):
-                    engine.sync_metrics["telegram_connected"] = True
-                    engine.sync_metrics["telegram_authorized"] = True
-                    engine.sync_metrics["telegram_error"] = None
+            engine._permanent_auth_error = False
+            engine._mtproto_reconnect_failures = 0
+            if hasattr(engine, "sync_metrics"):
+                now_ts = time.time()
+                engine.sync_metrics["telegram_connected"] = True
+                engine.sync_metrics["telegram_authorized"] = True
+                engine.sync_metrics["telegram_error"] = None
+                engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
+                engine.sync_metrics["last_successful_connection_at"] = now_ts
+                engine.sync_metrics["last_heartbeat_at"] = now_ts
+                engine.sync_metrics["consecutive_failures"] = 0
             if hasattr(engine, 'sentinel') and engine.sentinel:
                 engine.sentinel.attach_client(engine.client)
+            if hasattr(engine, "_schedule_reconciliation"):
+                engine._schedule_reconciliation("verify_code")
             return {
                 "status": "authorized",
                 "session_saved": bool(saved_str),
@@ -1463,33 +1487,61 @@ def create_app(engine: SuperBanEngine):
         api_hash = (req.api_hash.strip() if req.api_hash else None) or creds.get("api_hash") or api_creds["api_hash"]
 
         try:
-            test_client = TelegramClient(StringSession(session_str), api_id, api_hash)
-            await test_client.connect()
-            if not await test_client.is_user_authorized():
-                await test_client.disconnect()
-                raise HTTPException(status_code=400, detail="The provided session string is invalid or expired.")
+            parsed_session = StringSession(session_str)
+            # Disconnect existing client first under lock so we never connect two concurrent MTProto sessions with the same auth_key
+            conn_lock = engine._get_connection_lock() if hasattr(engine, "_get_connection_lock") else None
+            if conn_lock is not None:
+                async with conn_lock:
+                    prev_client = getattr(engine, "client", None)
+                    if prev_client is not None:
+                        if hasattr(engine, "sentinel") and engine.sentinel and hasattr(engine.sentinel, "detach_client"):
+                            engine.sentinel.detach_client(prev_client)
+                        try:
+                            if hasattr(prev_client, "is_connected") and prev_client.is_connected():
+                                await asyncio.wait_for(prev_client.disconnect(), timeout=4.0)
+                        except Exception:
+                            pass
+                    new_client = TelegramClient(parsed_session, api_id, api_hash, **TELETHON_CLIENT_KWARGS)
+                    await asyncio.wait_for(new_client.connect(), timeout=15.0)
+                    if not await asyncio.wait_for(new_client.is_user_authorized(), timeout=10.0):
+                        await new_client.disconnect()
+                        raise HTTPException(status_code=400, detail="The provided session string is invalid or expired.")
+                    me = await asyncio.wait_for(new_client.get_me(), timeout=10.0)
+                    Config.save_string_session(session_str)
+                    if me and getattr(me, 'phone', None):
+                        Config.save_phone(me.phone)
+                    engine.set_client(new_client)
+            else:
+                new_client = TelegramClient(parsed_session, api_id, api_hash, **TELETHON_CLIENT_KWARGS)
+                await asyncio.wait_for(new_client.connect(), timeout=15.0)
+                if not await asyncio.wait_for(new_client.is_user_authorized(), timeout=10.0):
+                    await new_client.disconnect()
+                    raise HTTPException(status_code=400, detail="The provided session string is invalid or expired.")
+                me = await asyncio.wait_for(new_client.get_me(), timeout=10.0)
+                Config.save_string_session(session_str)
+                if me and getattr(me, 'phone', None):
+                    Config.save_phone(me.phone)
+                try:
+                    await engine.client.disconnect()
+                except Exception:
+                    pass
+                engine.set_client(new_client)
 
-            me = await test_client.get_me()
-            await test_client.disconnect()
-
-            Config.save_string_session(session_str)
-            if me and getattr(me, 'phone', None):
-                Config.save_phone(me.phone)
-
-            try:
-                await engine.client.disconnect()
-            except Exception:
-                pass
-            engine.set_client(TelegramClient(StringSession(session_str), api_id, api_hash))
-            await engine.client.connect()
             if me:
                 engine._me_id = me.id
-                if hasattr(engine, "sync_metrics"):
-                    engine.sync_metrics["telegram_connected"] = True
-                    engine.sync_metrics["telegram_authorized"] = True
-                    engine.sync_metrics["telegram_error"] = None
+            if hasattr(engine, "sync_metrics"):
+                now_ts = time.time()
+                engine.sync_metrics["telegram_connected"] = True
+                engine.sync_metrics["telegram_authorized"] = True
+                engine.sync_metrics["telegram_error"] = None
+                engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
+                engine.sync_metrics["last_successful_connection_at"] = now_ts
+                engine.sync_metrics["last_heartbeat_at"] = now_ts
+                engine.sync_metrics["consecutive_failures"] = 0
             if hasattr(engine, 'sentinel') and engine.sentinel:
                 engine.sentinel.attach_client(engine.client)
+            if hasattr(engine, "_schedule_reconciliation"):
+                engine._schedule_reconciliation("session_import")
             await engine.get_dialogs(force=True)
 
             return {
@@ -1525,7 +1577,10 @@ def create_app(engine: SuperBanEngine):
 
         try:
             if not engine.client.is_connected():
-                await engine.client.connect()
+                if hasattr(engine, "ensure_connected"):
+                    await engine.ensure_connected()
+                else:
+                    await engine.client.connect()
 
             qr = await engine.client.qr_login()
             qr_auth_state["status"] = "pending"
@@ -1546,12 +1601,20 @@ def create_app(engine: SuperBanEngine):
                 me = await engine.client.get_me()
                 if me:
                     engine._me_id = me.id
+                engine._permanent_auth_error = False
+                engine._mtproto_reconnect_failures = 0
                 if hasattr(engine, "sync_metrics"):
+                    now_ts = time.time()
                     engine.sync_metrics["telegram_connected"] = True
                     engine.sync_metrics["telegram_authorized"] = True
                     engine.sync_metrics["telegram_error"] = None
+                    engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
+                    engine.sync_metrics["last_successful_connection_at"] = now_ts
+                    engine.sync_metrics["last_heartbeat_at"] = now_ts
                 if hasattr(engine, "sentinel") and engine.sentinel:
                     engine.sentinel.attach_client(engine.client)
+                if hasattr(engine, "_schedule_reconciliation"):
+                    engine._schedule_reconciliation("qr_login")
                 await engine.get_dialogs(force=True)
                 qr_auth_state["status"] = "authorized"
                 qr_auth_state["user"] = {
@@ -1603,12 +1666,20 @@ def create_app(engine: SuperBanEngine):
             me = await engine.client.get_me()
             if me:
                 engine._me_id = me.id
+            engine._permanent_auth_error = False
+            engine._mtproto_reconnect_failures = 0
             if hasattr(engine, "sync_metrics"):
+                now_ts = time.time()
                 engine.sync_metrics["telegram_connected"] = True
                 engine.sync_metrics["telegram_authorized"] = True
                 engine.sync_metrics["telegram_error"] = None
+                engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
+                engine.sync_metrics["last_successful_connection_at"] = now_ts
+                engine.sync_metrics["last_heartbeat_at"] = now_ts
             if hasattr(engine, "sentinel") and engine.sentinel:
                 engine.sentinel.attach_client(engine.client)
+            if hasattr(engine, "_schedule_reconciliation"):
+                engine._schedule_reconciliation("qr_password")
             await engine.get_dialogs(force=True)
             qr_auth_state["status"] = "authorized"
             qr_auth_state["user"] = {
@@ -2539,10 +2610,8 @@ def create_app(engine: SuperBanEngine):
 
     @app.get("/api/messages/ingestion/health")
     async def get_ingestion_health(group_id: Optional[int] = None):
-        """Audit message ingestion health, backlog, coverage status, and gaps."""
-        if engine.db and hasattr(engine.db, "get_ingestion_health"):
-            return await engine.db.get_ingestion_health(group_id=group_id)
-        return {
+        """Audit message ingestion health, connection state machine, backlog, coverage status, and gaps."""
+        base = {
             "status": "HEALTHY",
             "total_ingested_messages": 0,
             "total_edits_captured": 0,
@@ -2554,6 +2623,39 @@ def create_app(engine: SuperBanEngine):
             "known_coverage_gaps": [],
             "checkpoints": []
         }
+        if engine.db and hasattr(engine.db, "get_ingestion_health"):
+            try:
+                base = await engine.db.get_ingestion_health(group_id=group_id)
+            except Exception as db_err:
+                base["status"] = "DEGRADED"
+                base["database_error"] = str(db_err)
+
+        metrics = getattr(engine, "sync_metrics", {}) if hasattr(engine, "sync_metrics") else {}
+        sentinel_obj = getattr(engine, "sentinel", None)
+        retry_q = getattr(sentinel_obj, "_ingestion_retry_queue", None) if sentinel_obj else None
+        retry_depth = retry_q.qsize() if (retry_q and hasattr(retry_q, "qsize")) else 0
+        base["backlog_size"] = retry_depth
+        base["connection_health"] = {
+            "connection_state": metrics.get("connection_state", TelegramConnectionState.CONNECTING),
+            "telegram_connected": bool(engine.client and hasattr(engine.client, "is_connected") and engine.client.is_connected()),
+            "telegram_authorized": bool(metrics.get("telegram_authorized", False)),
+            "last_successful_connection_at": metrics.get("last_successful_connection_at"),
+            "last_telegram_update_at": metrics.get("last_telegram_update_at"),
+            "last_message_persisted_at": metrics.get("last_message_persisted_at"),
+            "last_heartbeat_at": metrics.get("last_heartbeat_at"),
+            "last_reconciliation_at": metrics.get("last_reconciliation_at"),
+            "reconnect_attempts": int(metrics.get("reconnect_attempts", 0)),
+            "consecutive_failures": int(metrics.get("consecutive_failures", 0)),
+            "current_retry_delay": float(metrics.get("current_retry_delay", 0.0)),
+            "flood_wait_until": metrics.get("flood_wait_until"),
+            "last_disconnection_reason": metrics.get("last_disconnection_reason") or metrics.get("telegram_error"),
+            "recovery_status": metrics.get("recovery_status", "idle"),
+            "last_recovery_summary": metrics.get("last_recovery_summary"),
+            "handler_healthy": bool(metrics.get("handler_healthy", False)),
+            "websocket_clients": len(connected_clients),
+            "retry_queue_depth": retry_depth,
+        }
+        return base
 
     @app.get("/api/messages/ingestion/audit")
     async def get_ingestion_audit_logs(limit: int = 50):
@@ -2574,6 +2676,13 @@ def create_app(engine: SuperBanEngine):
             res = await engine.recover_coverage_gap(req.group_id, req.start_id, req.end_id)
             return res
         return {"status": "error", "detail": "Engine does not support recovery"}
+
+    @app.post("/api/messages/ingestion/reconcile")
+    async def trigger_gap_reconciliation(max_groups: int = 12, page_limit: int = 200):
+        """Manually trigger post-disconnect checkpoint gap reconciliation across monitored groups."""
+        if hasattr(engine, "reconcile_recent_group_gaps"):
+            return await engine.reconcile_recent_group_gaps(max_groups=max_groups, page_limit=page_limit)
+        return {"status": "error", "detail": "Engine does not support gap reconciliation"}
 
     @app.get("/api/messages/history")
     async def get_message_history(group_id: Optional[int] = None, limit: int = 50, offset: int = 0):
@@ -4273,13 +4382,29 @@ def create_app(engine: SuperBanEngine):
                 pass
 
         tg_err = metrics.get("telegram_error")
+        conn_state = metrics.get("connection_state")
         if not is_conn:
-            sync_status = "AUTH_REQUIRED" if tg_err and any(k in str(tg_err) for k in ("AuthKey", "not authorized", "SessionRevoked")) else "DISCONNECTED"
+            if conn_state in (
+                TelegramConnectionState.WAITING_FOR_FLOODWAIT,
+                TelegramConnectionState.RECONNECTING,
+                TelegramConnectionState.FAILED,
+                TelegramConnectionState.AUTHENTICATION_REQUIRED,
+                TelegramConnectionState.DEGRADED,
+            ):
+                pass
+            elif tg_err and any(k in str(tg_err) for k in ("AuthKey", "not authorized", "SessionRevoked")):
+                conn_state = TelegramConnectionState.AUTHENTICATION_REQUIRED
+            else:
+                conn_state = TelegramConnectionState.RECONNECTING if getattr(engine, "_mtproto_reconnect_failures", 0) > 0 else TelegramConnectionState.CONNECTING
+            sync_status = "AUTH_REQUIRED" if (conn_state == TelegramConnectionState.AUTHENTICATION_REQUIRED or (tg_err and any(k in str(tg_err) for k in ("AuthKey", "not authorized", "SessionRevoked")))) else ("FLOODWAIT" if conn_state == TelegramConnectionState.WAITING_FOR_FLOODWAIT else ("RECONNECTING" if conn_state == TelegramConnectionState.RECONNECTING else "DISCONNECTED"))
         elif not is_auth:
+            conn_state = TelegramConnectionState.AUTHENTICATION_REQUIRED
             sync_status = "AUTH_REQUIRED"
         elif tg_err:
+            conn_state = TelegramConnectionState.DEGRADED
             sync_status = "DEGRADED"
         else:
+            conn_state = TelegramConnectionState.CONNECTED
             sync_status = "LIVE"
 
         # Detailed observability metrics (Server, DB, Telegram, Real-Time, Background Jobs)
@@ -4317,6 +4442,9 @@ def create_app(engine: SuperBanEngine):
             "telegram_connected": is_conn,
             "telegram_authorized": is_auth,
             "telegram_error": tg_err,
+            "connection_state": conn_state,
+            "database_healthy": bool(db_health.get("healthy", False)),
+            "ws_broadcast_healthy": len(connected_clients) > 0,
             "backend_healthy": bool(db_health.get("healthy", True)) and not app_metrics.get("shutting_down"),
             "active_jobs_count": total_active_jobs,
             "active_scans": active_scans,
@@ -4325,12 +4453,22 @@ def create_app(engine: SuperBanEngine):
             "last_sync": last_sync,
             "sync_status": sync_status,
             "websocket_clients": len(connected_clients),
+            "last_successful_connection_at": metrics.get("last_successful_connection_at"),
+            "last_heartbeat_at": metrics.get("last_heartbeat_at"),
             "last_telegram_update_at": metrics.get("last_telegram_update_at"),
             "last_message_persisted_at": metrics.get("last_message_persisted_at"),
             "last_ws_broadcast_at": metrics.get("last_ws_broadcast_at"),
             "last_catch_up_at": metrics.get("last_catch_up_at"),
+            "last_reconciliation_at": metrics.get("last_reconciliation_at"),
             "last_sync_latency_ms": metrics.get("last_sync_latency_ms"),
             "reconnect_attempts": metrics.get("reconnect_attempts", 0),
+            "consecutive_failures": metrics.get("consecutive_failures", 0),
+            "current_retry_delay": metrics.get("current_retry_delay", 0.0),
+            "flood_wait_until": metrics.get("flood_wait_until"),
+            "last_disconnection_reason": metrics.get("last_disconnection_reason"),
+            "recovery_status": metrics.get("recovery_status", "idle"),
+            "last_recovery_summary": metrics.get("last_recovery_summary"),
+            "handler_healthy": bool(metrics.get("handler_healthy", False)),
             "server": {
                 "uptime_sec": round(time.time() - app_metrics["started_at"], 1),
                 "rss_memory_mb": rss_mb,
@@ -4351,6 +4489,8 @@ def create_app(engine: SuperBanEngine):
                 "retry_queue_depth": retry_depth,
                 "failed_operations": int(metrics.get("failed_operations", 0)),
                 "sentinel_background_errors": int(sentinel_stats.get("background_errors", 0)),
+                "dropped_overflow": int(sentinel_stats.get("dropped_overflow", 0)),
+                "permanent_db_failures": int(sentinel_stats.get("permanent_db_failures", 0)),
             },
             "background_jobs": {
                 "active_total": total_active_jobs,

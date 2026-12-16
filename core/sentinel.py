@@ -54,7 +54,9 @@ class SentinelShield:
             "spam_messages_nuked": 0,
             "raids_deflected": 0,
             "active_shields": 0,
-            "background_errors": 0
+            "background_errors": 0,
+            "dropped_overflow": 0,
+            "permanent_db_failures": 0,
         }
         
         # Sub-Millisecond In-Memory Caches for Zero-Latency Event Dispatch (bounded for 512MB containers)
@@ -66,13 +68,18 @@ class SentinelShield:
 
         # Durable Ingestion Queue & Background Retry Task
         self._ingestion_retry_queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
+        self._retry_queued_keys: Set[Tuple[int, int]] = set()
+        self._retry_max_attempts: int = 10
         self._retry_worker_task = None
         self._ensure_retry_worker()
 
         self.event_callbacks: List[Callable[[Dict[str, Any]], Any]] = []
         self._handlers_registered = False
         self._active_handlers: List[Any] = []
+        self._bound_client_ids: Set[int] = set()
         self._init_handlers()
+        if self.client and self._handlers_registered:
+            self._bound_client_ids.add(id(self.client))
 
     @staticmethod
     def _trim_cache(cache_dict: Dict[Any, Any], max_size: int, trim_count: int = 250):
@@ -106,6 +113,7 @@ class SentinelShield:
 
     async def shutdown(self, timeout: float = 3.0):
         """Gracefully detach handlers, drain retry queue briefly, and cancel background tasks."""
+        self.detach_client(self.client)
         if self._retry_worker_task and not self._retry_worker_task.done():
             try:
                 if not self._ingestion_retry_queue.empty():
@@ -137,14 +145,38 @@ class SentinelShield:
         except RuntimeError:
             pass
 
+    def _enqueue_retry_message(self, payload: Dict[str, Any], force: bool = False) -> bool:
+        """Safely enqueue a message for bounded persistent retry with deduplication & backpressure accounting."""
+        self._ensure_retry_worker()
+        key = (int(payload.get("group_id") or 0), int(payload.get("message_id") or 0))
+        if not force and key != (0, 0) and key in self._retry_queued_keys:
+            return True
+        try:
+            self._ingestion_retry_queue.put_nowait(payload)
+            if key != (0, 0):
+                self._retry_queued_keys.add(key)
+            return True
+        except asyncio.QueueFull:
+            self.stats["dropped_overflow"] = int(self.stats.get("dropped_overflow", 0)) + 1
+            if self.engine and hasattr(self.engine, "sync_metrics"):
+                self.engine.sync_metrics["failed_operations"] = int(self.engine.sync_metrics.get("failed_operations", 0)) + 1
+            logger.error(f"Ingestion retry queue full (maxsize={self._ingestion_retry_queue.maxsize}); failed to enqueue msg #{payload.get('message_id')}")
+            return False
+
     async def _ingestion_retry_worker(self):
         while True:
+            item = None
+            key = (0, 0)
+            requeued = False
             try:
                 item = await self._ingestion_retry_queue.get()
-                retry_count = item.get("_retry_count", 0)
-                await asyncio.sleep(min(0.2 * (2 ** retry_count), 5.0))
+                key = (int(item.get("group_id") or 0), int(item.get("message_id") or 0))
+                retry_count = int(item.get("_retry_count", 0))
+                await asyncio.sleep(min(0.25 * (2 ** min(retry_count, 6)), 16.0))
                 try:
                     if self.db:
+                        if hasattr(self.db, "_ensure_ready"):
+                            await self.db._ensure_ready()
                         await self.db.save_intercepted_message(
                             group_id=item["group_id"],
                             group_title=item["group_title"],
@@ -172,17 +204,30 @@ class SentinelShield:
                             item["message_id"], "recovered", f"Ingested on retry attempt #{retry_count + 1}"
                         )
                 except Exception as e:
-                    if retry_count < 3:
+                    if self.engine and hasattr(self.engine, "sync_metrics"):
+                        self.engine.sync_metrics["failed_operations"] = int(self.engine.sync_metrics.get("failed_operations", 0)) + 1
+                    if retry_count + 1 < getattr(self, "_retry_max_attempts", 10):
                         item["_retry_count"] = retry_count + 1
-                        self._ingestion_retry_queue.put_nowait(item)
+                        try:
+                            self._ingestion_retry_queue.put_nowait(item)
+                            requeued = True
+                        except asyncio.QueueFull:
+                            self.stats["dropped_overflow"] = int(self.stats.get("dropped_overflow", 0)) + 1
+                            logger.error(f"Retry requeue overflow for msg #{item.get('message_id')}: {e}")
                     else:
-                        logger.error(f"Permanent ingestion failure for msg #{item['message_id']} after 3 retries: {e}")
+                        self.stats["permanent_db_failures"] = int(self.stats.get("permanent_db_failures", 0)) + 1
+                        logger.error(f"Permanent ingestion failure for msg #{item['message_id']} after {retry_count + 1} attempts: {e}")
                         if self.db:
-                            await self.db.log_ingestion_audit(
-                                item.get("event_type", "message"), item["group_id"], item["group_title"],
-                                item["message_id"], "failed", f"Failed after 3 retries: {e}"
-                            )
+                            try:
+                                await self.db.log_ingestion_audit(
+                                    item.get("event_type", "message"), item["group_id"], item["group_title"],
+                                    item["message_id"], "failed", f"Failed after {retry_count + 1} retries: {e}"
+                                )
+                            except Exception:
+                                pass
                 finally:
+                    if not requeued and key != (0, 0):
+                        self._retry_queued_keys.discard(key)
                     self._ingestion_retry_queue.task_done()
             except asyncio.CancelledError:
                 break
@@ -193,31 +238,61 @@ class SentinelShield:
     def register_callback(self, cb: Callable[[Dict[str, Any]], Any]):
         self.event_callbacks.append(cb)
 
+    def detach_client(self, client: Optional[TelegramClient] = None):
+        """Remove registered SentinelShield event handlers cleanly from client."""
+        target = client or self.client
+        if not target:
+            self._handlers_registered = False
+            self._active_handlers = []
+            return
+        try:
+            for handler in getattr(self, "_active_handlers", []):
+                if isinstance(handler, tuple) and len(handler) == 2:
+                    try:
+                        target.remove_event_handler(handler[0], handler[1])
+                    except TypeError:
+                        target.remove_event_handler(handler[0])
+                else:
+                    target.remove_event_handler(handler)
+        except Exception:
+            pass
+        if target is self.client:
+            self._active_handlers = []
+            self._handlers_registered = False
+        if hasattr(self, "_bound_client_ids"):
+            self._bound_client_ids.discard(id(target))
+
     def attach_client(self, client: TelegramClient):
-        """Dynamically rebind SentinelShield event handlers to an active Telegram client."""
+        """Dynamically rebind SentinelShield event handlers idempotently to an active Telegram client."""
         self._ensure_retry_worker()
         if not client:
             return
         if self.client is client and self._handlers_registered:
-            return
+            # Verify handlers were not unexpectedly stripped from client (if Telethon inspectable)
+            list_fn = getattr(client, "list_event_handlers", None)
+            if callable(list_fn):
+                try:
+                    existing = list_fn()
+                    if isinstance(existing, (list, tuple)) and len(existing) == 0 and self._active_handlers:
+                        logger.warning("⚠️ SentinelShield handlers were cleared on active client; rebinding.")
+                    else:
+                        return
+                except Exception:
+                    return
+            else:
+                return
 
         if self.client and self._handlers_registered:
-            try:
-                for handler in getattr(self, '_active_handlers', []):
-                    if isinstance(handler, tuple) and len(handler) == 2:
-                        try:
-                            self.client.remove_event_handler(handler[0], handler[1])
-                        except TypeError:
-                            self.client.remove_event_handler(handler[0])
-                    else:
-                        self.client.remove_event_handler(handler)
-            except Exception:
-                pass
+            self.detach_client(self.client)
 
         self._active_handlers = []
         self.client = client
         self._handlers_registered = False
         self._init_handlers()
+        if self._handlers_registered:
+            if not hasattr(self, "_bound_client_ids"):
+                self._bound_client_ids = set()
+            self._bound_client_ids.add(id(client))
         logger.info("🛡️ SentinelShield event handlers successfully bound to active Telegram client.")
 
     async def emit_sentinel_event(self, event_type: str, data: Dict[str, Any]):
@@ -1027,32 +1102,28 @@ class SentinelShield:
                             raw_metadata=raw_meta,
                             origin=msg_origin,
                         ),
-                        timeout=0.25,
+                        timeout=1.5,
                     )
                     persisted_before_emit = True
                     if self.engine and hasattr(self.engine, "sync_metrics"):
                         self.engine.sync_metrics["last_message_persisted_at"] = time.time()
                 except Exception as pre_err:
                     logger.warning(f"Fast pre-broadcast DB save deferred for #{msg_id} ({type(pre_err).__name__}); queueing durable retry")
-                    if hasattr(self, '_ingestion_retry_queue'):
-                        try:
-                            self._ingestion_retry_queue.put_nowait({
-                                "group_id": group_id,
-                                "group_title": group_title,
-                                "message_id": msg_id,
-                                "user_id": sender_id or 0,
-                                "full_name": full_name,
-                                "username": username,
-                                "text": display_text,
-                                "media_type": resolved_media_type,
-                                "file_name": file_name,
-                                "date_sent": getattr(event, 'date', None),
-                                "event_type": resolved_event_type,
-                                "reply_to_msg_id": reply_to_id,
-                                "origin": msg_origin,
-                            })
-                        except Exception:
-                            pass
+                    self._enqueue_retry_message({
+                        "group_id": group_id,
+                        "group_title": group_title,
+                        "message_id": msg_id,
+                        "user_id": sender_id or 0,
+                        "full_name": full_name,
+                        "username": username,
+                        "text": display_text,
+                        "media_type": resolved_media_type,
+                        "file_name": file_name,
+                        "date_sent": getattr(event, 'date', None),
+                        "event_type": resolved_event_type,
+                        "reply_to_msg_id": reply_to_id,
+                        "origin": msg_origin,
+                    })
 
             # ⚡ PERSISTED LIVE BROADCAST: Emit message to wiretap stream!
             await self.emit_sentinel_event("live_chat_message", {
@@ -1187,7 +1258,7 @@ class SentinelShield:
                                 # Background transcode voice note / audio to browser-compatible MP3
                                 if (minfo.get("media_type") in ("voice", "audio") or clean_ext in ('.ogg', '.oga', '.opus')) and self.engine and hasattr(self.engine, '_transcode_to_mp3'):
                                     target_mp3 = vdir / f"preview_{bare_gid}_{ev.id}.mp3"
-                                    asyncio.create_task(self.engine._transcode_to_mp3(Path(dl), target_mp3))
+                                    self._spawn_guarded_task(self.engine._transcode_to_mp3(Path(dl), target_mp3))
                             elif Path(tmp_tf).exists():
                                 tmp_tf.unlink(missing_ok=True)
                     except Exception as me:
@@ -1211,7 +1282,7 @@ class SentinelShield:
                         })
                     except Exception:
                         pass
-                if self.db and not already_persisted:
+                if self.db and not already_persisted and (m_path or (int(gid or 0), int(ev.id or 0)) not in getattr(self, "_retry_queued_keys", set())):
                     try:
                         await self.db.save_intercepted_message(
                             group_id=gid,
@@ -1239,39 +1310,37 @@ class SentinelShield:
                             },
                             origin=msg_origin,
                         )
+                        if m_path and hasattr(self.db, "update_intercepted_message_media"):
+                            await self.db.update_intercepted_message_media(gid, ev.id, m_path, f_size, f_hash)
                     except Exception as ie:
                         logger.warning(f"Error saving message #{ev.id} to db, pushing to retry queue: {ie}")
-                        if hasattr(self, '_ingestion_retry_queue'):
-                            try:
-                                self._ingestion_retry_queue.put_nowait({
-                                    "group_id": gid,
-                                    "group_title": gtitle,
-                                    "message_id": ev.id,
-                                    "user_id": snd_id,
-                                    "full_name": full_name,
-                                    "username": username,
-                                    "text": dtext,
-                                    "media_type": minfo.get("media_type") or ("media" if ev.media else "text"),
-                                    "media_path": m_path,
-                                    "file_name": fname or file_name,
-                                    "file_size": f_size,
-                                    "file_hash": f_hash,
-                                    "date_sent": getattr(ev, 'date', None),
-                                    "event_type": "threat" if is_threat else ("service" if getattr(ev, 'action', None) else "message"),
-                                    "reply_to_msg_id": reply_to_id,
-                                    "origin": msg_origin,
-                                })
-                            except Exception:
-                                pass
+                        self._enqueue_retry_message({
+                            "group_id": gid,
+                            "group_title": gtitle,
+                            "message_id": ev.id,
+                            "user_id": snd_id,
+                            "full_name": full_name,
+                            "username": username,
+                            "text": dtext,
+                            "media_type": minfo.get("media_type") or ("media" if ev.media else "text"),
+                            "media_path": m_path,
+                            "file_name": fname or file_name,
+                            "file_size": f_size,
+                            "file_hash": f_hash,
+                            "date_sent": getattr(ev, 'date', None),
+                            "event_type": "threat" if is_threat else ("service" if getattr(ev, 'action', None) else "message"),
+                            "reply_to_msg_id": reply_to_id,
+                            "origin": msg_origin,
+                        })
 
             if event.media or not persisted_before_emit:
                 raw_gid_val = str(abs(int(group_id))) if group_id else ""
                 bare_gid_val = raw_gid_val.replace("100", "", 1) if raw_gid_val.startswith("100") and len(raw_gid_val) > 5 else raw_gid_val
                 task_k = f"{bare_gid_val}_{msg_id}"
-                bg_media_task = asyncio.create_task(
+                bg_media_task = self._spawn_guarded_task(
                     _bg_save_media_vault(event, group_id, group_title, sender_id or 0, file_name, display_text, media_info, persisted_before_emit)
                 )
-                if self.engine and event.media:
+                if bg_media_task and self.engine and event.media:
                     if not hasattr(self.engine, '_media_download_tasks'):
                         self.engine._media_download_tasks = {}
                     self.engine._media_download_tasks[task_k] = bg_media_task
@@ -1279,16 +1348,16 @@ class SentinelShield:
             # Background OSINT & Intelligence tracking tasks (STRICT OPSEC: Skip userbot)
             extracted_entities = self._extract_entities(text, group_id, group_title, msg_id, sender_id or 0, full_name)
             if self.db and not is_self:
-                asyncio.create_task(self.db.update_user_cross_profile(
+                self._spawn_guarded_task(self.db.update_user_cross_profile(
                     sender_id or 0, full_name, username, group_id, group_title,
                     is_premium, is_verified
                 ))
-                asyncio.create_task(self._check_surveillance(
+                self._spawn_guarded_task(self._check_surveillance(
                     group_id, group_title, sender_id or 0, full_name, username, text, msg_id=msg_id
                 ))
                 if extracted_entities:
-                    asyncio.create_task(self.db.save_extracted_entities(extracted_entities))
-                    asyncio.create_task(self.emit_sentinel_event("entity_discovered", {
+                    self._spawn_guarded_task(self.db.save_extracted_entities(extracted_entities))
+                    self._spawn_guarded_task(self.emit_sentinel_event("entity_discovered", {
                         "group_id": group_id,
                         "group_title": group_title,
                         "sender_id": sender_id or 0,
@@ -1296,8 +1365,8 @@ class SentinelShield:
                         "entities": extracted_entities,
                         "timestamp": time.strftime("%H:%M:%S", time.localtime())
                     }))
-                asyncio.create_task(self._track_interaction(event, group_id, sender_id or 0, full_name, text))
-                asyncio.create_task(self._check_siphon(
+                self._spawn_guarded_task(self._track_interaction(event, group_id, sender_id or 0, full_name, text))
+                self._spawn_guarded_task(self._check_siphon(
                     group_id, group_title, sender_id or 0, full_name, username, text, msg_id, extracted_entities
                 ))
 
