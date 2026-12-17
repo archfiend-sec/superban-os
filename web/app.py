@@ -210,12 +210,13 @@ def create_app(engine: SuperBanEngine):
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         db_obj = getattr(engine, "db", None)
-        if db_obj and hasattr(db_obj, "ainit"):
+        if db_obj and hasattr(db_obj, "ainit") and not getattr(db_obj, "_startup_recovered", False):
             try:
                 await db_obj.ainit()
             except Exception as db_init_err:
                 logger.warning(f"Database async startup init note: {db_init_err}")
-        if hasattr(engine, "recon_scheduler") and engine.recon_scheduler:
+        proc_role = str(getattr(engine, "process_role", "all") or "all").lower()
+        if proc_role in ("all", "worker") and hasattr(engine, "recon_scheduler") and engine.recon_scheduler:
             try:
                 engine.recon_scheduler.start()
             except Exception as sched_err:
@@ -4684,8 +4685,11 @@ def create_app(engine: SuperBanEngine):
                 db_health = {"healthy": False, "error": str(db_e)}
 
         try:
-            raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            rss_mb = round(raw_rss / (1024 * 1024) if os.uname().sysname == "Darwin" else raw_rss / 1024, 2)
+            if hasattr(engine, "get_process_rss_mb"):
+                rss_mb = engine.get_process_rss_mb()
+            else:
+                raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                rss_mb = round(raw_rss / (1024 * 1024) if os.uname().sysname == "Darwin" else raw_rss / 1024, 2)
         except Exception:
             rss_mb = None
 
@@ -4750,14 +4754,24 @@ def create_app(engine: SuperBanEngine):
             "last_recovery_summary": metrics.get("last_recovery_summary"),
             "handler_healthy": bool(metrics.get("handler_healthy", False)),
             "server": {
+                "role": getattr(engine, "process_role", "all"),
+                "pid": os.getpid(),
                 "uptime_sec": round(time.time() - app_metrics["started_at"], 1),
                 "rss_memory_mb": rss_mb,
+                "memory_soft_limit_mb": engine.get_memory_soft_limit_mb() if hasattr(engine, "get_memory_soft_limit_mb") else None,
+                "event_loop_lag_ms": metrics.get("event_loop_lag_ms"),
                 "disk_free_mb": disk_free_mb,
                 "requests_total": req_tot,
                 "requests_4xx": int(app_metrics.get("requests_4xx", 0)),
                 "requests_5xx": int(app_metrics.get("requests_5xx", 0)),
                 "avg_latency_ms": avg_lat,
                 "shutting_down": bool(app_metrics.get("shutting_down")),
+            },
+            "worker": {
+                "role": getattr(engine, "process_role", "all"),
+                "scan_concurrency_limit": engine.get_scan_concurrency_limit() if hasattr(engine, "get_scan_concurrency_limit") else 1,
+                "scans_in_flight": len(getattr(engine, "_active_deep_scans_in_flight", set())),
+                "sqlite_executor_active": bool(getattr(engine.db, "_sqlite_executor", None)) if engine.db else False,
             },
             "database": db_health,
             "realtime": {

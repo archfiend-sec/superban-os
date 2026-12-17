@@ -1,7 +1,9 @@
 import asyncio
 import gc
 import inspect
+import resource
 import time
+import weakref
 import logging
 import uuid
 import random
@@ -267,6 +269,7 @@ class SuperBanEngine:
             "started_at": time.time(),
         }
         self._shutting_down: bool = False
+        self._shutdown_done: bool = False
         self._outbound_sent_messages: Dict[Tuple[int, int], Dict[str, Any]] = {}
         self._mtproto_watchdog_task: Optional[asyncio.Task] = None
         self._mtproto_watchdog_stop: bool = False
@@ -277,6 +280,7 @@ class SuperBanEngine:
         self._reconcile_task: Optional[asyncio.Task] = None
         self._reconnect_flood_wait_until: float = 0.0
         self.max_reconnect_failures: int = 12
+        self._scan_semaphore: Optional[asyncio.Semaphore] = None
         self._startup_reconcile_done: bool = False
 
         # Real-Time Autonomous Sentinel
@@ -333,6 +337,20 @@ class SuperBanEngine:
             logger.debug(f"Note attaching group call update listeners: {e}")
 
     def _get_connection_lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        locks = getattr(self, "_conn_loop_locks", None)
+        if locks is None:
+            locks = weakref.WeakKeyDictionary()
+            self._conn_loop_locks = locks
+        if loop is not None:
+            lk = locks.get(loop)
+            if lk is None:
+                lk = asyncio.Lock()
+                locks[loop] = lk
+            return lk
         lock = getattr(self, "_connection_lock", None)
         if lock is None:
             lock = asyncio.Lock()
@@ -340,10 +358,45 @@ class SuperBanEngine:
         return lock
 
     def _get_reconcile_lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        locks = getattr(self, "_rec_loop_locks", None)
+        if locks is None:
+            locks = weakref.WeakKeyDictionary()
+            self._rec_loop_locks = locks
+        if loop is not None:
+            lk = locks.get(loop)
+            if lk is None:
+                lk = asyncio.Lock()
+                locks[loop] = lk
+            return lk
         lock = getattr(self, "_reconcile_lock", None)
         if lock is None:
             lock = asyncio.Lock()
             self._reconcile_lock = lock
+        return lock
+
+    def _get_deep_scan_launch_lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        locks = getattr(self, "_launch_loop_locks", None)
+        if locks is None:
+            locks = weakref.WeakKeyDictionary()
+            self._launch_loop_locks = locks
+        if loop is not None:
+            lk = locks.get(loop)
+            if lk is None:
+                lk = asyncio.Lock()
+                locks[loop] = lk
+            return lk
+        lock = getattr(self, "_deep_scan_launch_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._deep_scan_launch_lock = lock
         return lock
 
     @staticmethod
@@ -1495,6 +1548,104 @@ class SuperBanEngine:
     MAX_HISTORICAL_SCAN_LIMIT = 10_000_000
 
     @staticmethod
+    def get_process_rss_mb() -> float:
+        """Read current live container RSS on Linux (/proc/self/statm) or peak RSS via getrusage on BSD/macOS."""
+        try:
+            statm = Path("/proc/self/statm")
+            if statm.exists():
+                parts = statm.read_text().split()
+                if len(parts) >= 2:
+                    pages = int(parts[1])
+                    page_sz = int(os.sysconf("SC_PAGE_SIZE"))
+                    return round((pages * page_sz) / (1024.0 * 1024.0), 2)
+        except Exception:
+            pass
+        try:
+            raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if os.uname().sysname == "Darwin":
+                return round(raw_rss / (1024.0 * 1024.0), 2)
+            return round(raw_rss / 1024.0, 2)
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def get_memory_soft_limit_mb() -> float:
+        env_lim = os.environ.get("KAGE_MAX_RSS_MB")
+        if env_lim:
+            try:
+                return max(128.0, float(env_lim))
+            except Exception:
+                pass
+        if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")):
+            return 410.0
+        return 1536.0
+
+    @staticmethod
+    def get_scan_concurrency_limit() -> int:
+        env_c = os.environ.get("KAGE_MAX_CONCURRENT_SCANS")
+        if env_c:
+            try:
+                return max(1, min(int(env_c), 4))
+            except Exception:
+                pass
+        if os.environ.get("KAGE_SINGLE_SCAN_WORKER") == "1" or any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")):
+            return 1
+        return 2
+
+    def _get_scan_semaphore(self) -> asyncio.Semaphore:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        sems = getattr(self, "_scan_loop_sems", None)
+        if sems is None:
+            sems = weakref.WeakKeyDictionary()
+            self._scan_loop_sems = sems
+        if loop is not None:
+            sem = sems.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self.get_scan_concurrency_limit())
+                sems[loop] = sem
+            return sem
+        sem = getattr(self, "_scan_semaphore", None)
+        if sem is None:
+            sem = asyncio.Semaphore(self.get_scan_concurrency_limit())
+            self._scan_semaphore = sem
+        return sem
+
+    def release_memory_pressure(self, aggressive: bool = False) -> Dict[str, Any]:
+        """Trim transient caches and run garbage collection safely to stay well below container RAM limits."""
+        now_t = time.time()
+        if aggressive or (now_t - getattr(self, "_dialogs_cache_time", 0.0)) > 180.0:
+            if not getattr(self, "_active_deep_scans_in_flight", None) and getattr(self, "_dialogs_cache", None):
+                self._dialogs_cache = []
+                self._dialogs_cache_time = 0.0
+        roles_cache = getattr(self, "_group_roles_cache", None)
+        if isinstance(roles_cache, dict) and len(roles_cache) > (25 if aggressive else 100):
+            for k in list(roles_cache.keys())[:max(1, len(roles_cache) - 25)]:
+                roles_cache.pop(k, None)
+        sentinel = getattr(self, "sentinel", None)
+        if sentinel and hasattr(sentinel, "_trim_cache"):
+            sentinel._trim_cache(sentinel._sender_cache, 800 if aggressive else 2000, 300)
+            sentinel._trim_cache(sentinel._chat_title_cache, 150 if aggressive else 350, 50)
+            sentinel._trim_cache(sentinel._member_rep_cache, 1000 if aggressive else 2500, 400)
+            if len(sentinel._recent_msg_cache) > (600 if aggressive else 1500):
+                for k in list(sentinel._recent_msg_cache.keys())[:400]:
+                    sentinel._recent_msg_cache.pop(k, None)
+        gc.collect()
+        rss_mb = self.get_process_rss_mb()
+        lim_mb = self.get_memory_soft_limit_mb()
+        if hasattr(self, "sync_metrics") and isinstance(self.sync_metrics, dict):
+            self.sync_metrics["rss_memory_mb"] = rss_mb
+            self.sync_metrics["memory_soft_limit_mb"] = lim_mb
+        return {
+            "rss_mb": rss_mb,
+            "limit_mb": lim_mb,
+            "pressure": bool(rss_mb >= lim_mb * 0.82),
+            "critical": bool(rss_mb >= lim_mb),
+        }
+
+    @staticmethod
     def _classify_scan_job_type(limit_val: int) -> str:
         if limit_val <= 10_000:
             return "10k_quick"
@@ -1555,10 +1706,7 @@ class SuperBanEngine:
             self.active_deep_scan_tasks = {}
         if not hasattr(self, "_active_deep_scans_in_flight"):
             self._active_deep_scans_in_flight = set()
-        if not hasattr(self, "_deep_scan_launch_lock"):
-            self._deep_scan_launch_lock = asyncio.Lock()
-
-        async with self._deep_scan_launch_lock:
+        async with self._get_deep_scan_launch_lock():
             existing_task = self.active_deep_scan_tasks.get(norm_gid) or self.active_deep_scan_tasks.get(abs_gid)
             if (existing_task and not existing_task.done()) or (norm_gid in self._active_deep_scans_in_flight):
                 active_info = self.active_deep_scans.get(norm_gid) or self.active_deep_scans.get(abs_gid) or {}
@@ -1602,8 +1750,13 @@ class SuperBanEngine:
                 err_txt = None
                 try:
                     if done_task.cancelled():
-                        crashed = True
-                        err_txt = "Scan task cancelled before completion (resumable from verified checkpoint)"
+                        is_shutting = bool(getattr(self, "_shutting_down", False))
+                        crashed = not is_shutting
+                        err_txt = (
+                            "Paused during server shutdown (resumable from verified checkpoint)"
+                            if is_shutting
+                            else "Scan task cancelled before completion (resumable from verified checkpoint)"
+                        )
                     else:
                         exc = done_task.exception()
                         if exc is not None:
@@ -1611,7 +1764,7 @@ class SuperBanEngine:
                             err_txt = f"Scan worker exited abnormally ({type(exc).__name__}): {exc}"
                             logger.error(f"Unhandled exception in deep scan task {chosen_job_id}: {exc}", exc_info=exc)
                 except (asyncio.CancelledError, Exception):
-                    crashed = True
+                    crashed = not bool(getattr(self, "_shutting_down", False))
                 if crashed:
                     for key in (norm_gid, abs_gid):
                         m = self.active_deep_scans.get(key)
@@ -1620,6 +1773,15 @@ class SuperBanEngine:
                             m["status"] = "FAILED"
                             m["phase"] = "FAILED"
                             if err_txt and not m.get("error"):
+                                m["error"] = err_txt
+                elif bool(getattr(self, "_shutting_down", False)):
+                    for key in (norm_gid, abs_gid):
+                        m = self.active_deep_scans.get(key)
+                        if isinstance(m, dict) and m.get("job_id") == chosen_job_id and m.get("status") not in ("COMPLETED", "CANCELLED"):
+                            m["worker_crashed"] = False
+                            m["status"] = "PAUSED"
+                            m["phase"] = "PAUSED"
+                            if err_txt:
                                 m["error"] = err_txt
 
             task.add_done_callback(_cleanup)
@@ -1632,9 +1794,14 @@ class SuperBanEngine:
             }
 
     async def recover_and_resume_interrupted_scans(self) -> int:
-        """Detect interrupted auto-resumable historical jobs after server/Render restart and resume cleanly."""
+        """Detect interrupted auto-resumable historical jobs after server/Render restart and resume safely without OOM loops."""
         if getattr(self, "_shutting_down", False) or not self.db or not hasattr(self.db, "get_interrupted_resumable_jobs"):
             return 0
+        if hasattr(self.db, "ainit"):
+            try:
+                await self.db.ainit()
+            except Exception:
+                pass
         if not self.client or not self.client.is_connected():
             return 0
         try:
@@ -1644,8 +1811,11 @@ class SuperBanEngine:
             return 0
 
         resumed_count = 0
+        max_auto_resume = 1 if self.get_scan_concurrency_limit() <= 1 else 2
         interrupted = await self.db.get_interrupted_resumable_jobs(limit=5)
         for job in interrupted:
+            if resumed_count >= max_auto_resume:
+                break
             jid = job.get("job_id")
             gid = job.get("target_id")
             if not jid or not gid:
@@ -1654,11 +1824,29 @@ class SuperBanEngine:
             if norm_gid in self._active_deep_scans_in_flight:
                 continue
             try:
+                rec_raw = job.get("recovery_info") or {}
+                rec_info = json.loads(rec_raw) if isinstance(rec_raw, str) else (dict(rec_raw) if isinstance(rec_raw, dict) else {})
+                saved_cursor = int(job.get("cursor_offset_id") or 0)
+                prev_resume_cursor = int(rec_info.get("last_resume_cursor") or -1)
+                prev_attempts = int(rec_info.get("auto_resume_attempts") or 0)
+                # Prevent infinite crash/restart loop if identical cursor interrupted 3+ times without progress
+                next_attempts = (prev_attempts + 1) if (saved_cursor == prev_resume_cursor) else 1
+                if next_attempts > 3:
+                    await self.db.update_scan_job_progress(
+                        jid,
+                        status="PAUSED",
+                        phase="PAUSED",
+                        cursor_offset_id=saved_cursor,
+                        error_info=f"Paused automatically after {prev_attempts} restart interruptions at cursor #{saved_cursor} to protect server stability (resume manually)",
+                        recovery_info={**rec_info, "auto_resume": False, "auto_resume_attempts": prev_attempts, "last_resume_cursor": saved_cursor},
+                    )
+                    logger.warning(f"🛑 Stopped auto-resume crash loop for scan {jid} at unchanged cursor #{saved_cursor}")
+                    continue
+
                 entity = await asyncio.wait_for(self.get_group_entity(gid), timeout=12.0)
                 if not entity:
                     continue
                 storage_gid = self._canonical_storage_gid(entity, gid)
-                saved_cursor = int(job.get("cursor_offset_id") or 0)
                 # Verify actual committed DB bounds so cursor never skips messages
                 if hasattr(self.db, "get_committed_group_msg_bounds") and saved_cursor > 0:
                     _, db_min, _ = await self.db.get_committed_group_msg_bounds(
@@ -1674,6 +1862,7 @@ class SuperBanEngine:
                     phase="RECOVERING_JOB",
                     cursor_offset_id=saved_cursor,
                     error_info=f"Auto-recovering scan after restart from verified cursor #{saved_cursor}",
+                    recovery_info={**rec_info, "auto_resume": True, "auto_resume_attempts": next_attempts, "last_resume_cursor": saved_cursor},
                 )
                 await self.launch_deep_scan_task(
                     entity,
@@ -1687,7 +1876,7 @@ class SuperBanEngine:
                     auto_resume=True,
                 )
                 resumed_count += 1
-                logger.info(f"🔄 Auto-resumed interrupted historical scan {jid} for group {gid} from cursor #{saved_cursor}")
+                logger.info(f"🔄 Auto-resumed interrupted historical scan {jid} for group {gid} from cursor #{saved_cursor} (attempt {next_attempts})")
             except Exception as rec_err:
                 logger.warning(f"Unable to auto-resume scan job {jid}: {rec_err}")
         return resumed_count
@@ -2156,7 +2345,7 @@ class SuperBanEngine:
                 "raw_metadata": meta_payload,
             }
             history_batch.append(rec_dict)
-            if not supports_keyset and len(fallback_records) < 50000:
+            if not supports_keyset and len(fallback_records) < 10000:
                 fallback_records.append(rec_dict)
 
             is_bot_self = sender_id and (
@@ -2197,19 +2386,35 @@ class SuperBanEngine:
         history_batch: List[Dict[str, Any]] = []
         preview_members: Dict[int, Dict[str, Any]] = {}
         prev_flood_threshold = getattr(self.client, "flood_sleep_threshold", None) if self.client else None
+        _scan_sem = self._get_scan_semaphore()
+        _sem_acquired = False
+
+        def _release_scan_sem():
+            nonlocal _sem_acquired
+            if _sem_acquired:
+                _sem_acquired = False
+                _scan_sem.release()
 
         try:
-            # Stage 1: Resolve Target & Verify Authenticated MTProto Session
-            await _safe_update_status("CONNECTING", "RESOLVING_TARGET")
-            await self.ensure_connected()
-            if isinstance(self.client, TelegramClient) and prev_flood_threshold is not None:
+            await _safe_update_status("QUEUED", "QUEUED")
+            await _scan_sem.acquire()
+            _sem_acquired = True
+            if norm_gid in self._cancel_deep_scans or abs_gid in self._cancel_deep_scans:
+                halted_status = "CANCELLED"
+            elif norm_gid in self._pause_deep_scans or abs_gid in self._pause_deep_scans or getattr(self, "_shutting_down", False):
+                halted_status = "PAUSED"
+            else:
+                # Stage 1: Resolve Target & Verify Authenticated MTProto Session
+                await _safe_update_status("CONNECTING", "RESOLVING_TARGET")
+                await self.ensure_connected()
+            if halted_status is None and isinstance(self.client, TelegramClient) and prev_flood_threshold is not None:
                 # Surface FloodWaits >= 5s directly to scanner so heartbeat & Pause/Cancel remain responsive
                 try:
                     self.client.flood_sleep_threshold = min(int(prev_flood_threshold), 5)
                 except Exception:
                     pass
 
-            if not target_known and hasattr(self.client, "get_messages"):
+            if halted_status is None and not target_known and hasattr(self.client, "get_messages"):
                 try:
                     probe = await asyncio.wait_for(self.client.get_messages(group_entity, limit=0), timeout=6.0)
                     probe_tot = int(getattr(probe, "total", 0) or 0)
@@ -2221,13 +2426,14 @@ class SuperBanEngine:
                 except Exception:
                     pass
 
-            await _safe_update_status("PROCESSING", "RETRIEVING")
-            if self.db and hasattr(self.db, "update_scan_job_progress"):
-                await self.db.update_scan_job_progress(
-                    job_id,
-                    total_available=actual_available,
-                    target_known=target_known,
-                )
+            if halted_status is None:
+                await _safe_update_status("PROCESSING", "RETRIEVING")
+                if self.db and hasattr(self.db, "update_scan_job_progress"):
+                    await self.db.update_scan_job_progress(
+                        job_id,
+                        total_available=actual_available,
+                        target_known=target_known,
+                    )
 
             # Stage A -> B -> C: Classified-Retry Chunked Retrieval, Validation & Durable Persistence
             consec_net_errors = 0
@@ -2237,7 +2443,7 @@ class SuperBanEngine:
             max_lifetime_retries = 300
             use_raw_history = isinstance(self.client, TelegramClient) and callable(self.client)
             input_peer = None
-            if use_raw_history:
+            if halted_status is None and use_raw_history:
                 input_peer = await asyncio.wait_for(self.client.get_input_entity(group_entity), timeout=15.0)
 
             while retrieved_total < target_limit and halted_status is None:
@@ -2336,8 +2542,12 @@ class SuperBanEngine:
                                         halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
                                     break
                                 history_batch.clear()
-                                if retrieved_total % 5000 == 0:
-                                    gc.collect(0)
+                                if retrieved_total % 2500 == 0:
+                                    mem_st = self.release_memory_pressure(aggressive=False)
+                                    if mem_st.get("critical"):
+                                        halted_status = "PAUSED"
+                                        scan_info["error"] = f"Paused safely under memory pressure ({mem_st['rss_mb']} MB / {mem_st['limit_mb']} MB) — resumable from cursor #{current_offset_id}"
+                                        break
                                 await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
 
                         if halted_status:
@@ -2421,8 +2631,12 @@ class SuperBanEngine:
                                         halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
                                     break
                                 history_batch.clear()
-                                if retrieved_total % 5000 == 0:
-                                    gc.collect(0)
+                                if retrieved_total % 2500 == 0:
+                                    mem_st = self.release_memory_pressure(aggressive=False)
+                                    if mem_st.get("critical"):
+                                        halted_status = "PAUSED"
+                                        scan_info["error"] = f"Paused safely under memory pressure ({mem_st['rss_mb']} MB / {mem_st['limit_mb']} MB) — resumable from cursor #{current_offset_id}"
+                                        break
                                 await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
 
                             now_t = time.time()
@@ -2616,12 +2830,15 @@ class SuperBanEngine:
             elif halted_status == "PAUSED":
                 scan_info["status"] = "PAUSED"
                 scan_info["phase"] = "PAUSED"
+                if getattr(self, "_shutting_down", False) and not scan_info.get("error"):
+                    scan_info["error"] = "Paused during server shutdown (resumable from verified checkpoint)"
+                pause_reason = scan_info.get("error") or "Scan paused with verified checkpoint cursor"
                 if self.db and hasattr(self.db, "update_scan_job_progress"):
                     await self.db.update_scan_job_progress(
                         job_id,
                         status="PAUSED",
                         phase="PAUSED",
-                        cancellation_status=scan_info.get("error") or "Scan paused with verified checkpoint cursor",
+                        cancellation_status=pause_reason,
                         processed_count=retrieved_total,
                         retrieved_count=retrieved_total,
                         persisted_count=persisted_total,
@@ -2631,7 +2848,7 @@ class SuperBanEngine:
                         last_committed_batch=batch_seq,
                         percent=scan_info.get("percent", 0.0),
                         unique_members=scan_info.get("unique_members", 0),
-                        error_info=scan_info.get("error"),
+                        error_info=pause_reason,
                     )
                 if self.db and hasattr(self.db, "upsert_historical_group_cursor"):
                     await self.db.upsert_historical_group_cursor(norm_gid, cursor_offset_id=current_offset_id, scan_status="PAUSED")
@@ -2685,8 +2902,8 @@ class SuperBanEngine:
 
                 preview_members.clear()
                 after_row_id = 0
-                analysis_batch_size = 5000
-                MAX_INMEM_MEMBERS = 65000
+                analysis_batch_size = 1500
+                MAX_INMEM_MEMBERS = 15000 if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")) else 25000
 
                 def _ingest_row_into_aggregates(
                     r_msg_id: int,
@@ -2864,7 +3081,7 @@ class SuperBanEngine:
                         rows.clear()
                         reply_lookup.clear()
 
-                        if len(social_edges) >= 25000 and hasattr(self.db, "batch_record_social_interactions"):
+                        if len(social_edges) >= 5000 and hasattr(self.db, "batch_record_social_interactions"):
                             edge_tuples = [
                                 (
                                     e["group_id"], e["source_user_id"], e["source_name"],
@@ -2875,15 +3092,32 @@ class SuperBanEngine:
                             ]
                             await self.db.batch_record_social_interactions(edge_tuples)
                             social_edges.clear()
+                            edge_tuples.clear()
 
                         if len(member_aggregates) > MAX_INMEM_MEMBERS:
                             one_timers = [uid for uid, mv in member_aggregates.items() if mv["message_count"] <= 1]
-                            if one_timers:
-                                flush_subset = {uid: member_aggregates.pop(uid) for uid in one_timers[:MAX_INMEM_MEMBERS // 3]}
+                            evict_target = MAX_INMEM_MEMBERS // 3
+                            evict_ids = one_timers[:evict_target]
+                            if len(evict_ids) < evict_target:
+                                remaining_needed = evict_target - len(evict_ids)
+                                evict_set = set(evict_ids)
+                                lowest = sorted(
+                                    ((uid, mv["message_count"]) for uid, mv in member_aggregates.items() if uid not in evict_set),
+                                    key=lambda kv: kv[1],
+                                )[:remaining_needed]
+                                evict_ids.extend(uid for uid, _ in lowest)
+                            if evict_ids:
+                                flush_subset = {uid: member_aggregates.pop(uid) for uid in evict_ids if uid in member_aggregates}
                                 flush_payload = self._build_member_reputation_payload(norm_gid, flush_subset)
-                                if hasattr(self.db, "batch_upsert_member_reputation"):
+                                if hasattr(self.db, "batch_upsert_member_reputation") and flush_payload:
                                     await self.db.batch_upsert_member_reputation(norm_gid, flush_payload)
                                 flush_subset.clear()
+                                flush_payload.clear()
+                                mem_chk = self.release_memory_pressure(aggressive=True)
+                                if mem_chk.get("critical"):
+                                    halted_status = "PAUSED"
+                                    scan_info["error"] = f"Paused during Stage D analysis under memory pressure ({mem_chk['rss_mb']} MB)"
+                                    break
 
                         scan_info["analysed_count"] = analysed_total
                         scan_info["pending_analysis_count"] = max(0, persisted_total - analysed_total)
@@ -2950,10 +3184,10 @@ class SuperBanEngine:
                 try:
                     await self.db.update_scan_job_progress(
                         job_id,
-                        status="FAILED" if getattr(self, "_shutting_down", False) else "CANCELLED",
+                        status="PAUSED" if getattr(self, "_shutting_down", False) else "CANCELLED",
                         phase=halted_status,
                         error_info=(
-                            "Server restarted during processing (Resume available from cursor)"
+                            "Paused during server shutdown (resumable from verified checkpoint)"
                             if getattr(self, "_shutting_down", False)
                             else "Scan task cancelled during shutdown/abort"
                         ),
@@ -2972,6 +3206,7 @@ class SuperBanEngine:
             social_edges.clear()
             username_to_user.clear()
             self._active_deep_scans_in_flight.discard(norm_gid)
+            _release_scan_sem()
             raise
         except Exception as e:
             logger.error(f"Unexpected error in deep scan pipeline for group {raw_gid}: {e}", exc_info=True)
@@ -3014,29 +3249,51 @@ class SuperBanEngine:
 
         try:
             # ═══════════════════════════════════════════════════════
-            #  STAGE E & F: AGGREGATION & VERIFICATION
+            #  STAGE E & F: STREAMING CHUNKED AGGREGATION & VERIFICATION
             # ═══════════════════════════════════════════════════════
-            final_members: List[Dict[str, Any]] = []
+            top_chatters: List[Dict[str, Any]] = []
+            had_aggregated_members = bool(member_aggregates)
+            username_to_user.clear()
             if member_aggregates and halted_status not in ("CANCELLED", "PAUSED"):
                 scan_info["phase"] = "AGGREGATING"
-                final_members = self._build_member_reputation_payload(norm_gid, member_aggregates)
-                if self.db and hasattr(self.db, "batch_upsert_member_reputation") and final_members:
-                    for i in range(0, len(final_members), 2000):
-                        await self.db.batch_upsert_member_reputation(norm_gid, final_members[i:i + 2000])
-                if self.db and hasattr(self.db, "batch_update_user_cross_profiles") and final_members:
-                    for i in range(0, len(final_members), 2000):
-                        await self.db.batch_update_user_cross_profiles(norm_gid, group_title, final_members[i:i + 2000])
-                if self.db and hasattr(self.db, "batch_record_social_interactions") and social_edges:
-                    interaction_tuples = [
-                        (
-                            e["group_id"], e["source_user_id"], e["source_name"],
-                            e["target_user_id"], e["target_name"], e["interaction_type"],
-                            e["message_id"], e["timestamp"],
-                        )
-                        for e in social_edges.values()
-                    ]
-                    for i in range(0, len(interaction_tuples), 2000):
-                        await self.db.batch_record_social_interactions(interaction_tuples[i:i + 2000])
+                total_mem_seen = max(scan_info.get("unique_members", 0), len(member_aggregates))
+                scan_info["unique_members"] = total_mem_seen
+                chunk_size = 1500
+                while member_aggregates:
+                    chunk_agg: Dict[int, Dict[str, Any]] = {}
+                    for _ in range(chunk_size):
+                        if not member_aggregates:
+                            break
+                        uid_k, mv_v = member_aggregates.popitem()
+                        chunk_agg[uid_k] = mv_v
+                    chunk_payload = self._build_member_reputation_payload(norm_gid, chunk_agg)
+                    chunk_agg.clear()
+                    if chunk_payload:
+                        top_chatters.extend(chunk_payload)
+                        top_chatters = sorted(top_chatters, key=lambda x: x["message_count"], reverse=True)[:10]
+                        if self.db and hasattr(self.db, "batch_upsert_member_reputation"):
+                            await self.db.batch_upsert_member_reputation(norm_gid, chunk_payload)
+                        if self.db and hasattr(self.db, "batch_update_user_cross_profiles"):
+                            await self.db.batch_update_user_cross_profiles(norm_gid, group_title, chunk_payload)
+                    chunk_payload.clear()
+                    await asyncio.sleep(0)
+
+            social_edges_flushed = len(social_edges)
+            if self.db and hasattr(self.db, "batch_record_social_interactions") and social_edges and halted_status not in ("CANCELLED", "PAUSED"):
+                interaction_tuples = [
+                    (
+                        e["group_id"], e["source_user_id"], e["source_name"],
+                        e["target_user_id"], e["target_name"], e["interaction_type"],
+                        e["message_id"], e["timestamp"],
+                    )
+                    for e in social_edges.values()
+                ]
+                social_edges.clear()
+                await self.db.batch_record_social_interactions(interaction_tuples)
+                interaction_tuples.clear()
+            else:
+                social_edges.clear()
+            gc.collect()
 
             # Stage F: Reconcile counts & assign truthful terminal state
             pending_analysis = max(0, persisted_total - analysed_total)
@@ -3113,7 +3370,7 @@ class SuperBanEngine:
                     scan_status=final_status,
                 )
 
-            top_chatters = sorted(final_members, key=lambda x: x["message_count"], reverse=True)[:10] if final_members else []
+            top_chatters = top_chatters[:10]
 
             summary = {
                 "job_id": job_id,
@@ -3139,7 +3396,7 @@ class SuperBanEngine:
                 "target_known": target_known,
                 "accessible_history_exhausted": bool(accessible_history_exhausted),
                 "unique_members": scan_info["unique_members"],
-                "social_edges_count": len(social_edges),
+                "social_edges_count": social_edges_flushed,
                 "status": final_status,
                 "phase": final_status,
                 "elapsed_seconds": round(time.time() - start_t, 1),
@@ -3147,7 +3404,7 @@ class SuperBanEngine:
                 "error": scan_info.get("error"),
             }
             await self.emit_telemetry("deep_scan_complete", summary)
-            if final_status == "COMPLETED" and final_members and self.db and not getattr(self.db, "_closed", False):
+            if final_status == "COMPLETED" and (had_aggregated_members or top_chatters) and self.db and not getattr(self.db, "_closed", False):
                 async def _guarded_saved_sync():
                     if self.db and not getattr(self.db, "_closed", False):
                         await self.sync_deep_scan_to_saved_chat(raw_gid, note=f"Autonomous {job_type} completion backup")
@@ -3155,8 +3412,9 @@ class SuperBanEngine:
 
             return summary
         finally:
+            # Stage F -> Cleanup: Release semaphore even if Stage E/F raised or cancelled
             _unclean_states = (
-                "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING",
+                "QUEUED", "VALIDATING", "CONNECTING", "PROCESSING", "RUNNING", "RETRIEVING",
                 "ANALYSING", "VERIFYING", "RETRYING", "WAITING_FOR_TELEGRAM",
                 "RETRYING_CONNECTION", "DATABASE_RETRY", "RECOVERING_JOB",
             )
@@ -3183,6 +3441,7 @@ class SuperBanEngine:
             if len(completed_keys) > 20:
                 for old_k in completed_keys[:-20]:
                     self.active_deep_scans.pop(old_k, None)
+            _release_scan_sem()
 
     async def pause_deep_scan(self, group_id: int) -> Dict[str, Any]:
         """Pause an active historical message scan preserving its latest committed cursor for resume."""
@@ -7776,7 +8035,10 @@ class SuperBanEngine:
         }
 
     async def async_shutdown(self, timeout: float = 10.0):
-        """Gracefully halt background tasks, record forensic shutdown event, preserve recordings, and disconnect VC sessions."""
+        """Idempotently halt background tasks, preserve committed scan cursors, record forensic shutdown event, and disconnect VC sessions."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
         self._shutting_down = True
         self.stop_mtproto_watchdog()
         if self.db and hasattr(self.db, "record_forensic_event"):
@@ -7822,7 +8084,7 @@ class SuperBanEngine:
             except Exception as vc_err:
                 logger.debug(f"Shutdown VC disconnect note: {vc_err}")
 
-        # 3. Cancel active deep_scan / siphon / dispatch / drip / media tasks and await cleanup
+        # 3. Signal pause FIRST so active deep scans commit cleanly to PAUSED before cancellation
         for task_id in list(getattr(self, "active_siphon_tasks", {}).keys()):
             self._cancel_siphon_tasks.add(task_id)
         for task_id in list(getattr(self, "active_dispatch_tasks", {}).keys()):
@@ -7831,6 +8093,16 @@ class SuperBanEngine:
             self._pause_deep_scans.add(gid)
             if isinstance(info, dict) and info.get("status") not in ("COMPLETED", "PAUSED", "CANCELLED", "FAILED"):
                 info["error"] = "Paused during server shutdown (resumable from committed cursor)"
+
+        live_scan_tasks = [
+            t for t in list(getattr(self, "active_deep_scan_tasks", {}).values())
+            if isinstance(t, asyncio.Task) and not t.done()
+        ]
+        if live_scan_tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*live_scan_tasks, return_exceptions=True), timeout=min(1.8, max(0.5, timeout * 0.25)))
+            except Exception:
+                pass
 
         tasks_to_cancel: List[asyncio.Task] = []
         for pool in (
@@ -7851,16 +8123,20 @@ class SuperBanEngine:
 
         if tasks_to_cancel:
             try:
-                await asyncio.wait_for(asyncio.gather(*tasks_to_cancel, return_exceptions=True), timeout=min(4.0, timeout))
+                await asyncio.wait_for(asyncio.gather(*tasks_to_cancel, return_exceptions=True), timeout=min(3.0, timeout))
             except Exception:
                 pass
 
-        # 4. Shut down Sentinel retry queue & background enrichment tasks
+        # 4. Shut down Sentinel retry queue & release transient caches
         if hasattr(self, "sentinel") and self.sentinel and hasattr(self.sentinel, "shutdown"):
             try:
-                await self.sentinel.shutdown(timeout=min(3.0, timeout))
+                await self.sentinel.shutdown(timeout=min(2.5, timeout))
             except Exception:
                 pass
+        if hasattr(self, "_dialogs_cache"):
+            self._dialogs_cache = []
+        if hasattr(self, "_group_roles_cache"):
+            self._group_roles_cache = {}
 
 
 

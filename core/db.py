@@ -1,10 +1,12 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import sqlite3
 import json
 import logging
 import time
+import weakref
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import List, Dict, Any, Set, Optional, Tuple
@@ -30,6 +32,7 @@ class DatabaseManager:
         self.backend = "postgres" if is_postgres_url(self.database_url) else "sqlite"
 
         self._closed = False
+        self._startup_recovered = False
         self._failed_transactions = 0
         try:
             loop = asyncio.get_event_loop()
@@ -39,7 +42,9 @@ class DatabaseManager:
         except RuntimeError:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-        self.lock = asyncio.Lock()
+        self._loop_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._fallback_lock: Optional[asyncio.Lock] = None
+        self._sqlite_executor: Optional[ThreadPoolExecutor] = None
 
         if self.backend == "postgres":
             self.db_path = "postgresql"
@@ -50,6 +55,7 @@ class DatabaseManager:
             resolved_path = db_path if db_path is not None else Config.get_sqlite_db_path()
             self.db_path = str(resolved_path or DB_FILE)
             self.pg = None
+            self._sqlite_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kage_sqlite")
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
             self.cursor = self.conn.cursor()
 
@@ -63,19 +69,59 @@ class DatabaseManager:
             self.conn.commit()
 
             self.init_schema()
+            self._startup_recovered = True
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+            lk = self._loop_locks.get(loop)
+            if lk is None:
+                lk = asyncio.Lock()
+                self._loop_locks[loop] = lk
+            return lk
+        except RuntimeError:
+            if self._fallback_lock is None:
+                self._fallback_lock = asyncio.Lock()
+            return self._fallback_lock
+
+    @lock.setter
+    def lock(self, value: asyncio.Lock):
+        try:
+            loop = asyncio.get_running_loop()
+            self._loop_locks[loop] = value
+        except RuntimeError:
+            self._fallback_lock = value
 
     async def ainit(self):
-        """Asynchronous backend initialization (required for PostgreSQL pool/schema + startup recovery)."""
+        """Asynchronous backend initialization (required for PostgreSQL pool/schema + idempotent startup recovery)."""
         if self._closed:
             return
         if self.backend == "postgres" and self.pg is not None:
             await self.pg.init_schema()
+            if not self._startup_recovered:
+                await self.recover_stalled_jobs_on_startup()
+                await self.sync_owner_clearances()
+                self._startup_recovered = True
+        elif not self._startup_recovered:
             await self.recover_stalled_jobs_on_startup()
             await self.sync_owner_clearances()
+            self._startup_recovered = True
 
     async def _ensure_ready(self):
         if self.backend == "postgres" and self.pg is not None and not self.pg._schema_initialized:
             await self.ainit()
+
+    async def _run_sqlite_in_thread(self, fn):
+        """Execute synchronous SQLite work on a dedicated single worker thread so the event loop never stalls."""
+        ex = getattr(self, "_sqlite_executor", None)
+        if ex is None or getattr(self, "_closed", False):
+            return fn()
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(ex, fn)
+        except RuntimeError:
+            return fn()
 
     @staticmethod
     def _sqlite_execute_sync(cur, conn, sql: str, params: Tuple = (), commit: bool = True) -> int:
@@ -84,12 +130,37 @@ class DatabaseManager:
             conn.commit()
         return cur.rowcount
 
+    @staticmethod
+    def _sqlite_executemany_sync(cur, conn, sql: str, seq_of_params: List[Tuple], commit: bool = True) -> int:
+        cur.executemany(sql, seq_of_params)
+        if commit:
+            conn.commit()
+        return cur.rowcount
+
+    @staticmethod
+    def _sqlite_insert_id_sync(cur, conn, sql: str, params: Tuple = ()) -> int:
+        cur.execute(sql, params)
+        conn.commit()
+        return int(cur.lastrowid or 0)
+
+    @staticmethod
+    def _sqlite_fetchone_sync(cur, sql: str, params: Tuple = ()) -> Optional[Tuple]:
+        cur.execute(sql, params)
+        return cur.fetchone()
+
+    @staticmethod
+    def _sqlite_fetchall_sync(cur, sql: str, params: Tuple = ()) -> List[Tuple]:
+        cur.execute(sql, params)
+        return cur.fetchall()
+
     async def _db_execute(self, sql: str, params: Tuple = (), commit: bool = True) -> int:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.execute(pg_sql, params)
-        return self._sqlite_execute_sync(self.cursor, self.conn, sql, params, commit=commit)
+        return await self._run_sqlite_in_thread(
+            lambda: self._sqlite_execute_sync(self.cursor, self.conn, sql, params, commit=commit)
+        )
 
     async def _db_executemany(self, sql: str, seq_of_params: List[Tuple], commit: bool = True) -> int:
         if not seq_of_params:
@@ -98,35 +169,36 @@ class DatabaseManager:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.executemany(pg_sql, seq_of_params)
-        self.cursor.executemany(sql, seq_of_params)
-        if commit:
-            self.conn.commit()
-        return self.cursor.rowcount
+        return await self._run_sqlite_in_thread(
+            lambda: self._sqlite_executemany_sync(self.cursor, self.conn, sql, seq_of_params, commit=commit)
+        )
 
     async def _db_insert_id(self, sql: str, params: Tuple = ()) -> int:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql, return_id=True)
             return await self.pg.insert_returning_id(pg_sql, params)
-        self.cursor.execute(sql, params)
-        self.conn.commit()
-        return int(self.cursor.lastrowid or 0)
+        return await self._run_sqlite_in_thread(
+            lambda: self._sqlite_insert_id_sync(self.cursor, self.conn, sql, params)
+        )
 
     async def _db_fetchone(self, sql: str, params: Tuple = ()) -> Optional[Tuple]:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.fetchone(pg_sql, params)
-        self.cursor.execute(sql, params)
-        return self.cursor.fetchone()
+        return await self._run_sqlite_in_thread(
+            lambda: self._sqlite_fetchone_sync(self.cursor, sql, params)
+        )
 
     async def _db_fetchall(self, sql: str, params: Tuple = ()) -> List[Tuple]:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.fetchall(pg_sql, params)
-        self.cursor.execute(sql, params)
-        return self.cursor.fetchall()
+        return await self._run_sqlite_in_thread(
+            lambda: self._sqlite_fetchall_sync(self.cursor, sql, params)
+        )
 
     def init_schema(self):
         self.cursor.executescript('''
@@ -1573,11 +1645,11 @@ class DatabaseManager:
                         )
 
                 if self.backend == "sqlite" and self.conn is not None:
-                    self.conn.commit()
+                    await self._run_sqlite_in_thread(self.conn.commit)
             except Exception as e:
                 if self.backend == "sqlite" and self.conn is not None:
                     try:
-                        self.conn.rollback()
+                        await self._run_sqlite_in_thread(self.conn.rollback)
                     except Exception:
                         pass
                 self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
@@ -3394,84 +3466,109 @@ class DatabaseManager:
                 logger.error(f"Error recording social interaction: {err}")
 
     async def batch_record_social_interactions(self, interactions: List[Tuple]):
-        """Batch persist interaction edges mapped during deep message scan."""
+        """Batch persist interaction edges in bounded chunks so live writes & HTTP health never starve."""
         if not interactions:
             return
-        async with self.lock:
-            try:
-                cleaned = [
-                    (r[0], r[1], r[2], r[3], r[4], r[5], r[6], self._to_naive_dt(r[7] if len(r) > 7 else None))
-                    for r in interactions
-                ]
-                await self._db_executemany(
-                    '''INSERT INTO interaction_network
-                    (group_id, source_user_id, source_name, target_user_id, target_name, interaction_type, message_id, timestamp)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                    cleaned
-                )
-            except Exception as err:
-                logger.error(f"Error batch recording social interactions: {err}")
+        chunk_size = 1000
+        for idx in range(0, len(interactions), chunk_size):
+            batch = interactions[idx:idx + chunk_size]
+            async with self.lock:
+                try:
+                    cleaned = [
+                        (r[0], r[1], r[2], r[3], r[4], r[5], r[6], self._to_naive_dt(r[7] if len(r) > 7 else None))
+                        for r in batch
+                    ]
+                    await self._db_executemany(
+                        '''INSERT INTO interaction_network
+                        (group_id, source_user_id, source_name, target_user_id, target_name, interaction_type, message_id, timestamp)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                        cleaned
+                    )
+                except Exception as err:
+                    logger.error(f"Error batch recording social interactions: {err}")
+            if idx + chunk_size < len(interactions):
+                await asyncio.sleep(0)
 
     async def batch_update_user_cross_profiles(self, group_id: int, group_title: str, member_list: List[Dict[str, Any]]):
-        """Batch update user_cross_profiles for all members indexed in deep scan."""
+        """Chunked bulk upsert for user_cross_profiles avoiding N+1 queries and unbounded lock holds."""
         if not member_list:
             return
-        async with self.lock:
-            try:
-                now = datetime.now()
-                for m in member_list:
-                    uid = m["user_id"]
-                    fn = m.get("full_name", "") or "User"
-                    un = m.get("username", "") or ""
-                    msg_cnt = m.get("message_count", 0)
-                    is_prem = int(bool(m.get("is_premium", False)))
-                    is_ver = int(bool(m.get("is_verified", False)))
-
-                    r = await self._db_fetchone(
-                        '''SELECT name_history, username_history, spotted_groups, message_count FROM user_cross_profiles WHERE user_id = ?''',
-                        (uid,)
+        chunk_size = 200
+        now = datetime.now()
+        for idx in range(0, len(member_list), chunk_size):
+            chunk = member_list[idx:idx + chunk_size]
+            uids = [int(m["user_id"]) for m in chunk if m.get("user_id") is not None]
+            if not uids:
+                continue
+            async with self.lock:
+                try:
+                    ph = ",".join("?" for _ in uids)
+                    existing_rows = await self._db_fetchall(
+                        f'''SELECT user_id, first_seen, name_history, username_history, spotted_groups, message_count
+                            FROM user_cross_profiles WHERE user_id IN ({ph})''',
+                        tuple(uids),
                     )
-                    if r:
-                        names = json.loads(r[0] or '[]')
-                        usernames = json.loads(r[1] or '[]')
-                        groups = json.loads(r[2] or '[]')
-                        total_msg = max(r[3] or 0, msg_cnt)
-                        if fn and fn not in names:
-                            names.append(fn)
-                        if un and un not in usernames:
-                            usernames.append(un)
-                        if group_id and group_id not in groups:
-                            groups.append(group_id)
-                        await self._db_execute(
-                            '''UPDATE user_cross_profiles SET
-                                last_seen = ?, current_name = ?, current_username = ?,
-                                name_history = ?, username_history = ?, spotted_groups = ?,
-                                message_count = ?, is_premium = ?, is_verified = ?
-                            WHERE user_id = ?''',
-                            (now, fn, un, json.dumps(names), json.dumps(usernames), json.dumps(groups), total_msg, is_prem, is_ver, uid),
-                            commit=(self.backend == "postgres"),
-                        )
-                    else:
-                        names = [fn] if fn else []
-                        usernames = [un] if un else []
-                        groups = [group_id] if group_id else []
-                        await self._db_execute(
-                            '''INSERT INTO user_cross_profiles
-                            (user_id, first_seen, last_seen, current_name, current_username,
-                             name_history, username_history, spotted_groups, message_count,
-                             vc_participations, is_premium, is_verified, phone)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')
-                            ON CONFLICT(user_id) DO UPDATE SET
-                                last_seen = excluded.last_seen,
-                                current_name = excluded.current_name,
-                                message_count = CASE WHEN excluded.message_count > user_cross_profiles.message_count THEN excluded.message_count ELSE user_cross_profiles.message_count END''',
-                            (uid, now, now, fn, un, json.dumps(names), json.dumps(usernames), json.dumps(groups), msg_cnt, is_prem, is_ver),
-                            commit=(self.backend == "postgres"),
-                        )
-                if self.backend == "sqlite" and self.conn is not None:
-                    self.conn.commit()
-            except Exception as e:
-                logger.error(f"Error in batch_update_user_cross_profiles: {e}")
+                    existing_map = {int(r[0]): r for r in existing_rows}
+                    upsert_rows: List[Tuple[Any, ...]] = []
+                    for m in chunk:
+                        uid = int(m["user_id"])
+                        fn = m.get("full_name", "") or "User"
+                        un = m.get("username", "") or ""
+                        msg_cnt = int(m.get("message_count", 0) or 0)
+                        is_prem = int(bool(m.get("is_premium", False)))
+                        is_ver = int(bool(m.get("is_verified", False)))
+                        prev = existing_map.get(uid)
+                        if prev:
+                            f_seen = prev[1] or now
+                            names = json.loads(prev[2] or '[]')
+                            usernames = json.loads(prev[3] or '[]')
+                            groups = json.loads(prev[4] or '[]')
+                            total_msg = max(int(prev[5] or 0), msg_cnt)
+                            if fn and fn not in names:
+                                names.append(fn)
+                                if len(names) > 50:
+                                    names = names[-50:]
+                            if un and un not in usernames:
+                                usernames.append(un)
+                                if len(usernames) > 50:
+                                    usernames = usernames[-50:]
+                            if group_id and group_id not in groups:
+                                groups.append(group_id)
+                                if len(groups) > 50:
+                                    groups = groups[-50:]
+                        else:
+                            f_seen = now
+                            names = [fn] if fn else []
+                            usernames = [un] if un else []
+                            groups = [group_id] if group_id else []
+                            total_msg = msg_cnt
+                        upsert_rows.append((
+                            uid, f_seen, now, fn, un,
+                            json.dumps(names), json.dumps(usernames), json.dumps(groups),
+                            total_msg, is_prem, is_ver,
+                        ))
+                    await self._db_executemany(
+                        '''INSERT INTO user_cross_profiles
+                        (user_id, first_seen, last_seen, current_name, current_username,
+                         name_history, username_history, spotted_groups, message_count,
+                         vc_participations, is_premium, is_verified, phone)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            last_seen = excluded.last_seen,
+                            current_name = excluded.current_name,
+                            current_username = excluded.current_username,
+                            name_history = excluded.name_history,
+                            username_history = excluded.username_history,
+                            spotted_groups = excluded.spotted_groups,
+                            message_count = CASE WHEN excluded.message_count > user_cross_profiles.message_count THEN excluded.message_count ELSE user_cross_profiles.message_count END,
+                            is_premium = excluded.is_premium,
+                            is_verified = excluded.is_verified''',
+                        upsert_rows,
+                    )
+                except Exception as e:
+                    logger.error(f"Error in batch_update_user_cross_profiles: {e}")
+            if idx + chunk_size < len(member_list):
+                await asyncio.sleep(0)
 
     async def get_social_graph(self, group_id: Optional[int] = None, limit: int = 150) -> Dict[str, Any]:
         async with self.lock:
@@ -6025,9 +6122,13 @@ class DatabaseManager:
             return {"success": False, "error": "Database closed"}
         try:
             async with self.lock:
-                row = await self._db_fetchone(f"PRAGMA wal_checkpoint({safe_mode});")
-                if self.conn is not None:
-                    self.conn.commit()
+                def _chk_sync():
+                    self.cursor.execute(f"PRAGMA wal_checkpoint({safe_mode});")
+                    row = self.cursor.fetchone()
+                    if self.conn is not None:
+                        self.conn.commit()
+                    return row
+                row = await self._run_sqlite_in_thread(_chk_sync)
             return {"success": True, "mode": safe_mode, "result": list(row) if row else []}
         except Exception as e:
             self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
@@ -6049,13 +6150,15 @@ class DatabaseManager:
         dest_file.parent.mkdir(parents=True, exist_ok=True)
         try:
             async with self.lock:
-                self.cursor.execute("PRAGMA wal_checkpoint(FULL);")
-                self.conn.commit()
-                dst_conn = sqlite3.connect(str(dest_file))
-                try:
-                    self.conn.backup(dst_conn)
-                finally:
-                    dst_conn.close()
+                def _backup_sync():
+                    self.cursor.execute("PRAGMA wal_checkpoint(FULL);")
+                    self.conn.commit()
+                    dst_conn = sqlite3.connect(str(dest_file))
+                    try:
+                        self.conn.backup(dst_conn)
+                    finally:
+                        dst_conn.close()
+                await self._run_sqlite_in_thread(_backup_sync)
             try:
                 os.chmod(dest_file, 0o600)
             except Exception:
@@ -6084,6 +6187,13 @@ class DatabaseManager:
         if getattr(self, "_closed", False):
             return
         self._closed = True
+        ex = getattr(self, "_sqlite_executor", None)
+        self._sqlite_executor = None
+        if ex is not None:
+            try:
+                ex.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                pass
         try:
             if self.conn:
                 try:

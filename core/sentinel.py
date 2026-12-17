@@ -884,6 +884,7 @@ class SentinelShield:
                     c = await asyncio.wait_for(event.get_chat(), timeout=0.8)
                     if c and getattr(c, 'title', None):
                         self._chat_title_cache[group_id] = c.title
+                        self._trim_cache(self._chat_title_cache, 400, 50)
                 except Exception:
                     pass
 

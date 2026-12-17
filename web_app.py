@@ -2,7 +2,9 @@ import os
 import sys
 import time
 import asyncio
+import faulthandler
 import logging
+import signal
 import webbrowser
 import uvicorn
 from telethon import TelegramClient
@@ -134,9 +136,22 @@ async def init_client():
     return client
 
 async def main():
+    try:
+        faulthandler.enable(all_threads=True)
+    except Exception:
+        pass
+
     port = int(os.environ.get("PORT", 8000))
     host = os.environ.get("HOST", "0.0.0.0")
+    kage_role = str(os.environ.get("KAGE_ROLE", "all") or "all").strip().lower()
+    if kage_role not in ("all", "web", "ingestor", "worker"):
+        kage_role = "all"
+
     db = DatabaseManager()
+    try:
+        await asyncio.wait_for(db.ainit(), timeout=10.0)
+    except Exception as init_err:
+        logger.warning(f"Database pre-bind init note: {init_err}")
 
     # Bind $PORT immediately with a lightweight client so Render health checks never time out
     # while MTProto sockets negotiate in the background.
@@ -149,11 +164,72 @@ async def main():
         **TELETHON_CLIENT_KWARGS,
     )
     engine = SuperBanEngine(placeholder_client, db)
+    engine.process_role = kage_role
+    if hasattr(engine, "sync_metrics") and isinstance(engine.sync_metrics, dict):
+        engine.sync_metrics["process_role"] = kage_role
+        engine.sync_metrics["rss_memory_mb"] = engine.get_process_rss_mb() if hasattr(engine, "get_process_rss_mb") else None
+        engine.sync_metrics["memory_soft_limit_mb"] = engine.get_memory_soft_limit_mb() if hasattr(engine, "get_memory_soft_limit_mb") else None
+
+    if kage_role == "web":
+        # Dedicated web role skips local scheduler/auto-scan worker startup to isolate HTTP responsiveness
+        if hasattr(engine, "recon_scheduler") and engine.recon_scheduler:
+            engine.recon_scheduler.stop()
+
     app = create_app(engine)
+
+    loop = asyncio.get_running_loop()
+
+    def _handle_loop_exception(_loop, context):
+        exc = context.get("exception")
+        msg = str(context.get("message") or (f"{type(exc).__name__}: {exc}" if exc else "Unhandled asyncio exception"))
+        logger.error(f"Unhandled asyncio loop exception: {msg}", exc_info=exc)
+        if hasattr(engine, "record_forensic"):
+            engine.record_forensic(
+                "UNHANDLED_LOOP_EXCEPTION",
+                failure_class="E_UNHANDLED_EXCEPTION",
+                exception_class=type(exc).__name__ if exc else "LoopError",
+                error_message=msg[:300],
+            )
+
+    try:
+        loop.set_exception_handler(_handle_loop_exception)
+    except Exception:
+        pass
+
+    async def _runtime_health_monitor_loop():
+        while not getattr(engine, "_shutting_down", False):
+            try:
+                await asyncio.sleep(30.0)
+                if getattr(engine, "_shutting_down", False):
+                    break
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.05)
+                lag_ms = max(0.0, round(((time.perf_counter() - t0) - 0.05) * 1000.0, 2))
+                rss_mb = engine.get_process_rss_mb() if hasattr(engine, "get_process_rss_mb") else None
+                soft_lim = engine.get_memory_soft_limit_mb() if hasattr(engine, "get_memory_soft_limit_mb") else None
+                if hasattr(engine, "sync_metrics") and isinstance(engine.sync_metrics, dict):
+                    engine.sync_metrics["event_loop_lag_ms"] = lag_ms
+                    if rss_mb is not None:
+                        engine.sync_metrics["rss_memory_mb"] = rss_mb
+                    if soft_lim is not None:
+                        engine.sync_metrics["memory_soft_limit_mb"] = soft_lim
+                if rss_mb is not None and soft_lim is not None and rss_mb >= (soft_lim * 0.82):
+                    if hasattr(engine, "release_memory_pressure"):
+                        mem_st = engine.release_memory_pressure(aggressive=True)
+                        logger.warning(f"⚠️ Runtime memory pressure detected (RSS={mem_st['rss_mb']}MB / soft={mem_st['limit_mb']}MB, lag={lag_ms}ms) — trimmed caches & ran GC")
+            except asyncio.CancelledError:
+                break
+            except Exception as mon_err:
+                logger.debug(f"Runtime monitor note: {mon_err}")
+
+    runtime_monitor_task = asyncio.create_task(_runtime_health_monitor_loop(), name="kage_runtime_monitor")
 
     async def _async_telegram_bootstrap():
         _cancelled = False
         try:
+            if kage_role == "worker":
+                # Dedicated worker uses DB-backed state + optional lightweight Telegram client for scan polling
+                pass
             real_client = await init_client()
             # Preserve browser-initiated session if operator authenticated before bootstrap finished
             if placeholder_client and placeholder_client.is_connected():
@@ -190,7 +266,7 @@ async def main():
                     await engine.get_dialogs(force=True)
                 except Exception as de:
                     logger.debug(f"Startup dialog warm-up note: {de}")
-                if hasattr(real_client, "catch_up"):
+                if kage_role in ("all", "ingestor") and hasattr(real_client, "catch_up"):
                     try:
                         await asyncio.wait_for(real_client.catch_up(), timeout=10.0)
                         engine.sync_metrics["last_catch_up_at"] = time.time()
@@ -201,9 +277,9 @@ async def main():
                     await asyncio.wait_for(real_client.get_input_entity(owner_id), timeout=6.0)
                 except Exception:
                     pass
-                if hasattr(engine, "_schedule_reconciliation"):
+                if kage_role in ("all", "ingestor") and hasattr(engine, "_schedule_reconciliation"):
                     engine._schedule_reconciliation("startup")
-                if hasattr(engine, "recover_and_resume_interrupted_scans"):
+                if kage_role in ("all", "worker") and hasattr(engine, "recover_and_resume_interrupted_scans"):
                     if hasattr(engine, "_track_bg_task"):
                         engine._track_bg_task(engine.recover_and_resume_interrupted_scans())
                     else:
@@ -267,8 +343,26 @@ async def main():
         except Exception:
             pass
     try:
-        await server.serve()
+        if kage_role in ("all", "web"):
+            await server.serve()
+        else:
+            if hasattr(engine, "recon_scheduler") and engine.recon_scheduler and kage_role == "worker":
+                engine.recon_scheduler.start()
+            stop_ev = asyncio.Event()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, stop_ev.set)
+                except Exception:
+                    pass
+            logger.info(f"🚀 Running headless KAGE role '{kage_role}' (isolated from HTTP web service).")
+            await stop_ev.wait()
     finally:
+        if runtime_monitor_task and not runtime_monitor_task.done():
+            runtime_monitor_task.cancel()
+            try:
+                await asyncio.wait_for(runtime_monitor_task, timeout=1.5)
+            except (asyncio.CancelledError, Exception):
+                pass
         if bootstrap_task and not bootstrap_task.done():
             bootstrap_task.cancel()
             try:
@@ -276,7 +370,7 @@ async def main():
             except (asyncio.CancelledError, Exception):
                 pass
         engine.stop_mtproto_watchdog()
-        if hasattr(engine, "async_shutdown"):
+        if hasattr(engine, "async_shutdown") and not getattr(engine, "_shutdown_done", False):
             try:
                 await engine.async_shutdown(timeout=10.0)
             except Exception as shut_err:
@@ -286,7 +380,10 @@ async def main():
                 await asyncio.wait_for(engine.client.disconnect(), timeout=4.0)
         except Exception:
             pass
-        db.close()
+        if hasattr(db, "aclose") and not getattr(db, "_closed", False):
+            await db.aclose()
+        elif not getattr(db, "_closed", False):
+            db.close()
 
 if __name__ == "__main__":
     try:

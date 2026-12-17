@@ -132,6 +132,8 @@ class ReconScheduler:
         """Check persistent SQLite recon_schedules for any jobs that have reached their next_run_at timestamp."""
         if not self.db or not hasattr(self.db, "get_all_due_schedules"):
             return
+        if getattr(self.engine, "_shutting_down", False):
+            return
 
         now_utc = datetime.now(timezone.utc)
         now_utc_iso = now_utc.isoformat()
@@ -140,7 +142,19 @@ class ReconScheduler:
         if not due_schedules:
             return
 
+        max_conc = 1
+        if hasattr(self.engine, "get_scan_concurrency_limit"):
+            try:
+                max_conc = max(1, int(self.engine.get_scan_concurrency_limit()))
+            except Exception:
+                max_conc = 1
+
         for sched in due_schedules:
+            if getattr(self.engine, "_shutting_down", False):
+                break
+            in_flight_cnt = len(getattr(self.engine, "_active_deep_scans_in_flight", ())) + len(self._executing_schedules)
+            if in_flight_cnt >= max_conc:
+                break
             schedule_id = sched["id"]
             group_id = sched["group_id"]
             sched_time = sched.get("schedule_time", "04:00")
