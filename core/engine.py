@@ -2219,7 +2219,7 @@ class SuperBanEngine:
                     retry_count += 1
                     scan_info["retry_count"] = retry_count
                     backoff = 1 if allow_during_halt else min(30, 2 ** min(db_attempt + 1, 5))
-                    err_msg = f"Database retry #{db_attempt + 1}/{max_attempts} ({type(db_err).__name__}): {db_err}"
+                    err_msg = f"Database retry #{db_attempt + 1}/{max_attempts} ({type(db_err).__name__}): {str(db_err).strip() or 'Operation timed out'}"
                     logger.warning(f"Scan {job_id} DB persistence retry in {backoff}s: {err_msg}")
                     if self.db and hasattr(self.db, "_ensure_ready"):
                         try:

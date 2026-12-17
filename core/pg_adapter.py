@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import ssl
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -867,6 +868,22 @@ _PG_TRANSIENT_MARKERS = (
 )
 
 
+def sanitize_db_error(exc: Exception) -> Tuple[str, Optional[str]]:
+    """Return (sanitized_message, sqlstate) without exposing database credentials or blank TimeoutError strings."""
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+    sqlstate_str = str(sqlstate) if sqlstate else None
+    raw = str(exc or "").strip()
+    etype = type(exc).__name__
+    if not raw:
+        raw = "Database operation timed out" if "timeout" in etype.lower() else etype
+    masked = re.sub(r'(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+(@)', r'\1***\2', raw, flags=re.IGNORECASE)
+    masked = re.sub(r'(?i)(password\s*=\s*)(\S+)', r'\1***', masked)
+    msg = masked if masked.startswith(etype) else f"{etype}: {masked}"
+    if sqlstate_str and sqlstate_str not in msg:
+        msg = f"{msg} [SQLSTATE {sqlstate_str}]"
+    return msg[:320], sqlstate_str
+
+
 def is_transient_pg_error(exc: Exception) -> bool:
     """Classify retryable PostgreSQL connection/pool/lock/timeout errors vs permanent SQL errors."""
     name = type(exc).__name__.lower()
@@ -879,21 +896,139 @@ def is_transient_pg_error(exc: Exception) -> bool:
     return any(m in msg for m in _PG_TRANSIENT_MARKERS)
 
 
+class _BoundedPoolAcquire:
+    """Context manager around asyncpg pool.acquire(timeout=...) compatible with fake test pools."""
+
+    def __init__(self, pool: Any, timeout: float):
+        self.pool = pool
+        self.timeout = max(0.25, float(timeout or 4.5))
+        self._ctx: Any = None
+
+    async def __aenter__(self):
+        used_kwarg = False
+        try:
+            self._ctx = self.pool.acquire(timeout=self.timeout)
+            used_kwarg = True
+        except TypeError:
+            self._ctx = self.pool.acquire()
+        wait_budget = self.timeout + 0.35 if used_kwarg else self.timeout
+        return await asyncio.wait_for(self._ctx.__aenter__(), timeout=wait_budget)
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self._ctx is not None:
+            return await self._ctx.__aexit__(exc_type, exc_val, exc_tb)
+        return False
+
+
 class PostgresPoolWrapper:
     """Async PostgreSQL connection pool manager with bounded retries, pool healing, and schema bootstrapping."""
 
     def __init__(self, database_url: str, min_size: int = 1, max_size: Optional[int] = None):
         self.raw_url = database_url
         self.dsn, self.ssl_opt = parse_pg_dsn_and_ssl(database_url)
-        self.min_size = min_size
         try:
-            env_max = int(os.environ.get("PG_POOL_MAX_SIZE", "6"))
+            env_min = int(os.environ.get("PG_POOL_MIN_SIZE", str(min_size)))
         except Exception:
-            env_max = 6
-        self.max_size = max_size if max_size is not None else max(2, min(env_max, 20))
+            env_min = min_size
+        self.min_size = max(1, min(env_min, 5))
+        try:
+            env_max = int(os.environ.get("PG_POOL_MAX_SIZE", "8"))
+        except Exception:
+            env_max = 8
+        self.max_size = max_size if max_size is not None else max(self.min_size + 1, min(env_max, 20))
+        try:
+            self.acquire_timeout = max(1.0, min(float(os.environ.get("PG_ACQUIRE_TIMEOUT", "4.5")), 20.0))
+        except Exception:
+            self.acquire_timeout = 4.5
         self.pool: Any = None
         self._init_lock = asyncio.Lock()
         self._schema_initialized = False
+
+        # Observable database telemetry & state machine
+        self.db_state: str = "DATABASE CONNECTED"
+        self.last_successful_query_at: Optional[str] = None
+        self.last_failed_query_at: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.last_error_code: Optional[str] = None
+        self.retry_count: int = 0
+        self.consecutive_failures: int = 0
+        self.recovery_timestamp: Optional[str] = None
+        self._was_unhealthy: bool = False
+        self._recovered_until_mono: float = 0.0
+
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+
+    def _record_success(self) -> None:
+        now_iso = self._now_iso()
+        now_m = time.monotonic()
+        self.last_successful_query_at = now_iso
+        self.consecutive_failures = 0
+        if self._was_unhealthy:
+            self._was_unhealthy = False
+            self.recovery_timestamp = now_iso
+            self.db_state = "DATABASE RECOVERED"
+            self._recovered_until_mono = now_m + 15.0
+            self.last_error = None
+            self.last_error_code = None
+        elif self.db_state == "DATABASE RECOVERED" and now_m < self._recovered_until_mono:
+            pass
+        else:
+            self.db_state = "DATABASE CONNECTED"
+            self.last_error = None
+            self.last_error_code = None
+
+    def _record_failure(
+        self,
+        exc: Exception,
+        state: str = "DATABASE UNAVAILABLE",
+        increment_retry: bool = False,
+    ) -> Tuple[str, Optional[str]]:
+        err_msg, sqlstate = sanitize_db_error(exc)
+        self.last_failed_query_at = self._now_iso()
+        self.last_error = err_msg
+        self.last_error_code = sqlstate
+        self.consecutive_failures += 1
+        if increment_retry:
+            self.retry_count += 1
+        self._was_unhealthy = True
+        self._recovered_until_mono = 0.0
+        self.db_state = state
+        return err_msg, sqlstate
+
+    def get_pool_metrics(self) -> Dict[str, int]:
+        p = self.pool
+        if p is None:
+            return {"size": 0, "idle": 0, "in_use": 0, "max_size": int(self.max_size)}
+        try:
+            size = int(p.get_size()) if hasattr(p, "get_size") else 0
+            idle = int(p.get_idle_size()) if hasattr(p, "get_idle_size") else 0
+            max_sz = int(p.get_max_size()) if hasattr(p, "get_max_size") else int(self.max_size)
+            return {
+                "size": size,
+                "idle": idle,
+                "in_use": max(0, size - idle),
+                "max_size": max_sz,
+            }
+        except Exception:
+            return {"size": 0, "idle": 0, "in_use": 0, "max_size": int(self.max_size)}
+
+    def get_status_snapshot(self) -> Dict[str, Any]:
+        return {
+            "db_state": self.db_state,
+            "last_successful_query_at": self.last_successful_query_at,
+            "last_failed_query_at": self.last_failed_query_at,
+            "last_error": self.last_error,
+            "error_code": self.last_error_code,
+            "retry_count": int(self.retry_count),
+            "consecutive_failures": int(self.consecutive_failures),
+            "recovery_timestamp": self.recovery_timestamp,
+            "pool": self.get_pool_metrics(),
+        }
+
+    def _acquire(self, pool: Any, timeout: Optional[float] = None) -> _BoundedPoolAcquire:
+        return _BoundedPoolAcquire(pool, timeout if timeout is not None else self.acquire_timeout)
 
     async def _reset_broken_pool(self):
         old_pool = self.pool
@@ -910,19 +1045,23 @@ class PostgresPoolWrapper:
         for attempt in range(4):
             try:
                 pool = await self.ensure_pool()
-                return await fn(pool)
+                result = await fn(pool)
+                self._record_success()
+                return result
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 last_err = exc
                 if not is_transient_pg_error(exc) or attempt >= 3:
+                    self._record_failure(exc, state="DATABASE UNAVAILABLE", increment_retry=False)
                     raise
+                err_msg, _ = self._record_failure(exc, state="DATABASE RECONNECTING", increment_retry=True)
                 ename = type(exc).__name__.lower()
                 emsg = str(exc or "").lower()
-                if any(k in ename or k in emsg for k in ("connection", "interface", "pool is closed", "terminating connection")):
+                if any(k in ename or k in emsg for k in ("connection", "interface", "pool is closed", "terminating connection", "cannotconnect", "brokenpipe", "connection reset")):
                     await self._reset_broken_pool()
                 delay = min(4.0, 0.25 * (2 ** attempt))
-                logger.warning(f"Transient PostgreSQL error during {op_name} (attempt {attempt + 1}/4): {exc}; retrying in {delay:.2f}s")
+                logger.warning(f"Transient PostgreSQL error during {op_name} (attempt {attempt + 1}/4): {err_msg}; retrying in {delay:.2f}s")
                 await asyncio.sleep(delay)
         if last_err:
             raise last_err
@@ -945,8 +1084,10 @@ class PostgresPoolWrapper:
                         "dsn": self.dsn,
                         "min_size": self.min_size,
                         "max_size": self.max_size,
-                        "command_timeout": 45.0,
-                        "max_inactive_connection_lifetime": 300.0,
+                        "timeout": 8.0,
+                        "command_timeout": 35.0,
+                        "max_queries": 5000,
+                        "max_inactive_connection_lifetime": 120.0,
                     }
                     if self.ssl_opt is not None:
                         kwargs["ssl"] = self.ssl_opt
@@ -954,16 +1095,20 @@ class PostgresPoolWrapper:
                     return self.pool
                 except Exception as exc:
                     last_err = exc
-                    logger.warning(f"PostgreSQL pool connect attempt {attempt + 1} failed: {exc}")
+                    err_msg, _ = self._record_failure(exc, state="DATABASE RECONNECTING", increment_retry=True)
+                    logger.warning(f"PostgreSQL pool connect attempt {attempt + 1}/3 failed: {err_msg}")
                     if attempt < 2:
                         await asyncio.sleep(0.5 * (2 ** attempt))
-            raise RuntimeError(f"Failed to connect to PostgreSQL: {last_err}")
+            err_msg, _ = sanitize_db_error(last_err) if last_err else ("Connection failed", None)
+            if last_err:
+                self._record_failure(last_err, state="DATABASE UNAVAILABLE", increment_retry=False)
+            raise RuntimeError(f"Failed to connect to PostgreSQL: {err_msg}")
 
     async def init_schema(self):
         if self._schema_initialized:
             return
         pool = await self.ensure_pool()
-        async with pool.acquire() as conn:
+        async with self._acquire(pool, timeout=max(8.0, self.acquire_timeout)) as conn:
             for stmt in PG_SCHEMA_STATEMENTS:
                 await conn.execute(stmt)
             # Ensure idempotent column additions if upgrading an older PG database
@@ -988,6 +1133,7 @@ class PostgresPoolWrapper:
             for tbl, col_name, col_type in alter_cols:
                 await conn.execute(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col_name} {col_type};")
         self._schema_initialized = True
+        self._record_success()
 
     async def _prepare_and_coerce(self, conn: Any, pg_sql: str, params: Sequence[Any]) -> Tuple[Any, List[Any]]:
         arg_list = list(params or ())
@@ -1010,7 +1156,7 @@ class PostgresPoolWrapper:
 
     async def execute(self, pg_sql: str, params: Sequence[Any] = ()) -> int:
         async def _op(pool):
-            async with pool.acquire() as conn:
+            async with self._acquire(pool) as conn:
                 stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
                 if stmt is not None:
                     await stmt.fetch(*coerced)
@@ -1024,7 +1170,7 @@ class PostgresPoolWrapper:
         if not seq_of_params:
             return 0
         async def _op(pool):
-            async with pool.acquire() as conn:
+            async with self._acquire(pool) as conn:
                 async with conn.transaction():
                     stmt = await conn.prepare(pg_sql) if hasattr(conn, "prepare") else None
                     pg_types = [getattr(pt, "name", "") for pt in (stmt.get_parameters() or [])] if stmt else []
@@ -1041,7 +1187,7 @@ class PostgresPoolWrapper:
 
     async def insert_returning_id(self, pg_sql: str, params: Sequence[Any] = ()) -> int:
         async def _op(pool):
-            async with pool.acquire() as conn:
+            async with self._acquire(pool) as conn:
                 stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
                 if stmt is not None:
                     val = await stmt.fetchval(*coerced)
@@ -1052,7 +1198,7 @@ class PostgresPoolWrapper:
 
     async def fetchone(self, pg_sql: str, params: Sequence[Any] = ()) -> Optional[Tuple[Any, ...]]:
         async def _op(pool):
-            async with pool.acquire() as conn:
+            async with self._acquire(pool) as conn:
                 stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
                 if stmt is not None:
                     rec = await stmt.fetchrow(*coerced)
@@ -1063,7 +1209,7 @@ class PostgresPoolWrapper:
 
     async def fetchall(self, pg_sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
         async def _op(pool):
-            async with pool.acquire() as conn:
+            async with self._acquire(pool) as conn:
                 stmt, coerced = await self._prepare_and_coerce(conn, pg_sql, params)
                 if stmt is not None:
                     recs = await stmt.fetch(*coerced)
@@ -1097,7 +1243,7 @@ class PostgresPoolWrapper:
             SELECT COUNT(*) FROM inserted
         """
         async def _op(pool):
-            async with pool.acquire() as conn:
+            async with self._acquire(pool, timeout=max(6.0, self.acquire_timeout)) as conn:
                 async with conn.transaction():
                     cnt = await conn.fetchval(
                         sql,
@@ -1125,26 +1271,69 @@ class PostgresPoolWrapper:
         return await self._run_with_pg_retry("bulk_insert_intercepted_messages", _op)
 
     async def get_health(self) -> Dict[str, Any]:
-        import time
         t0 = time.perf_counter()
-        try:
-            pool = await self.ensure_pool()
-            async with pool.acquire() as conn:
-                await conn.fetchval("SELECT 1")
-                db_bytes = await conn.fetchval("SELECT pg_database_size(current_database())")
-            return {
-                "healthy": True,
-                "backend": "postgres",
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-                "db_size_mb": round(float(db_bytes or 0) / (1024 * 1024), 2),
-                "wal_size_mb": 0.0,
-            }
-        except Exception as e:
-            return {
-                "healthy": False,
-                "backend": "postgres",
-                "error": str(e),
-            }
+        last_exc: Optional[Exception] = None
+        for probe_attempt in range(2):
+            try:
+                pool = await self.ensure_pool()
+                async with self._acquire(pool, timeout=1.4) as conn:
+                    await asyncio.wait_for(conn.fetchval("SELECT 1"), timeout=1.2)
+                    db_bytes = 0
+                    try:
+                        db_bytes = await asyncio.wait_for(
+                            conn.fetchval("SELECT pg_database_size(current_database())"),
+                            timeout=0.8,
+                        )
+                    except Exception:
+                        db_bytes = 0
+                self._record_success()
+                snap = self.get_status_snapshot()
+                return {
+                    "healthy": True,
+                    "backend": "postgres",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "db_size_mb": round(float(db_bytes or 0) / (1024 * 1024), 2),
+                    "wal_size_mb": 0.0,
+                    **snap,
+                }
+            except Exception as exc:
+                last_exc = exc
+                ename = type(exc).__name__.lower()
+                emsg = str(exc or "").lower()
+                is_conn_err = any(
+                    k in ename or k in emsg
+                    for k in ("connection", "interface", "pool is closed", "terminating connection", "cannotconnect", "brokenpipe", "connection reset")
+                )
+                if probe_attempt == 0 and is_conn_err:
+                    self._record_failure(exc, state="DATABASE RECONNECTING", increment_retry=True)
+                    await self._reset_broken_pool()
+                    continue
+                break
+
+        assert last_exc is not None
+        pool_metrics = self.get_pool_metrics()
+        is_pool_busy = (
+            isinstance(last_exc, asyncio.TimeoutError)
+            and pool_metrics.get("max_size", 0) > 0
+            and pool_metrics.get("in_use", 0) >= pool_metrics.get("max_size", 0)
+        )
+        state = "DATABASE DEGRADED" if is_pool_busy else "DATABASE UNAVAILABLE"
+        err_msg, sqlstate = self._record_failure(last_exc, state=state, increment_retry=False)
+        if is_pool_busy:
+            err_msg = (
+                f"PoolTimeoutError: Connection pool saturated "
+                f"({pool_metrics['in_use']}/{pool_metrics['max_size']} in use)"
+            )
+            self.last_error = err_msg
+        snap = self.get_status_snapshot()
+        return {
+            "healthy": False,
+            "degraded": is_pool_busy,
+            "backend": "postgres",
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "error": err_msg,
+            **snap,
+        }
 
     async def close(self):
         if self.pool is not None:

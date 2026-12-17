@@ -71,6 +71,7 @@ class SentinelShield:
         self._ingestion_retry_queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
         self._retry_queued_keys: Set[Tuple[int, int]] = set()
         self._retry_max_attempts: int = 10
+        self._needs_db_gap_reconcile: bool = False
         self._retry_worker_task = None
         self._ensure_retry_worker()
 
@@ -159,9 +160,10 @@ class SentinelShield:
             return True
         except asyncio.QueueFull:
             self.stats["dropped_overflow"] = int(self.stats.get("dropped_overflow", 0)) + 1
+            self._needs_db_gap_reconcile = True
             if self.engine and hasattr(self.engine, "sync_metrics"):
                 self.engine.sync_metrics["failed_operations"] = int(self.engine.sync_metrics.get("failed_operations", 0)) + 1
-            logger.error(f"Ingestion retry queue full (maxsize={self._ingestion_retry_queue.maxsize}); failed to enqueue msg #{payload.get('message_id')}")
+            logger.error(f"Ingestion retry queue full (maxsize={self._ingestion_retry_queue.maxsize}); failed to enqueue msg #{payload.get('message_id')} (gap reconciliation scheduled)")
             return False
 
     async def _ingestion_retry_worker(self):
@@ -194,8 +196,9 @@ class SentinelShield:
                             date_sent=item.get("date_sent"),
                             event_type=item.get("event_type", "message"),
                             processing_status="recovered",
-                            processing_result="retry_success",
+                            processing_result=item.get("processing_result", "retry_success"),
                             reply_to_msg_id=item.get("reply_to_msg_id"),
+                            raw_metadata=item.get("raw_metadata"),
                             origin=item.get("origin", "TELEGRAM_INBOUND"),
                         )
                         if self.engine and hasattr(self.engine, "sync_metrics"):
@@ -204,17 +207,21 @@ class SentinelShield:
                             item.get("event_type", "message"), item["group_id"], item["group_title"],
                             item["message_id"], "recovered", f"Ingested on retry attempt #{retry_count + 1}"
                         )
+                        if getattr(self, "_needs_db_gap_reconcile", False) and self.engine and hasattr(self.engine, "reconcile_recent_group_gaps") and hasattr(self.engine, "_track_bg_task"):
+                            self._needs_db_gap_reconcile = False
+                            self.engine._track_bg_task(self.engine.reconcile_recent_group_gaps(max_groups=12, page_limit=200))
                 except Exception as e:
                     if self.engine and hasattr(self.engine, "sync_metrics"):
                         self.engine.sync_metrics["failed_operations"] = int(self.engine.sync_metrics.get("failed_operations", 0)) + 1
                     now_f = time.time()
+                    err_txt = f"{type(e).__name__}: {str(e).strip() or 'Database operation timed out'}"
                     if self.engine and hasattr(self.engine, "record_forensic") and (now_f - getattr(self, "_last_db_forensic_at", 0.0)) >= 10.0:
                         self._last_db_forensic_at = now_f
                         self.engine.record_forensic(
                             "DB_WRITE_FAILURE",
                             failure_class="D_DB_PERSISTENCE_FAILURE",
                             exception_class=type(e).__name__,
-                            error_message=str(e),
+                            error_message=err_txt,
                             reconnect_result=f"retry_attempt_{retry_count + 1}",
                         )
                     if retry_count + 1 < getattr(self, "_retry_max_attempts", 10):
@@ -224,15 +231,17 @@ class SentinelShield:
                             requeued = True
                         except asyncio.QueueFull:
                             self.stats["dropped_overflow"] = int(self.stats.get("dropped_overflow", 0)) + 1
-                            logger.error(f"Retry requeue overflow for msg #{item.get('message_id')}: {e}")
+                            self._needs_db_gap_reconcile = True
+                            logger.error(f"Retry requeue overflow for msg #{item.get('message_id')}: {err_txt}")
                     else:
                         self.stats["permanent_db_failures"] = int(self.stats.get("permanent_db_failures", 0)) + 1
-                        logger.error(f"Permanent ingestion failure for msg #{item['message_id']} after {retry_count + 1} attempts: {e}")
+                        self._needs_db_gap_reconcile = True
+                        logger.error(f"Permanent ingestion failure for msg #{item['message_id']} after {retry_count + 1} attempts: {err_txt}")
                         if self.db:
                             try:
                                 await self.db.log_ingestion_audit(
                                     item.get("event_type", "message"), item["group_id"], item["group_title"],
-                                    item["message_id"], "failed", f"Failed after {retry_count + 1} retries: {e}"
+                                    item["message_id"], "failed", f"Failed after {retry_count + 1} retries: {err_txt}"
                                 )
                             except Exception:
                                 pass
@@ -1139,6 +1148,7 @@ class SentinelShield:
                     if self.engine and hasattr(self.engine, "sync_metrics"):
                         self.engine.sync_metrics["last_message_persisted_at"] = time.time()
                 except Exception as pre_err:
+                    err_txt = f"{type(pre_err).__name__}: {str(pre_err).strip() or 'Database write timed out'}"
                     logger.warning(f"Fast pre-broadcast DB save deferred for #{msg_id} ({type(pre_err).__name__}); queueing durable retry")
                     now_f = time.time()
                     if self.engine and hasattr(self.engine, "record_forensic") and (now_f - getattr(self, "_last_db_forensic_at", 0.0)) >= 10.0:
@@ -1147,7 +1157,7 @@ class SentinelShield:
                             "DB_WRITE_FAILURE",
                             failure_class="D_DB_PERSISTENCE_FAILURE",
                             exception_class=type(pre_err).__name__,
-                            error_message=str(pre_err),
+                            error_message=err_txt,
                             reconnect_result="queued_for_retry",
                         )
                     self._enqueue_retry_message({
@@ -1162,7 +1172,9 @@ class SentinelShield:
                         "file_name": file_name,
                         "date_sent": getattr(event, 'date', None),
                         "event_type": resolved_event_type,
+                        "processing_result": threat_type if is_threat else "ok",
                         "reply_to_msg_id": reply_to_id,
+                        "raw_metadata": raw_meta,
                         "origin": msg_origin,
                     })
 

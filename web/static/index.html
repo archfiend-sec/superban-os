@@ -16366,6 +16366,9 @@ body.theme-light .kage-skeleton-line::after {
     const connState = String(h.connection_state || '').toUpperCase();
     const backendHealthy = h.backend_healthy !== false;
     const dbHealthy = h.database_healthy !== false;
+    const dbInfo = h.database || {};
+    const dbDegraded = Boolean(h.database_degraded || dbInfo.degraded);
+    const dbState = String(h.database_state || dbInfo.db_state || (dbHealthy ? (dbDegraded ? 'DATABASE DEGRADED' : 'DATABASE CONNECTED') : 'DATABASE UNAVAILABLE')).toUpperCase();
 
     let label = 'CHECKING';
     let color = '#94a3b8';
@@ -16386,11 +16389,12 @@ body.theme-light .kage-skeleton-line::after {
       dotClass = 'hud-pulse-dot-green status-offline';
       healthBadgeText = '⚠️ SERVER OFFLINE';
     } else if (!dbHealthy) {
-      label = 'DB UNAVAILABLE';
-      color = '#ef4444';
-      dockText = 'KAGE DATABASE // UNAVAILABLE';
-      dotClass = 'hud-pulse-dot-green status-offline';
-      healthBadgeText = '⚠️ DB UNAVAILABLE';
+      const isDbRetry = dbState === 'DATABASE RECONNECTING' || dbState === 'DATABASE DEGRADED';
+      label = isDbRetry ? dbState.replace('DATABASE ', 'DB ') : 'DB UNAVAILABLE';
+      color = isDbRetry ? '#f59e0b' : '#ef4444';
+      dockText = isDbRetry ? `KAGE DATABASE // ${dbState.replace('DATABASE ', '')}` : 'KAGE DATABASE // UNAVAILABLE';
+      dotClass = isDbRetry ? 'hud-pulse-dot-green status-degraded' : 'hud-pulse-dot-green status-offline';
+      healthBadgeText = isDbRetry ? `↻ ${label}` : '⚠️ DB UNAVAILABLE';
     } else if (connState === 'AUTHENTICATION_REQUIRED' || (tgConn === false && (h.sync_status === 'AUTH_REQUIRED' || (tgErr && /AuthKey|not authorized|SessionRevoked/i.test(tgErr)))) || (tgAuth === false && tgConn === true)) {
       label = 'TG AUTH REQ';
       color = '#ef4444';
@@ -16421,6 +16425,12 @@ body.theme-light .kage-skeleton-line::after {
       dockText = tgConn && tgAuth ? 'MTPROTO LIVE // WS OFFLINE' : (wsConnecting ? 'MTPROTO SENSOR // SYNCING WS' : 'MTPROTO SENSOR // WS OFFLINE');
       dotClass = 'hud-pulse-dot-green status-degraded';
       healthBadgeText = wsConnecting ? '↻ WS: RECONNECTING' : '⚠️ WS OFFLINE';
+    } else if (dbDegraded || dbState === 'DATABASE DEGRADED') {
+      label = 'DB DEGRADED';
+      color = '#f59e0b';
+      dockText = 'MTPROTO LIVE // DB CONTENTION';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = '⚠️ DB CONTENTION';
     } else if (connState === 'DEGRADED' || tgErr) {
       label = 'DEGRADED';
       color = '#f59e0b';
@@ -16440,7 +16450,12 @@ body.theme-light .kage-skeleton-line::after {
       `WS: ${wsOpen ? 'VERIFIED' : (wsConnecting ? 'CONNECTING' : 'DISCONNECTED')}`,
       `TG: ${connState || h.sync_status || (tgConn ? 'CONNECTED' : 'OFFLINE')}`,
       `API: ${backendHealthy ? 'OK' : 'OFFLINE'}`,
-      `DB: ${dbHealthy ? 'OK' : 'UNAVAILABLE'}`,
+      `DB: ${dbState}`,
+      dbInfo.pool ? `Pool: ${dbInfo.pool.in_use ?? 0}/${dbInfo.pool.max_size ?? 0}` : null,
+      dbInfo.retry_count ? `DB Retries: ${dbInfo.retry_count}` : null,
+      dbInfo.last_successful_query_at ? `DB OK: ${String(dbInfo.last_successful_query_at).substring(11, 19)}` : null,
+      dbInfo.error ? `DB Err: ${dbInfo.error}` : null,
+      dbInfo.recovery_timestamp ? `DB Recovered: ${String(dbInfo.recovery_timestamp).substring(11, 19)}` : null,
       h.failure_class ? `Class: ${h.failure_class}` : null,
       tgErr ? `Detail: ${tgErr}` : null,
       h.last_history_error ? `History: ${h.last_history_error}` : null,
@@ -24211,10 +24226,19 @@ body.theme-light .kage-skeleton-line::after {
       lastBackendHealth = data;
       if (typeof resolveSubsystemIssue === 'function') {
         resolveSubsystemIssue('SERVER', 'Backend API online');
+        const dbInfo = data.database || {};
+        const dbState = String(data.database_state || dbInfo.db_state || (data.database_healthy === false ? 'DATABASE UNAVAILABLE' : (data.database_degraded || dbInfo.degraded ? 'DATABASE DEGRADED' : 'DATABASE CONNECTED'))).toUpperCase();
+        const dbDetail = dbInfo.error || dbInfo.last_error || dbInfo.warning || 'Database connectivity issue';
         if (data.database_healthy === false) {
-          reportSubsystemIssue('DATABASE', 'DATABASE UNAVAILABLE', (data.database && data.database.error) || 'Database health check failed');
+          const dbCode = (dbState === 'DATABASE RECONNECTING' || dbState === 'DATABASE DEGRADED') ? dbState : 'DATABASE UNAVAILABLE';
+          const retryNote = dbInfo.retry_count ? ` (retry #${dbInfo.retry_count})` : '';
+          reportSubsystemIssue('DATABASE', dbCode, `${dbDetail}${retryNote}`);
+        } else if (data.database_degraded || dbInfo.degraded || dbState === 'DATABASE DEGRADED') {
+          reportSubsystemIssue('DATABASE', 'DATABASE DEGRADED', dbInfo.warning || 'Write lock contention active (WAL reads operational)');
         } else {
-          resolveSubsystemIssue('DATABASE', 'Database connection restored');
+          const recAt = dbInfo.recovery_timestamp ? ` at ${String(dbInfo.recovery_timestamp).substring(11, 19)}` : '';
+          const latNote = dbInfo.latency_ms != null ? ` (${dbInfo.latency_ms}ms)` : '';
+          resolveSubsystemIssue('DATABASE', `DATABASE RECOVERED${recAt}${latNote}`);
         }
         if (data.telegram_connected === false || String(data.connection_state || '').toUpperCase() === 'FAILED') {
           reportSubsystemIssue('TELEGRAM', 'TELEGRAM DISCONNECTED', data.last_disconnection_reason || data.telegram_error || 'Telegram MTProto disconnected');
@@ -24555,7 +24579,7 @@ body.theme-light .kage-skeleton-line::after {
         banner.style.borderColor = 'rgba(52,211,153,0.6)';
         banner.style.color = '#a7f3d0';
         banner.setAttribute('data-state', 'RESTORED');
-        const txt = recoveryDetail ? `CONNECTION RESTORED: ${recoveryDetail}` : 'CONNECTION RESTORED';
+        const txt = recoveryDetail ? (recoveryDetail.startsWith('DATABASE RECOVERED') ? recoveryDetail : `CONNECTION RESTORED: ${recoveryDetail}`) : 'CONNECTION RESTORED';
         banner.innerHTML = `<span style="width:8px;height:8px;border-radius:50%;background:#34d399;display:inline-block;flex-shrink:0;"></span><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(txt)}</span>`;
         banner.style.display = 'inline-flex';
         if (_kageRestoreTimer) clearTimeout(_kageRestoreTimer);

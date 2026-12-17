@@ -15,6 +15,7 @@ from core.config import Config
 from core.pg_adapter import (
     PostgresPoolWrapper,
     is_postgres_url,
+    sanitize_db_error,
     translate_sqlite_to_pg,
 )
 
@@ -153,14 +154,129 @@ class DatabaseManager:
         cur.execute(sql, params)
         return cur.fetchall()
 
+    def _ensure_db_telemetry(self) -> None:
+        if hasattr(self, "_db_state"):
+            return
+        self._db_state: str = "DATABASE CONNECTED"
+        self._last_successful_query_at: Optional[str] = None
+        self._last_failed_query_at: Optional[str] = None
+        self._last_error: Optional[str] = None
+        self._last_error_code: Optional[str] = None
+        self._db_retry_count: int = 0
+        self._db_consecutive_failures: int = 0
+        self._recovery_timestamp: Optional[str] = None
+        self._db_was_unhealthy: bool = False
+        self._db_recovered_until_mono: float = 0.0
+
+    @staticmethod
+    def _now_db_iso() -> str:
+        return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+
+    def _record_db_success(self) -> None:
+        if self.backend == "postgres" and self.pg is not None:
+            self.pg._record_success()
+            return
+        self._ensure_db_telemetry()
+        now_iso = self._now_db_iso()
+        now_m = time.monotonic()
+        self._last_successful_query_at = now_iso
+        self._db_consecutive_failures = 0
+        if self._db_was_unhealthy:
+            self._db_was_unhealthy = False
+            self._recovery_timestamp = now_iso
+            self._db_state = "DATABASE RECOVERED"
+            self._db_recovered_until_mono = now_m + 15.0
+            self._last_error = None
+            self._last_error_code = None
+        elif self._db_state == "DATABASE RECOVERED" and now_m < self._db_recovered_until_mono:
+            pass
+        else:
+            self._db_state = "DATABASE CONNECTED"
+            self._last_error = None
+            self._last_error_code = None
+
+    def _record_db_failure(
+        self,
+        exc: Exception,
+        state: Optional[str] = None,
+        increment_retry: bool = False,
+    ) -> Tuple[str, Optional[str]]:
+        if self.backend == "postgres" and self.pg is not None:
+            return self.pg._record_failure(exc, state=state or "DATABASE UNAVAILABLE", increment_retry=increment_retry)
+        self._ensure_db_telemetry()
+        err_msg, code = sanitize_db_error(exc)
+        if not code:
+            errno = getattr(exc, "sqlite_errno", None)
+            errname = getattr(exc, "sqlite_errorname", None)
+            code = str(errname or errno) if (errname or errno) else None
+        low = err_msg.lower()
+        inferred = state or (
+            "DATABASE DEGRADED"
+            if ("locked" in low or "busy" in low or "write lock" in low)
+            else "DATABASE UNAVAILABLE"
+        )
+        self._last_failed_query_at = self._now_db_iso()
+        self._last_error = err_msg
+        self._last_error_code = code
+        self._db_consecutive_failures += 1
+        if increment_retry or inferred == "DATABASE DEGRADED":
+            self._db_retry_count += 1
+        self._db_was_unhealthy = True
+        self._db_recovered_until_mono = 0.0
+        self._db_state = inferred
+        return err_msg, code
+
+    def get_db_status_snapshot(self) -> Dict[str, Any]:
+        if self.backend == "postgres" and self.pg is not None:
+            return self.pg.get_status_snapshot()
+        self._ensure_db_telemetry()
+        lock_busy = False
+        try:
+            lock_busy = bool(self.lock.locked())
+        except Exception:
+            lock_busy = False
+        return {
+            "db_state": self._db_state,
+            "last_successful_query_at": self._last_successful_query_at,
+            "last_failed_query_at": self._last_failed_query_at,
+            "last_error": self._last_error,
+            "error_code": self._last_error_code,
+            "retry_count": int(self._db_retry_count),
+            "consecutive_failures": int(self._db_consecutive_failures),
+            "recovery_timestamp": self._recovery_timestamp,
+            "pool": {
+                "size": 1 if self.conn is not None else 0,
+                "idle": 0 if lock_busy else (1 if self.conn is not None else 0),
+                "in_use": 1 if lock_busy else 0,
+                "max_size": 1,
+            },
+        }
+
+    def _sqlite_ro_probe_sync(self) -> bool:
+        """Non-blocking WAL read-only probe used when write lock is busy during heavy batch commits."""
+        if not self.db_path or str(self.db_path) == ":memory:":
+            return False
+        ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.8)
+        try:
+            ro_conn.execute("SELECT 1").fetchone()
+            return True
+        finally:
+            ro_conn.close()
+
     async def _db_execute(self, sql: str, params: Tuple = (), commit: bool = True) -> int:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.execute(pg_sql, params)
-        return await self._run_sqlite_in_thread(
-            lambda: self._sqlite_execute_sync(self.cursor, self.conn, sql, params, commit=commit)
-        )
+        try:
+            res = await self._run_sqlite_in_thread(
+                lambda: self._sqlite_execute_sync(self.cursor, self.conn, sql, params, commit=commit)
+            )
+            self._record_db_success()
+            return res
+        except Exception as exc:
+            self._record_db_failure(exc)
+            raise
 
     async def _db_executemany(self, sql: str, seq_of_params: List[Tuple], commit: bool = True) -> int:
         if not seq_of_params:
@@ -169,36 +285,60 @@ class DatabaseManager:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.executemany(pg_sql, seq_of_params)
-        return await self._run_sqlite_in_thread(
-            lambda: self._sqlite_executemany_sync(self.cursor, self.conn, sql, seq_of_params, commit=commit)
-        )
+        try:
+            res = await self._run_sqlite_in_thread(
+                lambda: self._sqlite_executemany_sync(self.cursor, self.conn, sql, seq_of_params, commit=commit)
+            )
+            self._record_db_success()
+            return res
+        except Exception as exc:
+            self._record_db_failure(exc)
+            raise
 
     async def _db_insert_id(self, sql: str, params: Tuple = ()) -> int:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql, return_id=True)
             return await self.pg.insert_returning_id(pg_sql, params)
-        return await self._run_sqlite_in_thread(
-            lambda: self._sqlite_insert_id_sync(self.cursor, self.conn, sql, params)
-        )
+        try:
+            res = await self._run_sqlite_in_thread(
+                lambda: self._sqlite_insert_id_sync(self.cursor, self.conn, sql, params)
+            )
+            self._record_db_success()
+            return res
+        except Exception as exc:
+            self._record_db_failure(exc)
+            raise
 
     async def _db_fetchone(self, sql: str, params: Tuple = ()) -> Optional[Tuple]:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.fetchone(pg_sql, params)
-        return await self._run_sqlite_in_thread(
-            lambda: self._sqlite_fetchone_sync(self.cursor, sql, params)
-        )
+        try:
+            res = await self._run_sqlite_in_thread(
+                lambda: self._sqlite_fetchone_sync(self.cursor, sql, params)
+            )
+            self._record_db_success()
+            return res
+        except Exception as exc:
+            self._record_db_failure(exc)
+            raise
 
     async def _db_fetchall(self, sql: str, params: Tuple = ()) -> List[Tuple]:
         if self.backend == "postgres" and self.pg is not None:
             await self._ensure_ready()
             pg_sql = translate_sqlite_to_pg(sql)
             return await self.pg.fetchall(pg_sql, params)
-        return await self._run_sqlite_in_thread(
-            lambda: self._sqlite_fetchall_sync(self.cursor, sql, params)
-        )
+        try:
+            res = await self._run_sqlite_in_thread(
+                lambda: self._sqlite_fetchall_sync(self.cursor, sql, params)
+            )
+            self._record_db_success()
+            return res
+        except Exception as exc:
+            self._record_db_failure(exc)
+            raise
 
     def init_schema(self):
         self.cursor.executescript('''
@@ -6077,9 +6217,17 @@ class DatabaseManager:
                 return {"success": False, "error": str(e)}
 
     async def check_health(self) -> Dict[str, Any]:
-        """Verify live SQLite or PostgreSQL responsiveness, latency, and storage size under lock."""
+        """Verify live SQLite or PostgreSQL responsiveness with lock-contention isolation & telemetry."""
+        self._ensure_db_telemetry()
         if getattr(self, "_closed", False):
-            return {"healthy": False, "backend": self.backend, "error": "Database connection closed"}
+            err = "Database connection closed"
+            return {
+                "healthy": False,
+                "backend": self.backend,
+                "error": err,
+                **self.get_db_status_snapshot(),
+                "db_state": "DATABASE UNAVAILABLE",
+            }
         if self.backend == "postgres" and self.pg is not None:
             res = await self.pg.get_health()
             res["failed_transactions"] = getattr(self, "_failed_transactions", 0)
@@ -6087,30 +6235,87 @@ class DatabaseManager:
                 self._failed_transactions = res["failed_transactions"] + 1
                 res["failed_transactions"] = self._failed_transactions
             return res
+
         t0 = time.perf_counter()
+        db_bytes = os.path.getsize(self.db_path) if (self.db_path and self.db_path != ":memory:" and os.path.exists(self.db_path)) else 0
+        wal_path = f"{self.db_path}-wal"
+        wal_bytes = os.path.getsize(wal_path) if (self.db_path != ":memory:" and os.path.exists(wal_path)) else 0
+
+        lock_acquired = False
         try:
-            async with self.lock:
-                await self._db_fetchone("SELECT 1")
+            await asyncio.wait_for(self.lock.acquire(), timeout=0.8)
+            lock_acquired = True
+            await asyncio.wait_for(self._db_fetchone("SELECT 1"), timeout=1.0)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            db_bytes = os.path.getsize(self.db_path) if (self.db_path and self.db_path != ":memory:" and os.path.exists(self.db_path)) else 0
-            wal_path = f"{self.db_path}-wal"
-            wal_bytes = os.path.getsize(wal_path) if (self.db_path != ":memory:" and os.path.exists(wal_path)) else 0
+            self._record_db_success()
             return {
                 "healthy": True,
+                "degraded": False,
                 "backend": "sqlite",
                 "latency_ms": latency_ms,
                 "db_size_mb": round(db_bytes / (1024 * 1024), 2),
                 "wal_size_mb": round(wal_bytes / (1024 * 1024), 2),
                 "failed_transactions": getattr(self, "_failed_transactions", 0),
+                **self.get_db_status_snapshot(),
             }
-        except Exception as e:
+        except asyncio.TimeoutError as to_err:
+            # Write lock held by a batch commit or WAL checkpoint; run non-blocking WAL read probe
+            if not lock_acquired and self.db_path and str(self.db_path) != ":memory:" and os.path.exists(self.db_path):
+                try:
+                    loop = asyncio.get_running_loop()
+                    ro_ok = await asyncio.wait_for(loop.run_in_executor(None, self._sqlite_ro_probe_sync), timeout=1.0)
+                    if ro_ok:
+                        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                        busy_warn = "Write lock busy (concurrent scan or batch write active)"
+                        self._record_db_failure(TimeoutError(busy_warn), state="DATABASE DEGRADED", increment_retry=False)
+                        snap = self.get_db_status_snapshot()
+                        snap["pool"]["in_use"] = 1
+                        snap["pool"]["idle"] = 0
+                        return {
+                            "healthy": True,
+                            "degraded": True,
+                            "warning": busy_warn,
+                            "backend": "sqlite",
+                            "latency_ms": latency_ms,
+                            "db_size_mb": round(db_bytes / (1024 * 1024), 2),
+                            "wal_size_mb": round(wal_bytes / (1024 * 1024), 2),
+                            "failed_transactions": getattr(self, "_failed_transactions", 0),
+                            **snap,
+                        }
+                except Exception as ro_err:
+                    to_err = ro_err  # fall through to failed state with real probe error
+            err_msg, _ = self._record_db_failure(
+                TimeoutError("SQLite write lock/query timed out (>0.8s)") if not str(to_err) else to_err,
+                state="DATABASE UNAVAILABLE",
+            )
             self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
             return {
                 "healthy": False,
+                "degraded": False,
                 "backend": "sqlite",
-                "error": str(e),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": err_msg,
                 "failed_transactions": self._failed_transactions,
+                **self.get_db_status_snapshot(),
             }
+        except Exception as e:
+            err_msg, _ = self._record_db_failure(e, state="DATABASE UNAVAILABLE")
+            self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
+            return {
+                "healthy": False,
+                "degraded": False,
+                "backend": "sqlite",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "error": err_msg,
+                "failed_transactions": self._failed_transactions,
+                **self.get_db_status_snapshot(),
+            }
+        finally:
+            if lock_acquired:
+                try:
+                    self.lock.release()
+                except RuntimeError:
+                    pass
 
     async def checkpoint_wal(self, mode: str = "PASSIVE") -> Dict[str, Any]:
         """Safely flush WAL frames into the main SQLite database file (no-op on PostgreSQL)."""

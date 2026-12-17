@@ -1235,21 +1235,34 @@ def create_app(engine: SuperBanEngine):
                 status_code=503,
                 content={"status": "shutting_down", "ready": False},
             )
-        db_health: Dict[str, Any] = {"healthy": True}
+        db_health: Dict[str, Any] = {"healthy": True, "db_state": "DATABASE CONNECTED"}
         if engine.db and hasattr(engine.db, "check_health"):
             try:
                 res = engine.db.check_health()
                 db_health = await asyncio.wait_for(res, timeout=2.0) if asyncio.iscoroutine(res) else (res or {"healthy": True})
             except Exception as db_err:
-                db_health = {"healthy": False, "error": str(db_err)}
+                db_health = {
+                    "healthy": False,
+                    "db_state": "DATABASE UNAVAILABLE",
+                    "error": f"{type(db_err).__name__}: {str(db_err).strip() or 'Database readiness check timed out'}",
+                }
         is_ready = bool(db_health.get("healthy", True))
+        is_degraded = bool(db_health.get("degraded", False))
+        db_status_label = "degraded" if (is_ready and is_degraded) else ("ok" if is_ready else "error")
+        ready_status_label = "degraded" if (is_ready and is_degraded) else ("ready" if is_ready else "unavailable")
+        db_state = db_health.get("db_state") or (
+            "DATABASE DEGRADED" if (is_ready and is_degraded) else ("DATABASE CONNECTED" if is_ready else "DATABASE UNAVAILABLE")
+        )
         is_tg = bool(engine.client and hasattr(engine.client, "is_connected") and engine.client.is_connected())
         return JSONResponse(
             status_code=200 if is_ready else 503,
             content={
-                "status": "ready" if is_ready else "degraded",
+                "status": ready_status_label,
                 "ready": is_ready,
-                "database": "ok" if db_health.get("healthy", True) else "error",
+                "database": db_status_label,
+                "db_state": db_state,
+                "db_error": None if is_ready else (db_health.get("error") or "Database health check failed"),
+                "db_warning": db_health.get("warning"),
                 "db_latency_ms": db_health.get("latency_ms"),
                 "telegram_connected": is_tg,
             },
@@ -2785,7 +2798,9 @@ def create_app(engine: SuperBanEngine):
                 base = await engine.db.get_ingestion_health(group_id=group_id)
             except Exception as db_err:
                 base["status"] = "DEGRADED"
-                base["database_error"] = str(db_err)
+                base["database_error"] = f"{type(db_err).__name__}: {str(db_err).strip() or 'Ingestion health query failed'}"
+        if engine.db and hasattr(engine.db, "get_db_status_snapshot"):
+            base["database_health"] = engine.db.get_db_status_snapshot()
 
         metrics = getattr(engine, "sync_metrics", {}) if hasattr(engine, "sync_metrics") else {}
         sentinel_obj = getattr(engine, "sentinel", None)
@@ -4675,14 +4690,42 @@ def create_app(engine: SuperBanEngine):
             sync_status = "LIVE"
 
         # Detailed observability metrics (Server, DB, Telegram, Real-Time, Background Jobs)
-        db_health: Dict[str, Any] = {"healthy": bool(engine.db)}
+        db_snapshot: Dict[str, Any] = (
+            engine.db.get_db_status_snapshot()
+            if (engine.db and hasattr(engine.db, "get_db_status_snapshot"))
+            else {}
+        )
+        db_health: Dict[str, Any] = {"healthy": bool(engine.db), **db_snapshot}
         if engine.db and hasattr(engine.db, "check_health"):
             try:
                 res = engine.db.check_health()
-                if asyncio.iscoroutine(res):
-                    db_health = await asyncio.wait_for(res, timeout=2.0)
+                checked = await asyncio.wait_for(res, timeout=2.0) if asyncio.iscoroutine(res) else (res or {})
+                if isinstance(checked, dict):
+                    db_health = {**db_snapshot, **checked}
             except Exception as db_e:
-                db_health = {"healthy": False, "error": str(db_e)}
+                err_txt = f"{type(db_e).__name__}: {str(db_e).strip() or 'Database health check timed out (>2.0s)'}"
+                db_health = {
+                    **db_snapshot,
+                    "healthy": False,
+                    "degraded": False,
+                    "db_state": "DATABASE UNAVAILABLE",
+                    "error": err_txt,
+                }
+        db_is_healthy = bool(db_health.get("healthy", False))
+        db_is_degraded = bool(db_health.get("degraded", False))
+        if not db_is_healthy and not db_health.get("error"):
+            db_health["error"] = "Database connectivity check returned unhealthy"
+        db_state = db_health.get("db_state") or (
+            "DATABASE DEGRADED" if (db_is_healthy and db_is_degraded) else ("DATABASE CONNECTED" if db_is_healthy else "DATABASE UNAVAILABLE")
+        )
+        db_health["db_state"] = db_state
+
+        # If Sentinel flagged pending DB gap reconciliation (after retry queue overflow) and DB just recovered, trigger background reconciliation
+        sentinel_obj = getattr(engine, "sentinel", None)
+        if db_is_healthy and not db_is_degraded and sentinel_obj and getattr(sentinel_obj, "_needs_db_gap_reconcile", False):
+            sentinel_obj._needs_db_gap_reconcile = False
+            if hasattr(engine, "reconcile_recent_group_gaps") and hasattr(engine, "_track_bg_task"):
+                engine._track_bg_task(engine.reconcile_recent_group_gaps(max_groups=12, page_limit=200))
 
         try:
             if hasattr(engine, "get_process_rss_mb"):
@@ -4713,9 +4756,11 @@ def create_app(engine: SuperBanEngine):
             "telegram_authorized": is_auth,
             "telegram_error": tg_err,
             "connection_state": conn_state,
-            "database_healthy": bool(db_health.get("healthy", False)),
+            "database_healthy": db_is_healthy,
+            "database_degraded": db_is_degraded,
+            "database_state": db_state,
             "ws_broadcast_healthy": len(connected_clients) > 0,
-            "backend_healthy": bool(db_health.get("healthy", True)) and not app_metrics.get("shutting_down"),
+            "backend_healthy": not app_metrics.get("shutting_down"),
             "active_jobs_count": total_active_jobs,
             "active_scans": active_scans,
             "active_siphons": active_siphons,
