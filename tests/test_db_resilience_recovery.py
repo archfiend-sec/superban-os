@@ -566,7 +566,7 @@ class DatabaseResilienceAndRecoveryTests(unittest.IsolatedAsyncioTestCase):
             main_script,
         )
         m_poll = re.search(
-            r"(async function pollSystemHealth\(\) \{[\s\S]*?beDot\.className = \"health-dot error\";\s*\}\s*\}\s*\})",
+            r"(let _kageHealthConsecutiveErrors = 0;[\s\S]*?finally \{\s*_kageHealthPollInFlight = false;\s*\}\s*\})",
             main_script,
         )
         self.assertIsNotNone(m_banner)

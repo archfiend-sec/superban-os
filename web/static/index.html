@@ -16365,6 +16365,8 @@ body.theme-light .kage-skeleton-line::after {
     const tgErr = h.telegram_error;
     const connState = String(h.connection_state || '').toUpperCase();
     const backendHealthy = h.backend_healthy !== false;
+    const backendDegraded = Boolean(h.backend_degraded);
+    const serverState = String(h.server_state || '').toUpperCase();
     const dbHealthy = h.database_healthy !== false;
     const dbInfo = h.database || {};
     const dbDegraded = Boolean(h.database_degraded || dbInfo.degraded);
@@ -16382,12 +16384,18 @@ body.theme-light .kage-skeleton-line::after {
       dockText = 'MTPROTO SENSOR // STANDBY';
       dotClass = 'hud-pulse-dot-green status-degraded';
       healthBadgeText = '🔒 SYNC: LOCKED';
-    } else if (!backendHealthy) {
+    } else if (!backendHealthy || serverState === 'SERVER OFFLINE') {
       label = 'SERVER OFFLINE';
       color = '#ef4444';
       dockText = 'KAGE SERVER // OFFLINE';
       dotClass = 'hud-pulse-dot-green status-offline';
       healthBadgeText = '⚠️ SERVER OFFLINE';
+    } else if (serverState === 'SERVER RECONNECTING') {
+      label = 'SERVER RETRY';
+      color = '#f59e0b';
+      dockText = 'KAGE SERVER // RECONNECTING';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = '↻ SERVER RETRYING';
     } else if (!dbHealthy) {
       const isDbRetry = dbState === 'DATABASE RECONNECTING' || dbState === 'DATABASE DEGRADED';
       label = isDbRetry ? dbState.replace('DATABASE ', 'DB ') : 'DB UNAVAILABLE';
@@ -16431,6 +16439,12 @@ body.theme-light .kage-skeleton-line::after {
       dockText = 'MTPROTO LIVE // DB CONTENTION';
       dotClass = 'hud-pulse-dot-green status-degraded';
       healthBadgeText = '⚠️ DB CONTENTION';
+    } else if (backendDegraded || serverState === 'SERVER DEGRADED') {
+      label = 'API DEGRADED';
+      color = '#f59e0b';
+      dockText = 'KAGE SERVER // TELEMETRY DELAYED';
+      dotClass = 'hud-pulse-dot-green status-degraded';
+      healthBadgeText = '⚠️ API: DEGRADED';
     } else if (connState === 'DEGRADED' || tgErr) {
       label = 'DEGRADED';
       color = '#f59e0b';
@@ -24211,19 +24225,71 @@ body.theme-light .kage-skeleton-line::after {
   // ==========================================
   // COMPACT SYSTEM HEALTH MONITOR
   // ==========================================
+  let _kageHealthConsecutiveErrors = 0;
+  let _kageHealthPollInFlight = false;
+
+  async function _probeBackendLiveness() {
+    try {
+      let ctrl = null;
+      let tid = null;
+      const opts = { headers: { 'X-Correlation-ID': 'live_' + Math.random().toString(36).slice(2, 8) } };
+      if (typeof AbortController !== 'undefined') {
+        ctrl = new AbortController();
+        opts.signal = ctrl.signal;
+        tid = setTimeout(() => ctrl.abort(), 4500);
+      }
+      try {
+        const probeFn = typeof _rawFetch === 'function' ? _rawFetch : fetch;
+        const r = await probeFn('/health/live', opts);
+        if (!r || !r.ok) return false;
+        const body = await r.json().catch(() => null);
+        return Boolean(body && body.status === 'alive');
+      } finally {
+        if (tid) clearTimeout(tid);
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function pollSystemHealth() {
     if (!isOwnerVerified) return;
     if (document.hidden) return;
+    if (_kageHealthPollInFlight) return;
+    _kageHealthPollInFlight = true;
     try {
       const res = await fetch('/api/system/health');
       if (!res.ok) {
-        if (res.status >= 502 && res.status <= 504 && typeof reportSubsystemIssue === 'function') {
-          reportSubsystemIssue('SERVER', 'SERVER RECONNECTING', `Backend health check returned HTTP ${res.status} — retrying...`);
+        const liveOk = (res.status >= 500) ? await _probeBackendLiveness() : false;
+        if (liveOk) {
+          _kageHealthConsecutiveErrors = 0;
+          lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: true, backend_degraded: true, server_state: 'SERVER DEGRADED' };
+          if (typeof reportSubsystemIssue === 'function') {
+            reportSubsystemIssue('SERVER', 'SERVER DEGRADED', `API server online; health endpoint returned HTTP ${res.status}`);
+          }
+          const beStatus = document.getElementById('health-backend-status');
+          const beDot = document.getElementById('health-be-dot');
+          if (beStatus && beDot) {
+            beStatus.innerText = "API: DEGRADED";
+            beDot.className = "health-dot idle";
+          }
+          updateWiretapSyncStatusUI();
+          return;
+        }
+        if (res.status >= 502 && res.status <= 504) {
+          _kageHealthConsecutiveErrors++;
+          const stCode = _kageHealthConsecutiveErrors >= 3 ? 'SERVER OFFLINE' : 'SERVER RECONNECTING';
+          lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: _kageHealthConsecutiveErrors < 3, backend_degraded: true, server_state: stCode };
+          if (typeof reportSubsystemIssue === 'function') {
+            reportSubsystemIssue('SERVER', stCode, `Backend health check returned HTTP ${res.status} — retrying...`);
+          }
+          updateWiretapSyncStatusUI();
         }
         return;
       }
       const data = await res.json();
-      lastBackendHealth = data;
+      _kageHealthConsecutiveErrors = 0;
+      lastBackendHealth = { ...data, backend_degraded: false, server_state: 'CONNECTED' };
       if (typeof resolveSubsystemIssue === 'function') {
         resolveSubsystemIssue('SERVER', 'Backend API online');
         const dbInfo = data.database || {};
@@ -24310,20 +24376,59 @@ body.theme-light .kage-skeleton-line::after {
         }
       }
     } catch (e) {
-      lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: false };
+      if (document.hidden) return;
+      if (navigator.onLine === false) {
+        _kageHealthConsecutiveErrors = 3;
+        lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: false, server_state: 'SERVER OFFLINE' };
+        if (typeof reportSubsystemIssue === 'function') {
+          reportSubsystemIssue('SERVER', 'SERVER OFFLINE', 'Browser network offline — waiting for connection...');
+        }
+        updateWiretapSyncStatusUI();
+        return;
+      }
+      const liveOk = await _probeBackendLiveness();
+      if (liveOk) {
+        _kageHealthConsecutiveErrors = 0;
+        lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: true, backend_degraded: true, server_state: 'SERVER DEGRADED' };
+        if (typeof reportSubsystemIssue === 'function') {
+          reportSubsystemIssue('SERVER', 'SERVER DEGRADED', `Health check delayed (${e?.name || 'Timeout'}) — API process alive`);
+        }
+        updateWiretapSyncStatusUI();
+        const beStatus = document.getElementById('health-backend-status');
+        const beDot = document.getElementById('health-be-dot');
+        if (beStatus && beDot) {
+          beStatus.innerText = "API: DEGRADED";
+          beDot.className = "health-dot idle";
+        }
+        return;
+      }
+      _kageHealthConsecutiveErrors++;
+      if (_kageHealthConsecutiveErrors === 1) {
+        await new Promise((r) => setTimeout(r, 900));
+        if (await _probeBackendLiveness()) {
+          _kageHealthConsecutiveErrors = 0;
+          return;
+        }
+        _kageHealthConsecutiveErrors = 2;
+      }
+      const isDown = _kageHealthConsecutiveErrors >= 3;
+      const srvState = isDown ? 'SERVER OFFLINE' : 'SERVER RECONNECTING';
+      lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: !isDown, backend_degraded: true, server_state: srvState };
       if (typeof reportSubsystemIssue === 'function') {
-        const offlineMsg = navigator.onLine === false
-          ? 'Browser network offline — waiting for connection...'
-          : 'KAGE API server unreachable — reconnecting...';
-        reportSubsystemIssue('SERVER', navigator.onLine === false ? 'SERVER OFFLINE' : 'SERVER RECONNECTING', offlineMsg);
+        const msg = isDown
+          ? `KAGE API server offline (unreachable x${_kageHealthConsecutiveErrors}) — waiting for recovery...`
+          : `KAGE API server unreachable (${e?.message || e?.name || 'network error'}) — reconnecting...`;
+        reportSubsystemIssue('SERVER', srvState, msg);
       }
       updateWiretapSyncStatusUI();
       const beStatus = document.getElementById('health-backend-status');
       const beDot = document.getElementById('health-be-dot');
       if (beStatus && beDot) {
-        beStatus.innerText = "API: DOWN";
-        beDot.className = "health-dot error";
+        beStatus.innerText = isDown ? "API: DOWN" : "API: RETRY";
+        beDot.className = isDown ? "health-dot error" : "health-dot idle";
       }
+    } finally {
+      _kageHealthPollInFlight = false;
     }
   }
 
@@ -24646,6 +24751,7 @@ body.theme-light .kage-skeleton-line::after {
 
     const urlStr = typeof url === 'string' ? url : (url && url.url) || '';
     const isHistoryReq = urlStr.startsWith('/api/messages?') || urlStr.includes('/api/messages/history');
+    const isHealthProbe = urlStr.startsWith('/api/system/health') || urlStr.startsWith('/health');
     const isLongRunning = urlStr.includes('/audio_stream') || urlStr.includes('/export/') || urlStr.includes('/recording/') || urlStr.includes('/upload_') || urlStr.includes('/scan') || urlStr.includes('/deep_scan');
     let abortCtrl = null;
     let timeoutTid = null;
@@ -24659,7 +24765,7 @@ body.theme-light .kage-skeleton-line::after {
     let response;
     try {
       response = await _rawFetch(url, nextOpts);
-      if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/')) {
+      if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/') && !isHealthProbe) {
         if (isHistoryReq) {
           reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `History endpoint returned HTTP ${response.status} [${reqCorrId}]`);
         } else {
@@ -24688,7 +24794,7 @@ body.theme-light .kage-skeleton-line::after {
         // Caller-initiated AbortError (e.g. history timeout or group switch) must NOT declare the server offline
         throw fetchErr;
       }
-      if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/')) {
+      if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/') && !isHealthProbe) {
         if (isHistoryReq) {
           reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `${fetchErr?.message || 'History request failed'} [${reqCorrId}]`);
         } else {

@@ -73,6 +73,8 @@ class SentinelShield:
         self._retry_max_attempts: int = 10
         self._needs_db_gap_reconcile: bool = False
         self._retry_worker_task = None
+        self._activity_buffer: Dict[Tuple[int, int, int], int] = defaultdict(int)
+        self._activity_flush_task = None
         self._ensure_retry_worker()
 
         self.event_callbacks: List[Callable[[Dict[str, Any]], Any]] = []
@@ -114,8 +116,19 @@ class SentinelShield:
         return task
 
     async def shutdown(self, timeout: float = 3.0):
-        """Gracefully detach handlers, drain retry queue briefly, and cancel background tasks."""
+        """Gracefully detach handlers, drain retry queue briefly, flush buffered activity, and cancel background tasks."""
         self.detach_client(self.client)
+        if self._activity_flush_task and not self._activity_flush_task.done():
+            self._activity_flush_task.cancel()
+            try:
+                await asyncio.wait_for(self._activity_flush_task, timeout=0.5)
+            except Exception:
+                pass
+        if getattr(self, "_activity_buffer", None):
+            try:
+                await asyncio.wait_for(self._flush_activity_buffer(), timeout=min(1.0, timeout))
+            except Exception:
+                pass
         if self._retry_worker_task and not self._retry_worker_task.done():
             try:
                 if not self._ingestion_retry_queue.empty():
@@ -136,6 +149,44 @@ class SentinelShield:
             except Exception:
                 pass
         self._bg_tasks.clear()
+
+    def _buffer_activity(self, group_id: int, hour: int, day: int) -> None:
+        if not self.db or not group_id:
+            return
+        self._activity_buffer[(int(group_id), int(hour), int(day))] += 1
+        if len(self._activity_buffer) >= 50:
+            self._spawn_guarded_task(self._flush_activity_buffer())
+        elif not self._activity_flush_task or self._activity_flush_task.done():
+            try:
+                loop = asyncio.get_running_loop()
+                if loop and loop.is_running():
+                    self._activity_flush_task = asyncio.create_task(self._activity_flush_loop())
+            except RuntimeError:
+                pass
+
+    async def _flush_activity_buffer(self) -> None:
+        if not self.db or not self._activity_buffer:
+            return
+        snapshot = dict(self._activity_buffer)
+        self._activity_buffer.clear()
+        try:
+            if hasattr(self.db, "batch_record_activity"):
+                await asyncio.wait_for(self.db.batch_record_activity(snapshot), timeout=3.0)
+            elif hasattr(self.db, "record_activity"):
+                for (gid, hr, dy), inc in snapshot.items():
+                    await self.db.record_activity(gid, hr, dy, increment=inc)
+        except Exception:
+            pass
+
+    async def _activity_flush_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(3.0)
+                if not self._activity_buffer:
+                    break
+                await self._flush_activity_buffer()
+        except asyncio.CancelledError:
+            pass
 
     def _ensure_retry_worker(self):
         if self._retry_worker_task and not self._retry_worker_task.done():
@@ -927,10 +978,10 @@ class SentinelShield:
                         group_id = peer.user_id
             group_id = group_id or 0
 
-            # Record activity for analytics heatmap in background (never blocks)
+            # Buffer analytics heatmap increments (flushed in batch every ~3s instead of 1 transaction per message)
             now_dt = time.localtime()
             if self.db and group_id:
-                self._spawn_guarded_task(self.db.record_activity(group_id, now_dt.tm_hour, now_dt.tm_wday))
+                self._buffer_activity(group_id, now_dt.tm_hour, now_dt.tm_wday)
 
             sender = getattr(event, 'sender', None)
             raw_sid = getattr(event, 'sender_id', None)
@@ -1679,9 +1730,9 @@ class SentinelShield:
         try:
             # 1. Replies
             if event.is_reply:
-                reply_msg = await event.get_reply_message()
+                reply_msg = await asyncio.wait_for(event.get_reply_message(), timeout=3.0)
                 if reply_msg and reply_msg.sender_id and reply_msg.sender_id != source_user_id:
-                    reply_sender = await reply_msg.get_sender()
+                    reply_sender = await asyncio.wait_for(reply_msg.get_sender(), timeout=3.0)
                     target_name = ""
                     if reply_sender:
                         fn = getattr(reply_sender, 'first_name', '') or ''

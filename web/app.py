@@ -465,10 +465,10 @@ def create_app(engine: SuperBanEngine):
             OPERATOR_SESSIONS[token] = owner_sess
             return owner_sess
 
-        # Layer 2: SQLite database persistence (re-hydrate across container restarts/sleeps)
+        # Layer 2: SQLite/PG database persistence (bounded wait so health/middleware never hang)
         if engine.db:
             try:
-                db_sess = await engine.db.get_web_session(token)
+                db_sess = await asyncio.wait_for(engine.db.get_web_session(token), timeout=2.5)
                 if db_sess and db_sess.get("expires", 0) >= now:
                     sess_data = {
                         "username": db_sess["username"],
@@ -1747,8 +1747,8 @@ def create_app(engine: SuperBanEngine):
     @app.get("/api/status")
     async def get_status():
         try:
-            is_auth = await engine.client.is_user_authorized()
-            me = await engine.client.get_me() if is_auth else None
+            is_auth = await asyncio.wait_for(engine.client.is_user_authorized(), timeout=4.0)
+            me = await asyncio.wait_for(engine.client.get_me(), timeout=4.0) if is_auth else None
             if me:
                 engine._me_id = me.id
                 if hasattr(engine, 'sentinel') and engine.sentinel:
@@ -1773,14 +1773,14 @@ def create_app(engine: SuperBanEngine):
         try:
             if not engine.client.is_connected():
                 if hasattr(engine, "ensure_connected"):
-                    await engine.ensure_connected()
+                    await asyncio.wait_for(engine.ensure_connected(), timeout=6.0)
                 else:
-                    await engine.client.connect()
+                    await asyncio.wait_for(engine.client.connect(), timeout=6.0)
         except Exception as e:
             logger.warning(f"Engine client auto-connect in get_dialogs: {e}")
 
         try:
-            is_auth = await engine.client.is_user_authorized()
+            is_auth = await asyncio.wait_for(engine.client.is_user_authorized(), timeout=4.0)
         except Exception as e:
             logger.warning(f"is_user_authorized check failed: {e}")
             is_auth = False
@@ -1796,7 +1796,7 @@ def create_app(engine: SuperBanEngine):
             )
 
         try:
-            groups = await engine.get_dialogs()
+            groups = await asyncio.wait_for(engine.get_dialogs(), timeout=12.0)
             group_list = [{"id": g["id"], "title": g["title"], "members_count": g["members_count"]} for g in groups]
             return JSONResponse(
                 status_code=200,
@@ -3089,7 +3089,7 @@ def create_app(engine: SuperBanEngine):
             raise HTTPException(status_code=404, detail="No active voice chat audio stream found on server")
 
         async def stream_generator():
-            silence_block = get_mp3_silence_chunk()
+            silence_block = _SILENCE_CACHE if _SILENCE_CACHE is not None else await asyncio.to_thread(get_mp3_silence_chunk)
             f = None
             try:
                 # 1. Connect to audio buffer file with MP3 frame alignment
@@ -4641,7 +4641,7 @@ def create_app(engine: SuperBanEngine):
         is_auth = bool(metrics.get("telegram_authorized", False))
         if is_conn and not is_auth and hasattr(engine.client, "is_user_authorized"):
             try:
-                is_auth = bool(await asyncio.wait_for(engine.client.is_user_authorized(), timeout=1.5))
+                is_auth = bool(await asyncio.wait_for(engine.client.is_user_authorized(), timeout=1.0))
                 metrics["telegram_authorized"] = is_auth
             except Exception as ae:
                 metrics["telegram_error"] = f"{type(ae).__name__}: {ae}"
@@ -4652,16 +4652,18 @@ def create_app(engine: SuperBanEngine):
         active_dispatches = len(getattr(engine, "active_dispatch_tasks", {}))
         total_active_jobs = active_scans + active_siphons + active_dispatches
 
-        # Retrieve last message timestamp via thread-safe locked DB lookup
+        # Retrieve last message timestamp via non-blocking WAL lookup (bounded 1.0s)
         last_sync = "Live"
         if engine.db:
             try:
                 if hasattr(engine.db, "get_latest_ingestion_timestamp"):
-                    ts = await engine.db.get_latest_ingestion_timestamp()
+                    ts = await asyncio.wait_for(engine.db.get_latest_ingestion_timestamp(), timeout=1.0)
                     if ts:
                         last_sync = ts
             except Exception:
-                pass
+                last_pers = metrics.get("last_message_persisted_at")
+                if isinstance(last_pers, (int, float)) and last_pers > 0:
+                    last_sync = datetime.fromtimestamp(last_pers, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         tg_err = metrics.get("telegram_error")
         conn_state = metrics.get("connection_state")

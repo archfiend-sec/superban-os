@@ -5,6 +5,7 @@ import re
 import sqlite3
 import json
 import logging
+import threading
 import time
 import weakref
 from datetime import datetime, timezone, timedelta
@@ -46,6 +47,11 @@ class DatabaseManager:
         self._loop_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._fallback_lock: Optional[asyncio.Lock] = None
         self._sqlite_executor: Optional[ThreadPoolExecutor] = None
+        self._ro_executor: Optional[ThreadPoolExecutor] = None
+        self._ro_conn: Optional[sqlite3.Connection] = None
+        self._ro_lock = threading.Lock()
+        self._watchlist_cache: Dict[bool, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._siphon_cache: Optional[Tuple[float, List[Dict[str, Any]]]] = None
 
         if self.backend == "postgres":
             self.db_path = "postgresql"
@@ -57,6 +63,7 @@ class DatabaseManager:
             self.db_path = str(resolved_path or DB_FILE)
             self.pg = None
             self._sqlite_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kage_sqlite")
+            self._ro_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kage_sqlite_ro")
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
             self.cursor = self.conn.cursor()
 
@@ -252,16 +259,95 @@ class DatabaseManager:
             },
         }
 
+    def _has_file_wal_reader(self) -> bool:
+        return bool(
+            self.backend == "sqlite"
+            and not getattr(self, "_closed", False)
+            and getattr(self, "db_path", None)
+            and str(self.db_path) != ":memory:"
+            and os.path.exists(self.db_path)
+            and getattr(self, "_ro_executor", None) is not None
+        )
+
+    def _get_or_open_ro_conn_sync(self) -> sqlite3.Connection:
+        if self._ro_conn is None:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False, timeout=1.5)
+            conn.execute("PRAGMA query_only=ON;")
+            conn.execute("PRAGMA busy_timeout=1500;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            self._ro_conn = conn
+        return self._ro_conn
+
+    def _reset_ro_conn_sync(self) -> None:
+        old = getattr(self, "_ro_conn", None)
+        self._ro_conn = None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+
     def _sqlite_ro_probe_sync(self) -> bool:
         """Non-blocking WAL read-only probe used when write lock is busy during heavy batch commits."""
         if not self.db_path or str(self.db_path) == ":memory:":
             return False
-        ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.8)
-        try:
-            ro_conn.execute("SELECT 1").fetchone()
-            return True
-        finally:
-            ro_conn.close()
+        with self._ro_lock:
+            try:
+                conn = self._get_or_open_ro_conn_sync()
+                conn.execute("SELECT 1").fetchone()
+                return True
+            except Exception:
+                self._reset_ro_conn_sync()
+                ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.8)
+                try:
+                    ro_conn.execute("SELECT 1").fetchone()
+                    return True
+                finally:
+                    ro_conn.close()
+
+    async def _ro_fetchone(self, sql: str, params: Tuple = ()) -> Optional[Tuple]:
+        """Execute a pure read query on WAL mode=ro without contending with write lock self.lock."""
+        if self._has_file_wal_reader():
+            ex = self._ro_executor
+            loop = asyncio.get_running_loop()
+
+            def _run():
+                with self._ro_lock:
+                    try:
+                        conn = self._get_or_open_ro_conn_sync()
+                        return conn.execute(sql, params).fetchone()
+                    except Exception:
+                        self._reset_ro_conn_sync()
+                        raise
+
+            try:
+                return await asyncio.wait_for(loop.run_in_executor(ex, _run), timeout=1.5)
+            except Exception:
+                pass
+        async with self.lock:
+            return await self._db_fetchone(sql, params)
+
+    async def _ro_fetchall(self, sql: str, params: Tuple = ()) -> List[Tuple]:
+        """Execute a pure read list query on WAL mode=ro without contending with write lock self.lock."""
+        if self._has_file_wal_reader():
+            ex = self._ro_executor
+            loop = asyncio.get_running_loop()
+
+            def _run():
+                with self._ro_lock:
+                    try:
+                        conn = self._get_or_open_ro_conn_sync()
+                        return conn.execute(sql, params).fetchall()
+                    except Exception:
+                        self._reset_ro_conn_sync()
+                        raise
+
+            try:
+                return await asyncio.wait_for(loop.run_in_executor(ex, _run), timeout=2.0)
+            except Exception:
+                pass
+        async with self.lock:
+            return await self._db_fetchall(sql, params)
 
     async def _db_execute(self, sql: str, params: Tuple = (), commit: bool = True) -> int:
         if self.backend == "postgres" and self.pg is not None:
@@ -1395,6 +1481,28 @@ class DatabaseManager:
                 "confidence": r[4], "reason": r[5], "action_taken": r[6], "timestamp": str(r[7])
             } for r in rows]
 
+    async def batch_record_activity(self, counts: Dict[Tuple[int, int, int], int]):
+        """Flush aggregated activity heatmap deltas in a single short lock/transaction."""
+        if not counts:
+            return
+        items = [
+            (int(gid), int(hr), int(day), int(inc), int(inc))
+            for (gid, hr, day), inc in counts.items()
+            if gid and int(inc or 0) > 0
+        ]
+        if not items:
+            return
+        async with self.lock:
+            try:
+                await self._db_executemany(
+                    '''INSERT INTO activity_analytics (group_id, hour, day, message_count)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(group_id, hour, day) DO UPDATE SET message_count = activity_analytics.message_count + excluded.message_count''',
+                    [(g, h, d, c) for g, h, d, c, _ in items],
+                )
+            except Exception:
+                pass
+
     async def record_activity(self, group_id: int, hour: int, day: int, increment: int = 1):
         async with self.lock:
             try:
@@ -2152,8 +2260,19 @@ class DatabaseManager:
             row_d = await self._db_fetchone("SELECT COUNT(*) FROM intercepted_messages WHERE is_deleted = 1" + (f" AND group_id IN ({gid_placeholders})" if group_id else ""), tuple(params) if group_id else ())
             total_deletions = (row_d[0] or 0) if row_d else 0
 
-            row_l = await self._db_fetchone(f"SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages{where_gid}", tuple(params))
-            last_ingestion = row_l[0] if row_l else None
+            # O(1) bounded tail lookup instead of full-table MAX(COALESCE(...)) scan
+            max_id_row = await self._db_fetchone(f"SELECT MAX(id) FROM intercepted_messages{where_gid}", tuple(params))
+            max_id_val = int(max_id_row[0] or 0) if (max_id_row and max_id_row[0]) else 0
+            if max_id_val > 0:
+                tail_floor = max(0, max_id_val - 200)
+                tail_where = (where_gid + " AND id >= ?") if where_gid else " WHERE id >= ?"
+                row_l = await self._db_fetchone(
+                    f"SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages{tail_where}",
+                    tuple([*params, tail_floor]),
+                )
+                last_ingestion = row_l[0] if row_l else None
+            else:
+                last_ingestion = None
 
             row_f = await self._db_fetchone("SELECT COUNT(*) FROM message_ingestion_audit WHERE status = 'failed'")
             total_failures = (row_f[0] or 0) if row_f else 0
@@ -2880,6 +2999,7 @@ class DatabaseManager:
                 VALUES (?, ?, ?, 0, ?, ?, ?)''',
                 (t_type, val_clean, str(note).strip()[:250], 1 if is_active else 0, now_dt, now_dt)
             )
+            self._watchlist_cache.clear()
             return {
                 "id": new_id,
                 "target_type": t_type,
@@ -2931,6 +3051,7 @@ class DatabaseManager:
                 WHERE id = ?''',
                 (new_val, new_note, new_active, now_dt, item_id)
             )
+            self._watchlist_cache.clear()
             return {
                 "id": item_id,
                 "target_type": cur_type,
@@ -2952,6 +3073,7 @@ class DatabaseManager:
             new_active = 0 if cur_active else 1
             now_dt = datetime.now()
             await self._db_execute('UPDATE surveillance_watchlists SET is_active = ?, updated_at = ? WHERE id = ?', (new_active, now_dt, item_id))
+            self._watchlist_cache.clear()
             return {
                 "id": item_id,
                 "target_type": row[1],
@@ -2964,28 +3086,35 @@ class DatabaseManager:
             }
 
     async def get_watchlist(self, include_inactive: bool = True) -> List[Dict[str, Any]]:
-        """Fetch surveillance watchlist rules with active state."""
-        async with self.lock:
-            sql = 'SELECT id, target_type, value, note, alert_count, COALESCE(is_active, 1), created_at, updated_at FROM surveillance_watchlists'
-            if not include_inactive:
-                sql += ' WHERE COALESCE(is_active, 1) = 1'
-            sql += ' ORDER BY id DESC'
-            rows = await self._db_fetchall(sql)
-            return [{
-                "id": r[0],
-                "target_type": r[1],
-                "value": r[2],
-                "note": r[3] or "",
-                "alert_count": r[4] or 0,
-                "is_active": bool(r[5]),
-                "created_at": str(r[6]),
-                "updated_at": str(r[7] if len(r) > 7 and r[7] else r[6])
-            } for r in rows]
+        """Fetch surveillance watchlist rules with active state and short read cache."""
+        cache_k = bool(include_inactive)
+        now_m = time.monotonic()
+        cached = self._watchlist_cache.get(cache_k)
+        if cached and (now_m - cached[0]) < 15.0:
+            return list(cached[1])
+        sql = 'SELECT id, target_type, value, note, alert_count, COALESCE(is_active, 1), created_at, updated_at FROM surveillance_watchlists'
+        if not include_inactive:
+            sql += ' WHERE COALESCE(is_active, 1) = 1'
+        sql += ' ORDER BY id DESC'
+        rows = await self._ro_fetchall(sql)
+        items = [{
+            "id": r[0],
+            "target_type": r[1],
+            "value": r[2],
+            "note": r[3] or "",
+            "alert_count": r[4] or 0,
+            "is_active": bool(r[5]),
+            "created_at": str(r[6]),
+            "updated_at": str(r[7] if len(r) > 7 and r[7] else r[6])
+        } for r in rows]
+        self._watchlist_cache[cache_k] = (time.monotonic(), items)
+        return list(items)
 
     async def delete_watchlist_item(self, item_id: int) -> bool:
         """Remove a watchlist rule and keep associated alert history intact."""
         async with self.lock:
             rc = await self._db_execute('DELETE FROM surveillance_watchlists WHERE id = ?', (item_id,))
+            self._watchlist_cache.clear()
             return rc > 0
 
     async def log_surveillance_alert(self, watchlist_id: Optional[int], target_type: str, trigger_val: str,
@@ -3021,6 +3150,7 @@ class DatabaseManager:
                         'UPDATE surveillance_watchlists SET alert_count = alert_count + 1 WHERE id = ?',
                         (watchlist_id,)
                     )
+                    self._watchlist_cache.clear()
                 return alert_id
             except Exception as e:
                 logger.debug(f"Error logging surveillance alert: {e}")
@@ -3288,14 +3418,28 @@ class DatabaseManager:
                 pass
 
     async def get_latest_ingestion_timestamp(self) -> Optional[str]:
-        """Thread-safe lookup of most recent intercepted message timestamp."""
-        async with self.lock:
-            try:
-                row = await self._db_fetchone("SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages")
-                if row and row[0]:
-                    return str(row[0])
-            except Exception as e:
-                logger.debug(f"get_latest_ingestion_timestamp error: {e}")
+        """O(1) non-blocking lookup of most recent intercepted message or checkpoint timestamp."""
+        try:
+            cands: List[str] = []
+            cp_row = await self._ro_fetchone(
+                "SELECT MAX(last_ingestion_timestamp) FROM message_ingestion_checkpoints WHERE last_ingestion_timestamp IS NOT NULL"
+            )
+            if cp_row and cp_row[0]:
+                cands.append(str(cp_row[0]))
+            max_id_row = await self._ro_fetchone("SELECT MAX(id) FROM intercepted_messages")
+            max_id_val = int(max_id_row[0] or 0) if (max_id_row and max_id_row[0]) else 0
+            if max_id_val > 0:
+                tail_floor = max(0, max_id_val - 200)
+                tail_row = await self._ro_fetchone(
+                    "SELECT MAX(COALESCE(ingestion_timestamp, date_sent)) FROM intercepted_messages WHERE id >= ?",
+                    (tail_floor,),
+                )
+                if tail_row and tail_row[0]:
+                    cands.append(str(tail_row[0]))
+            if cands:
+                return max(cands)
+        except Exception as e:
+            logger.debug(f"get_latest_ingestion_timestamp error: {e}")
         return None
 
     async def get_top_reputation_group_for_user(self, user_id: int) -> Optional[int]:
@@ -3803,6 +3947,7 @@ class DatabaseManager:
                 VALUES (?, ?, ?, ?, 1, 0, ?)''',
                 (rule_name, match_type, match_value, destination, now_dt)
             )
+            self._siphon_cache = None
             return {
                 "id": new_id,
                 "rule_name": rule_name,
@@ -3815,27 +3960,33 @@ class DatabaseManager:
             }
 
     async def get_siphon_rules(self) -> List[Dict[str, Any]]:
-        async with self.lock:
-            rows = await self._db_fetchall("SELECT id, rule_name, match_type, match_value, destination, is_active, siphoned_count, created_at FROM siphon_rules ORDER BY id DESC")
-            return [{
-                "id": r[0],
-                "rule_name": r[1],
-                "match_type": r[2],
-                "match_value": r[3],
-                "destination": r[4],
-                "is_active": bool(r[5]),
-                "siphoned_count": r[6],
-                "created_at": str(r[7])
-            } for r in rows]
+        now_m = time.monotonic()
+        if self._siphon_cache and (now_m - self._siphon_cache[0]) < 15.0:
+            return list(self._siphon_cache[1])
+        rows = await self._ro_fetchall("SELECT id, rule_name, match_type, match_value, destination, is_active, siphoned_count, created_at FROM siphon_rules ORDER BY id DESC")
+        items = [{
+            "id": r[0],
+            "rule_name": r[1],
+            "match_type": r[2],
+            "match_value": r[3],
+            "destination": r[4],
+            "is_active": bool(r[5]),
+            "siphoned_count": r[6],
+            "created_at": str(r[7])
+        } for r in rows]
+        self._siphon_cache = (time.monotonic(), items)
+        return list(items)
 
     async def delete_siphon_rule(self, rule_id: int) -> bool:
         async with self.lock:
             rc = await self._db_execute("DELETE FROM siphon_rules WHERE id = ?", (rule_id,))
+            self._siphon_cache = None
             return rc > 0
 
     async def toggle_siphon_rule(self, rule_id: int, is_active: bool) -> bool:
         async with self.lock:
             rc = await self._db_execute("UPDATE siphon_rules SET is_active = ? WHERE id = ?", (1 if is_active else 0, rule_id))
+            self._siphon_cache = None
             return rc > 0
 
     async def log_siphon_event(self, rule_id: int, rule_name: str, group_id: int, group_title: str,
@@ -4056,27 +4207,26 @@ class DatabaseManager:
             )
 
     async def get_web_session(self, token: str) -> Optional[Dict[str, Any]]:
-        """Retrieve an active web session if token exists and has not expired."""
+        """Retrieve an active web session without contending with write lock under SQLite WAL."""
         if not token:
             return None
         now = time.time()
-        async with self.lock:
-            r = await self._db_fetchone(
-                '''SELECT token, username, role, expires, created_at, client_ip, user_agent
-                   FROM web_sessions WHERE token = ? AND expires >= ?''',
-                (token, now)
-            )
-            if not r:
-                return None
-            return {
-                "token": r[0],
-                "username": r[1],
-                "role": r[2],
-                "expires": float(r[3]),
-                "created_at": str(r[4]),
-                "client_ip": r[5],
-                "user_agent": r[6]
-            }
+        r = await self._ro_fetchone(
+            '''SELECT token, username, role, expires, created_at, client_ip, user_agent
+               FROM web_sessions WHERE token = ? AND expires >= ?''',
+            (token, now)
+        )
+        if not r:
+            return None
+        return {
+            "token": r[0],
+            "username": r[1],
+            "role": r[2],
+            "expires": float(r[3]),
+            "created_at": str(r[4]),
+            "client_ip": r[5],
+            "user_agent": r[6]
+        }
 
     async def delete_web_session(self, token: str) -> bool:
         """Invalidate a specific web session token."""
@@ -4111,72 +4261,77 @@ class DatabaseManager:
         if not members:
             return
         norm_gid = self.normalize_gid(group_id)
-        async with self.lock:
-            try:
-                records = []
-                now_dt = datetime.now()
-                for m in members:
-                    f_dt = self._to_naive_dt(m.get("first_seen") or now_dt)
-                    l_dt = self._to_naive_dt(m.get("last_seen") or now_dt)
-                    records.append((
-                        norm_gid,
-                        m["user_id"],
-                        m.get("username", "") or "",
-                        m.get("full_name", "") or "User",
-                        m.get("message_count", 0),
-                        m.get("media_count", 0),
-                        m.get("reactions_received", 0),
-                        m.get("replies_received", 0),
-                        f_dt,
-                        l_dt,
-                        float(m.get("avg_message_len", 0.0)),
-                        int(m.get("reputation_score", 50)),
-                        m.get("reputation_tier", "NEUTRAL CITIZEN"),
-                        m.get("reputation_color", "#38bdf8"),
-                        json.dumps(m.get("risk_flags", [])),
-                        int(bool(m.get("is_premium", False))),
-                        int(bool(m.get("is_verified", False))),
-                        int(bool(m.get("has_photo", True))),
-                        int(bool(m.get("is_bot", False))),
-                        now_dt,
-                        json.dumps(m.get("hourly_activity") or ([0] * 24)),
-                        str(m.get("persona_archetype") or "ACTIVE CITIZEN // 市民"),
-                        json.dumps(m.get("top_associates") or [])
-                    ))
-                await self._db_executemany(
-                    '''INSERT INTO group_member_reputation
-                    (group_id, user_id, username, full_name, message_count, media_count,
-                     reactions_received, replies_received, first_seen, last_seen,
-                     avg_message_len, reputation_score, reputation_tier, reputation_color,
-                     risk_flags, is_premium, is_verified, has_photo, is_bot, last_updated,
-                     hourly_activity, persona_archetype, top_associates)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(group_id, user_id) DO UPDATE SET
-                        username = excluded.username,
-                        full_name = excluded.full_name,
-                        message_count = excluded.message_count,
-                        media_count = excluded.media_count,
-                        reactions_received = excluded.reactions_received,
-                        replies_received = excluded.replies_received,
-                        first_seen = CASE WHEN group_member_reputation.first_seen IS NULL OR excluded.first_seen < group_member_reputation.first_seen THEN excluded.first_seen ELSE group_member_reputation.first_seen END,
-                        last_seen = CASE WHEN group_member_reputation.last_seen IS NULL OR excluded.last_seen > group_member_reputation.last_seen THEN excluded.last_seen ELSE group_member_reputation.last_seen END,
-                        avg_message_len = excluded.avg_message_len,
-                        reputation_score = excluded.reputation_score,
-                        reputation_tier = excluded.reputation_tier,
-                        reputation_color = excluded.reputation_color,
-                        risk_flags = excluded.risk_flags,
-                        is_premium = excluded.is_premium,
-                        is_verified = excluded.is_verified,
-                        has_photo = excluded.has_photo,
-                        is_bot = excluded.is_bot,
-                        last_updated = excluded.last_updated,
-                        hourly_activity = excluded.hourly_activity,
-                        persona_archetype = excluded.persona_archetype,
-                        top_associates = excluded.top_associates''',
-                    records
-                )
-            except Exception as e:
-                logger.error(f"Failed to batch upsert member reputation: {e}")
+        chunk_size = 250
+        now_dt = datetime.now()
+        for idx in range(0, len(members), chunk_size):
+            chunk = members[idx:idx + chunk_size]
+            records = []
+            for m in chunk:
+                f_dt = self._to_naive_dt(m.get("first_seen") or now_dt)
+                l_dt = self._to_naive_dt(m.get("last_seen") or now_dt)
+                records.append((
+                    norm_gid,
+                    m["user_id"],
+                    m.get("username", "") or "",
+                    m.get("full_name", "") or "User",
+                    m.get("message_count", 0),
+                    m.get("media_count", 0),
+                    m.get("reactions_received", 0),
+                    m.get("replies_received", 0),
+                    f_dt,
+                    l_dt,
+                    float(m.get("avg_message_len", 0.0)),
+                    int(m.get("reputation_score", 50)),
+                    m.get("reputation_tier", "NEUTRAL CITIZEN"),
+                    m.get("reputation_color", "#38bdf8"),
+                    json.dumps(m.get("risk_flags", [])),
+                    int(bool(m.get("is_premium", False))),
+                    int(bool(m.get("is_verified", False))),
+                    int(bool(m.get("has_photo", True))),
+                    int(bool(m.get("is_bot", False))),
+                    now_dt,
+                    json.dumps(m.get("hourly_activity") or ([0] * 24)),
+                    str(m.get("persona_archetype") or "ACTIVE CITIZEN // 市民"),
+                    json.dumps(m.get("top_associates") or [])
+                ))
+            async with self.lock:
+                try:
+                    await self._db_executemany(
+                        '''INSERT INTO group_member_reputation
+                        (group_id, user_id, username, full_name, message_count, media_count,
+                         reactions_received, replies_received, first_seen, last_seen,
+                         avg_message_len, reputation_score, reputation_tier, reputation_color,
+                         risk_flags, is_premium, is_verified, has_photo, is_bot, last_updated,
+                         hourly_activity, persona_archetype, top_associates)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(group_id, user_id) DO UPDATE SET
+                            username = excluded.username,
+                            full_name = excluded.full_name,
+                            message_count = excluded.message_count,
+                            media_count = excluded.media_count,
+                            reactions_received = excluded.reactions_received,
+                            replies_received = excluded.replies_received,
+                            first_seen = CASE WHEN group_member_reputation.first_seen IS NULL OR excluded.first_seen < group_member_reputation.first_seen THEN excluded.first_seen ELSE group_member_reputation.first_seen END,
+                            last_seen = CASE WHEN group_member_reputation.last_seen IS NULL OR excluded.last_seen > group_member_reputation.last_seen THEN excluded.last_seen ELSE group_member_reputation.last_seen END,
+                            avg_message_len = excluded.avg_message_len,
+                            reputation_score = excluded.reputation_score,
+                            reputation_tier = excluded.reputation_tier,
+                            reputation_color = excluded.reputation_color,
+                            risk_flags = excluded.risk_flags,
+                            is_premium = excluded.is_premium,
+                            is_verified = excluded.is_verified,
+                            has_photo = excluded.has_photo,
+                            is_bot = excluded.is_bot,
+                            last_updated = excluded.last_updated,
+                            hourly_activity = excluded.hourly_activity,
+                            persona_archetype = excluded.persona_archetype,
+                            top_associates = excluded.top_associates''',
+                        records
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to batch upsert member reputation chunk: {e}")
+            if idx + chunk_size < len(members):
+                await asyncio.sleep(0)
 
     async def get_group_member_reputation(self, group_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         """Retrieve accurate history reputation record for a specific member."""
@@ -6399,6 +6554,15 @@ class DatabaseManager:
                 ex.shutdown(wait=True, cancel_futures=False)
             except Exception:
                 pass
+        ro_ex = getattr(self, "_ro_executor", None)
+        self._ro_executor = None
+        if ro_ex is not None:
+            try:
+                ro_ex.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                pass
+        with self._ro_lock:
+            self._reset_ro_conn_sync()
         try:
             if self.conn:
                 try:
