@@ -24432,8 +24432,8 @@ body.theme-light .kage-skeleton-line::after {
     }
   }
 
-  // Poll system health every 10 seconds once authenticated
-  setInterval(pollSystemHealth, 10000);
+  // Poll system health every 15 seconds once authenticated (reduced load for 512MB Render)
+  setInterval(pollSystemHealth, 15000);
 
   // ==========================================
   // GLOBAL FORENSIC FULL-TEXT SEARCH

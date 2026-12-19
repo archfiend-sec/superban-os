@@ -67,14 +67,19 @@ class SentinelShield:
         self._recent_msg_cache: Dict[int, Dict[str, Any]] = {}
         self._bg_tasks: Set[asyncio.Task] = set()
 
-        # Durable Ingestion Queue & Background Retry Task
-        self._ingestion_retry_queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
+        # Durable Ingestion Queue & Background Retry Task (strictly bounded for 512MB containers)
+        _constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
+        self._ingestion_retry_queue: asyncio.Queue = asyncio.Queue(maxsize=500 if _constrained else 2000)
         self._retry_queued_keys: Set[Tuple[int, int]] = set()
         self._retry_max_attempts: int = 10
         self._needs_db_gap_reconcile: bool = False
         self._retry_worker_task = None
         self._activity_buffer: Dict[Tuple[int, int, int], int] = defaultdict(int)
         self._activity_flush_task = None
+        self._sender_cache_cap: int = 600 if _constrained else 1500
+        self._chat_title_cache_cap: int = 150 if _constrained else 400
+        self._member_rep_cache_cap: int = 800 if _constrained else 2000
+        self._recent_msg_cache_cap: int = 500 if _constrained else 1200
         self._ensure_retry_worker()
 
         self.event_callbacks: List[Callable[[Dict[str, Any]], Any]] = []
@@ -925,14 +930,13 @@ class SentinelShield:
                         is_p = bool(getattr(s, 'premium', False))
                         is_v = bool(getattr(s, 'verified', False))
                         self._sender_cache[sender_id] = {
-                            "sender": s,
                             "full_name": fn,
                             "username": un,
                             "is_bot": is_b,
                             "is_premium": is_p,
                             "is_verified": is_v
                         }
-                        self._trim_cache(self._sender_cache, 2500, 300)
+                        self._trim_cache(self._sender_cache, getattr(self, "_sender_cache_cap", 1200), 150)
                         full_name = fn
                         username = un
                         updated_sender = True
@@ -1080,14 +1084,13 @@ class SentinelShield:
                 is_verified = bool(getattr(sender, 'verified', False))
                 if sender_id:
                     self._sender_cache[sender_id] = {
-                        "sender": sender,
                         "full_name": full_name,
                         "username": username,
                         "is_bot": is_bot,
                         "is_premium": is_premium,
                         "is_verified": is_verified
                     }
-                    self._trim_cache(self._sender_cache, 2500, 300)
+                    self._trim_cache(self._sender_cache, getattr(self, "_sender_cache_cap", 1200), 150)
             elif sender_id and sender_id in self._sender_cache:
                 c = self._sender_cache[sender_id]
                 sender = c.get("sender")
@@ -1139,14 +1142,15 @@ class SentinelShield:
 
             msg_id = getattr(event, 'id', 0) or getattr(getattr(event, 'message', None), 'id', 0)
 
-            # Cache message in in-memory ring buffer for instant future reply resolutions
+            # Cache lightweight quote preview (capped text length) in bounded ring buffer
             self._recent_msg_cache[msg_id] = {
                 "sender": full_name,
-                "text": display_text,
+                "text": (display_text or "")[:240],
                 "media_type": media_info.get("media_type")
             }
-            if len(self._recent_msg_cache) > 2000:
-                old_keys = list(self._recent_msg_cache.keys())[:500]
+            _msg_cap = getattr(self, "_recent_msg_cache_cap", 1200)
+            if len(self._recent_msg_cache) > _msg_cap:
+                old_keys = list(self._recent_msg_cache.keys())[:max(100, len(self._recent_msg_cache) - _msg_cap + 100)]
                 for k in old_keys:
                     self._recent_msg_cache.pop(k, None)
 
@@ -1277,8 +1281,8 @@ class SentinelShield:
             # Background async enrichment: If sender or title needs resolution, resolve in background
             if (not sender and sender_id and sender_id not in self._sender_cache) or not group_title:
                 self._spawn_guarded_task(self._bg_enrich_message(event, group_id, sender_id, msg_id))
-            self._trim_cache(self._chat_title_cache, 400, 50)
-            self._trim_cache(self._member_rep_cache, 3000, 400)
+            self._trim_cache(self._chat_title_cache, getattr(self, "_chat_title_cache_cap", 400), 50)
+            self._trim_cache(self._member_rep_cache, getattr(self, "_member_rep_cache_cap", 2000), 250)
 
             # Ghost Media Vault preservation runs asynchronously without delaying DB row or live WS
             async def _bg_save_media_vault(ev, gid, gtitle, snd_id, fname, dtext, minfo, already_persisted):

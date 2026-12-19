@@ -33,13 +33,16 @@ _IPV6_DC_MAP = {
 }
 
 
+_ENTITY_CACHE_LIMIT = 500 if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")) else 1000
+
+
 async def _connect_with_ipv6_fallback(session_obj, api_id: int, api_hash: str):
     """Connect using standard MTProto TCP, falling back cleanly to IPv6 DC only on network timeout."""
     client = TelegramClient(
         session_obj,
         api_id,
         api_hash,
-        entity_cache_limit=1500,
+        entity_cache_limit=_ENTITY_CACHE_LIMIT,
         **TELETHON_CLIENT_KWARGS,
     )
     try:
@@ -64,7 +67,7 @@ async def _connect_with_ipv6_fallback(session_obj, api_id: int, api_hash: str):
                 api_hash,
                 use_ipv6=True,
                 connection=connection.ConnectionTcpAbridged,
-                entity_cache_limit=1500,
+                entity_cache_limit=_ENTITY_CACHE_LIMIT,
                 **TELETHON_CLIENT_KWARGS,
             )
             await asyncio.wait_for(v6_client.connect(), timeout=15.0)
@@ -101,7 +104,7 @@ async def init_client():
             str(SESSION_FILE),
             creds["api_id"],
             creds["api_hash"],
-            entity_cache_limit=1500,
+            entity_cache_limit=_ENTITY_CACHE_LIMIT,
             **TELETHON_CLIENT_KWARGS,
         )
         await asyncio.wait_for(client.connect(), timeout=15.0)
@@ -123,7 +126,7 @@ async def init_client():
         StringSession(),
         creds["api_id"],
         creds["api_hash"],
-        entity_cache_limit=1500,
+        entity_cache_limit=_ENTITY_CACHE_LIMIT,
         **TELETHON_CLIENT_KWARGS,
     )
     try:
@@ -160,7 +163,7 @@ async def main():
         StringSession(),
         creds["api_id"],
         creds["api_hash"],
-        entity_cache_limit=1500,
+        entity_cache_limit=_ENTITY_CACHE_LIMIT,
         **TELETHON_CLIENT_KWARGS,
     )
     engine = SuperBanEngine(placeholder_client, db)
@@ -213,7 +216,7 @@ async def main():
                         engine.sync_metrics["rss_memory_mb"] = rss_mb
                     if soft_lim is not None:
                         engine.sync_metrics["memory_soft_limit_mb"] = soft_lim
-                if rss_mb is not None and soft_lim is not None and rss_mb >= (soft_lim * 0.82):
+                if rss_mb is not None and soft_lim is not None and rss_mb >= (soft_lim * 0.80):
                     if hasattr(engine, "release_memory_pressure"):
                         mem_st = engine.release_memory_pressure(aggressive=True)
                         logger.warning(f"⚠️ Runtime memory pressure detected (RSS={mem_st['rss_mb']}MB / soft={mem_st['limit_mb']}MB, lag={lag_ms}ms) — trimmed caches & ran GC")

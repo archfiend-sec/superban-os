@@ -67,13 +67,14 @@ class DatabaseManager:
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
             self.cursor = self.conn.cursor()
 
-            # Enable Write-Ahead Logging (WAL) & bounded cache pragmas for container stability
+            # Enable Write-Ahead Logging (WAL) & container-aware bounded cache pragmas for 512MB stability
+            constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
             self.cursor.execute("PRAGMA journal_mode=WAL;")
             self.cursor.execute("PRAGMA synchronous=NORMAL;")
             self.cursor.execute("PRAGMA busy_timeout=10000;")
-            self.cursor.execute("PRAGMA cache_size=-16000;")
-            self.cursor.execute("PRAGMA temp_store=MEMORY;")
-            self.cursor.execute("PRAGMA wal_autocheckpoint=1000;")
+            self.cursor.execute(f"PRAGMA cache_size={-8000 if constrained else -16000};")
+            self.cursor.execute(f"PRAGMA temp_store={'FILE' if constrained else 'MEMORY'};")
+            self.cursor.execute(f"PRAGMA wal_autocheckpoint={500 if constrained else 1000};")
             self.conn.commit()
 
             self.init_schema()
@@ -271,10 +272,12 @@ class DatabaseManager:
 
     def _get_or_open_ro_conn_sync(self) -> sqlite3.Connection:
         if self._ro_conn is None:
+            constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
             conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False, timeout=1.5)
             conn.execute("PRAGMA query_only=ON;")
             conn.execute("PRAGMA busy_timeout=1500;")
-            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute("PRAGMA cache_size=-2000;")
+            conn.execute(f"PRAGMA temp_store={'FILE' if constrained else 'MEMORY'};")
             self._ro_conn = conn
         return self._ro_conn
 

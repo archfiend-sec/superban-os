@@ -1,4 +1,5 @@
 import asyncio
+import importlib.util
 import logging
 import os
 import re
@@ -10,10 +11,8 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 logger = logging.getLogger("PostgresAdapter")
 
-try:
-    import asyncpg  # type: ignore
-except ImportError:  # pragma: no cover - optional only if package removed
-    asyncpg = None
+# Lazy-loaded only when DATABASE_URL points to PostgreSQL (saves RAM on SQLite deployments)
+asyncpg: Any = None
 
 
 def is_postgres_url(url: Optional[str]) -> bool:
@@ -1072,11 +1071,16 @@ class PostgresPoolWrapper:
         async with self._init_lock:
             if self.pool is not None:
                 return self.pool
+            global asyncpg
             if asyncpg is None:
-                raise RuntimeError(
-                    "DATABASE_URL points to PostgreSQL, but 'asyncpg' is not installed. "
-                    "Install asyncpg>=0.29.0 to use PostgreSQL persistence."
-                )
+                try:
+                    import asyncpg as _asyncpg  # type: ignore
+                    asyncpg = _asyncpg
+                except ImportError:
+                    raise RuntimeError(
+                        "DATABASE_URL points to PostgreSQL, but 'asyncpg' is not installed. "
+                        "Install asyncpg>=0.29.0 to use PostgreSQL persistence."
+                    )
             last_err = None
             for attempt in range(3):
                 try:

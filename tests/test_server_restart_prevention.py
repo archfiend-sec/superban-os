@@ -146,7 +146,7 @@ class TestRenderRestartPrevention(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(summary["status"], "PAUSED")
         self.assertIn("memory pressure", (summary.get("error") or "").lower())
-        self.assertGreaterEqual(summary["persisted_count"], 2500)
+        self.assertGreaterEqual(summary["persisted_count"], 1000)
         self.assertLess(summary["persisted_count"], 2800)
 
     async def test_03_stage_e_chunked_cross_profiles_and_bounded_eviction(self):
@@ -200,7 +200,7 @@ class TestRenderRestartPrevention(unittest.IsolatedAsyncioTestCase):
         """Scenario 7 & 10: Render defaults to concurrency=1 and repeated unchanged-cursor restarts trip the circuit breaker."""
         with patch.dict(os.environ, {"RENDER": "true"}, clear=False):
             self.assertEqual(SuperBanEngine.get_scan_concurrency_limit(), 1)
-            self.assertEqual(SuperBanEngine.get_memory_soft_limit_mb(), 410.0)
+            self.assertEqual(SuperBanEngine.get_memory_soft_limit_mb(), 360.0)
 
         gid = -10088990011
         ent = SimpleNamespace(id=88990011, title="Loop Guard Group")

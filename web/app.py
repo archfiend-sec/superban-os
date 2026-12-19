@@ -24,7 +24,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
-import aiohttp
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import GetCommonChatsRequest
@@ -58,14 +57,6 @@ FAILED_WS_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
 _kage_bin_dir = "/tmp/kage_bin"
 try:
     os.makedirs(_kage_bin_dir, exist_ok=True)
-    import imageio_ffmpeg
-    _ffmpeg_target = imageio_ffmpeg.get_ffmpeg_exe()
-    _kage_ffmpeg_symlink = os.path.join(_kage_bin_dir, "ffmpeg")
-    if not os.path.exists(_kage_ffmpeg_symlink) and _ffmpeg_target:
-        try:
-            os.symlink(_ffmpeg_target, _kage_ffmpeg_symlink)
-        except Exception:
-            pass
     if _kage_bin_dir not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{_kage_bin_dir}:{os.environ.get('PATH', '')}"
 except Exception:
@@ -179,8 +170,9 @@ def create_app(engine: SuperBanEngine):
     enable_docs = os.environ.get("ENABLE_API_DOCS", "0").strip().lower() in ("1", "true", "yes")
     connected_clients = set()
     ws_client_meta: Dict[WebSocket, Dict[str, Any]] = {}
+    _constrained_web = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
     _ws_seq_counter = 0
-    _ws_event_buffer: deque = deque(maxlen=500)
+    _ws_event_buffer: deque = deque(maxlen=150 if _constrained_web else 500)
     _server_boot_id = uuid.uuid4().hex[:10]
     cached_members: Dict[int, list] = {}
     cached_members_ts: Dict[int, float] = {}
@@ -395,7 +387,7 @@ def create_app(engine: SuperBanEngine):
     OPERATIONAL_RATE_LIMITS: Dict[str, List[float]] = {}
 
     def _prune_rate_limit_maps(now_t: float):
-        if len(OPERATIONAL_RATE_LIMITS) > 400:
+        if len(OPERATIONAL_RATE_LIMITS) > 120:
             for ip_k in list(OPERATIONAL_RATE_LIMITS.keys()):
                 recent = [t for t in OPERATIONAL_RATE_LIMITS.get(ip_k, []) if t > now_t - 120]
                 if not recent:
@@ -403,7 +395,7 @@ def create_app(engine: SuperBanEngine):
                 else:
                     OPERATIONAL_RATE_LIMITS[ip_k] = recent
         for sec_map in (FAILED_VERIFY_ATTEMPTS, FAILED_ACCOUNT_ATTEMPTS, FAILED_WS_ATTEMPTS):
-            if len(sec_map) > 400:
+            if len(sec_map) > 120:
                 for k, rec in list(sec_map.items()):
                     if rec.get("lockout_until", 0.0) <= now_t and rec.get("last_attempt", 0.0) < now_t - 1800:
                         sec_map.pop(k, None)
@@ -1849,12 +1841,15 @@ def create_app(engine: SuperBanEngine):
             members = await scan_task
             cached_members[req.group_id] = members
             cached_members_ts[req.group_id] = time.time()
-            # Bound member cache to at most 8 groups to fit comfortably within 512MB Render RAM
-            if len(cached_members) > 8:
+            # Bound member cache to fit comfortably within 512MB Render RAM
+            _max_cached_groups = 3 if _constrained_web else 8
+            while len(cached_members) > _max_cached_groups:
                 oldest_gid = min(cached_members_ts, key=lambda k: cached_members_ts.get(k, 0.0), default=None)
                 if oldest_gid is not None and oldest_gid != req.group_id:
                     cached_members.pop(oldest_gid, None)
                     cached_members_ts.pop(oldest_gid, None)
+                else:
+                    break
             return {"group_id": req.group_id, "total": len(members), "members": members}
         except Exception as e:
             logger.error(f"Scan group error: {e}")

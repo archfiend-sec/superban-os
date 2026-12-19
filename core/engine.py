@@ -32,6 +32,7 @@ from telethon.errors import (
     ChannelPrivateError, UserBannedInChannelError
 )
 
+import importlib.util
 import os
 import shutil
 import secrets
@@ -41,14 +42,6 @@ from pathlib import Path
 _kage_bin_dir = "/tmp/kage_bin"
 try:
     os.makedirs(_kage_bin_dir, exist_ok=True)
-    import imageio_ffmpeg
-    _ffmpeg_target = imageio_ffmpeg.get_ffmpeg_exe()
-    _kage_ffmpeg_symlink = os.path.join(_kage_bin_dir, "ffmpeg")
-    if not os.path.exists(_kage_ffmpeg_symlink) and _ffmpeg_target:
-        try:
-            os.symlink(_ffmpeg_target, _kage_ffmpeg_symlink)
-        except Exception:
-            pass
     if _kage_bin_dir not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{_kage_bin_dir}:{os.environ.get('PATH', '')}"
 except Exception:
@@ -62,11 +55,13 @@ for _sys_p in ["/usr/local/bin", "/opt/homebrew/bin"]:
     if os.path.exists(_sys_p) and _sys_p not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{_sys_p}:{os.environ.get('PATH', '')}"
 
+# Lazy-detect PyTgCalls without loading native ntgcalls/WebRTC libs at server boot (~15-60MB RSS saved)
+PyTgCalls: Any = None
+MediaStream: Any = None
+RecordStream: Any = None
 try:
-    from pytgcalls import PyTgCalls
-    from pytgcalls.types import MediaStream, RecordStream
-    HAS_PYTGCALLS = True
-except ImportError:
+    HAS_PYTGCALLS = importlib.util.find_spec("pytgcalls") is not None
+except Exception:
     HAS_PYTGCALLS = False
 
 from core.db import DatabaseManager
@@ -1577,7 +1572,7 @@ class SuperBanEngine:
             except Exception:
                 pass
         if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")):
-            return 410.0
+            return 360.0
         return 1536.0
 
     @staticmethod
@@ -1614,23 +1609,49 @@ class SuperBanEngine:
         return sem
 
     def release_memory_pressure(self, aggressive: bool = False) -> Dict[str, Any]:
-        """Trim transient caches and run garbage collection safely to stay well below container RAM limits."""
+        """Trim transient caches, drop finished task refs, and run GC safely to stay under container RAM limits."""
         now_t = time.time()
-        if aggressive or (now_t - getattr(self, "_dialogs_cache_time", 0.0)) > 180.0:
+        constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
+        if aggressive or (now_t - getattr(self, "_dialogs_cache_time", 0.0)) > (120.0 if constrained else 180.0):
             if not getattr(self, "_active_deep_scans_in_flight", None) and getattr(self, "_dialogs_cache", None):
                 self._dialogs_cache = []
                 self._dialogs_cache_time = 0.0
         roles_cache = getattr(self, "_group_roles_cache", None)
-        if isinstance(roles_cache, dict) and len(roles_cache) > (25 if aggressive else 100):
-            for k in list(roles_cache.keys())[:max(1, len(roles_cache) - 25)]:
+        if isinstance(roles_cache, dict) and len(roles_cache) > (15 if (aggressive or constrained) else 100):
+            for k in list(roles_cache.keys())[:max(1, len(roles_cache) - 15)]:
                 roles_cache.pop(k, None)
+        admins_cache = getattr(self, "_admins_cache", None)
+        if isinstance(admins_cache, dict) and len(admins_cache) > (10 if (aggressive or constrained) else 50):
+            admins_cache.clear()
+        call_cache = getattr(self, "_call_input_cache", None)
+        if isinstance(call_cache, dict) and len(call_cache) > 10:
+            for k in list(call_cache.keys())[:max(1, len(call_cache) - 5)]:
+                call_cache.pop(k, None)
+        # Drop completed media download task references so finished Task objects/events can be freed
+        media_tasks = getattr(self, "_media_download_tasks", None)
+        if isinstance(media_tasks, dict) and media_tasks:
+            for tk in [k for k, t in list(media_tasks.items()) if (t is None or (hasattr(t, "done") and t.done()))]:
+                media_tasks.pop(tk, None)
+        # Trim old finished deep-scan status dicts (keep last 8 completed entries for UI polling)
+        if isinstance(self.active_deep_scans, dict) and len(self.active_deep_scans) > 16:
+            done_keys = [
+                k for k, v in list(self.active_deep_scans.items())
+                if isinstance(v, dict) and v.get("status") in ("COMPLETED", "FAILED", "CANCELLED", "PAUSED")
+                and k not in self._active_deep_scans_in_flight
+            ]
+            for dk in done_keys[:-8]:
+                self.active_deep_scans.pop(dk, None)
         sentinel = getattr(self, "sentinel", None)
         if sentinel and hasattr(sentinel, "_trim_cache"):
-            sentinel._trim_cache(sentinel._sender_cache, 800 if aggressive else 2000, 300)
-            sentinel._trim_cache(sentinel._chat_title_cache, 150 if aggressive else 350, 50)
-            sentinel._trim_cache(sentinel._member_rep_cache, 1000 if aggressive else 2500, 400)
-            if len(sentinel._recent_msg_cache) > (600 if aggressive else 1500):
-                for k in list(sentinel._recent_msg_cache.keys())[:400]:
+            sender_cap = 400 if (aggressive or constrained) else 1200
+            chat_cap = 100 if (aggressive or constrained) else 300
+            rep_cap = 600 if (aggressive or constrained) else 1500
+            msg_cap = 300 if (aggressive or constrained) else 800
+            sentinel._trim_cache(sentinel._sender_cache, sender_cap, max(100, sender_cap // 3))
+            sentinel._trim_cache(sentinel._chat_title_cache, chat_cap, max(25, chat_cap // 3))
+            sentinel._trim_cache(sentinel._member_rep_cache, rep_cap, max(150, rep_cap // 3))
+            if len(sentinel._recent_msg_cache) > msg_cap:
+                for k in list(sentinel._recent_msg_cache.keys())[:len(sentinel._recent_msg_cache) - msg_cap]:
                     sentinel._recent_msg_cache.pop(k, None)
         gc.collect()
         rss_mb = self.get_process_rss_mb()
@@ -1641,7 +1662,7 @@ class SuperBanEngine:
         return {
             "rss_mb": rss_mb,
             "limit_mb": lim_mb,
-            "pressure": bool(rss_mb >= lim_mb * 0.82),
+            "pressure": bool(rss_mb >= lim_mb * 0.80),
             "critical": bool(rss_mb >= lim_mb),
         }
 
@@ -1983,7 +2004,10 @@ class SuperBanEngine:
 
         job_id = job_id or f"scan_{uuid.uuid4().hex[:12]}"
         job_type = job_type or self._classify_scan_job_type(target_limit)
-        commit_batch_size = max(100, min(int(batch_size or (1000 if target_limit >= 5000 else 100)), 2000))
+        _constrained_scan = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
+        _default_batch = 500 if (_constrained_scan and target_limit >= 5000) else (1000 if target_limit >= 5000 else 100)
+        _max_batch = 500 if _constrained_scan else 2000
+        commit_batch_size = max(100, min(int(batch_size or _default_batch), _max_batch))
         if target_limit < 5000 and batch_size == 1000:
             commit_batch_size = 100
 
@@ -2345,14 +2369,14 @@ class SuperBanEngine:
                 "raw_metadata": meta_payload,
             }
             history_batch.append(rec_dict)
-            if not supports_keyset and len(fallback_records) < 10000:
+            if not supports_keyset and len(fallback_records) < (2500 if _constrained_scan else 10000):
                 fallback_records.append(rec_dict)
 
             is_bot_self = sender_id and (
                 getattr(msg, 'out', None) is True
                 or (isinstance(getattr(self, '_me_id', None), int) and sender_id == self._me_id)
             )
-            if sender_id and not is_bot_self and len(preview_members) < 2500:
+            if sender_id and not is_bot_self and len(preview_members) < (1000 if _constrained_scan else 2500):
                 pm = preview_members.get(sender_id)
                 if pm is None:
                     preview_members[sender_id] = {
@@ -2542,13 +2566,15 @@ class SuperBanEngine:
                                         halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
                                     break
                                 history_batch.clear()
-                                if retrieved_total % 2500 == 0:
-                                    mem_st = self.release_memory_pressure(aggressive=False)
+                                if retrieved_total % 1000 == 0:
+                                    mem_st = self.release_memory_pressure(aggressive=_constrained_scan)
                                     if mem_st.get("critical"):
                                         halted_status = "PAUSED"
                                         scan_info["error"] = f"Paused safely under memory pressure ({mem_st['rss_mb']} MB / {mem_st['limit_mb']} MB) — resumable from cursor #{current_offset_id}"
                                         break
-                                await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
+                                    if mem_st.get("pressure") and commit_batch_size > 200:
+                                        commit_batch_size = 200
+                                await asyncio.sleep(0.03 if _constrained_scan else (0.015 if target_limit >= 10000 else 0.0))
 
                         if halted_status:
                             break
@@ -2631,13 +2657,15 @@ class SuperBanEngine:
                                         halted_status = "PARTIALLY_COMPLETED" if persisted_total > 0 else "FAILED"
                                     break
                                 history_batch.clear()
-                                if retrieved_total % 2500 == 0:
-                                    mem_st = self.release_memory_pressure(aggressive=False)
+                                if retrieved_total % 1000 == 0:
+                                    mem_st = self.release_memory_pressure(aggressive=_constrained_scan)
                                     if mem_st.get("critical"):
                                         halted_status = "PAUSED"
                                         scan_info["error"] = f"Paused safely under memory pressure ({mem_st['rss_mb']} MB / {mem_st['limit_mb']} MB) — resumable from cursor #{current_offset_id}"
                                         break
-                                await asyncio.sleep(0.015 if target_limit >= 10000 else 0.0)
+                                    if mem_st.get("pressure") and commit_batch_size > 200:
+                                        commit_batch_size = 200
+                                await asyncio.sleep(0.03 if _constrained_scan else (0.015 if target_limit >= 10000 else 0.0))
 
                             now_t = time.time()
                             if (
@@ -2902,8 +2930,8 @@ class SuperBanEngine:
 
                 preview_members.clear()
                 after_row_id = 0
-                analysis_batch_size = 1500
-                MAX_INMEM_MEMBERS = 15000 if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")) else 25000
+                analysis_batch_size = 750 if _constrained_scan else 1500
+                MAX_INMEM_MEMBERS = 8000 if _constrained_scan else 25000
 
                 def _ingest_row_into_aggregates(
                     r_msg_id: int,
@@ -2989,7 +3017,7 @@ class SuperBanEngine:
                             pass
                     if rx_cnt:
                         m["reactions_received"] += rx_cnt
-                    if r_uname and len(username_to_user) < 20000:
+                    if r_uname and len(username_to_user) < (8000 if _constrained_scan else 20000):
                         username_to_user[r_uname.lower()] = (r_uid, r_fname or "User")
 
                     if r_reply_to:
@@ -3081,7 +3109,7 @@ class SuperBanEngine:
                         rows.clear()
                         reply_lookup.clear()
 
-                        if len(social_edges) >= 5000 and hasattr(self.db, "batch_record_social_interactions"):
+                        if len(social_edges) >= (2000 if _constrained_scan else 5000) and hasattr(self.db, "batch_record_social_interactions"):
                             edge_tuples = [
                                 (
                                     e["group_id"], e["source_user_id"], e["source_name"],
@@ -4485,14 +4513,16 @@ class SuperBanEngine:
                     username = u_val if isinstance(u_val, str) else ''
 
                     if sender_id and hasattr(self, 'sentinel') and hasattr(self.sentinel, '_sender_cache'):
+                        # Store only lightweight primitives (never pin full Telethon TLObjects in RAM)
                         self.sentinel._sender_cache[sender_id] = {
-                            "sender": sender,
                             "full_name": full_name,
                             "username": username,
                             "is_bot": bool(getattr(sender, 'bot', False)),
                             "is_premium": bool(getattr(sender, 'premium', False)),
                             "is_verified": bool(getattr(sender, 'verified', False))
                         }
+                        if hasattr(self.sentinel, '_trim_cache'):
+                            self.sentinel._trim_cache(self.sentinel._sender_cache, 600, 150)
 
                 # STRICT OPSEC: Mask own userbot identity from wiretap surveillance
                 is_self = bool(
@@ -5251,9 +5281,18 @@ class SuperBanEngine:
         }
 
     async def _ensure_pytgcalls(self):
-        """Lazy-initialize PyTgCalls native WebRTC engine with TelegramClient."""
+        """Lazy-import & initialize PyTgCalls native WebRTC engine only when joining a Voice Chamber call."""
         if not HAS_PYTGCALLS:
             return None
+        global PyTgCalls, MediaStream, RecordStream
+        if PyTgCalls is None:
+            try:
+                from pytgcalls import PyTgCalls as _PTC
+                from pytgcalls.types import MediaStream as _MS, RecordStream as _RS
+                PyTgCalls, MediaStream, RecordStream = _PTC, _MS, _RS
+            except Exception as imp_err:
+                logger.warning(f"PyTgCalls lazy import failed: {imp_err}")
+                return None
         if self.call_py is None:
             self.call_py = PyTgCalls(self.client)
         if not self._call_py_started:

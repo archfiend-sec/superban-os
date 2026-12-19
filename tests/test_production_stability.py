@@ -68,7 +68,7 @@ class TestProductionStabilityAndResilience(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("_async_telegram_bootstrap", web_app_py)
         self.assertIn("timeout_graceful_shutdown=20", web_app_py)
-        self.assertIn("entity_cache_limit=1500", web_app_py)
+        self.assertIn("entity_cache_limit=_ENTITY_CACHE_LIMIT", web_app_py)
         self.assertIn("async_shutdown", web_app_py)
 
     async def test_02_liveness_readiness_and_system_observability(self):
