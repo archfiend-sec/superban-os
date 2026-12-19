@@ -126,20 +126,27 @@ def _decode_qr_svg(svg: str) -> str:
     version = (size - 17) // 4
     assert 17 + 4 * version == size
 
-    # Read format copy A and B, verify identical and BCH valid
-    coords_a = [
-        (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
-        (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
-    ]
-    fmt_a = 0
-    for i, (r, c) in enumerate(coords_a):
-        fmt_a |= mat[r][c] << i
-    fmt_b = 0
-    for i in range(7):
-        fmt_b |= mat[size - 1 - i][8] << i
-    for i in range(7, 15):
-        fmt_b |= mat[8][size - 15 + i] << i
-    assert fmt_a == fmt_b, f"Format copies mismatch: {fmt_a:#x} vs {fmt_b:#x}"
+    # Read ISO/IEC 18004 vertical (col 8) and horizontal (row 8) format copies (bit 0 = LSB, bit 14 = MSB)
+    fmt_vert = 0
+    fmt_horiz = 0
+    for i in range(15):
+        if i < 6:
+            vb = mat[i][8]
+        elif i < 8:
+            vb = mat[i + 1][8]
+        else:
+            vb = mat[size - 15 + i][8]
+        fmt_vert |= vb << i
+
+        if i < 8:
+            hb = mat[8][size - 1 - i]
+        elif i < 9:
+            hb = mat[8][7]
+        else:
+            hb = mat[8][14 - i]
+        fmt_horiz |= hb << i
+    assert fmt_vert == fmt_horiz, f"Format copies mismatch: {fmt_vert:#x} vs {fmt_horiz:#x}"
+    fmt_a = fmt_vert
 
     unmasked_fmt = fmt_a ^ _FORMAT_MASK
     assert _bch_format_syndrome(unmasked_fmt) == 0, "Format BCH syndrome non-zero"

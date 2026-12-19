@@ -245,19 +245,25 @@ def _make_base_matrix(version: int) -> Tuple[List[List[int]], List[List[bool]]]:
 
 def _apply_format_bits(modules: List[List[int]], size: int, mask_pattern: int) -> None:
     fmt = _bch_format_bits(_ECC_M_BITS, mask_pattern)
-    # Around top-left finder
-    coords_a = [
-        (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
-        (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
-    ]
-    for i, (r, c) in enumerate(coords_a):
-        modules[r][c] = (fmt >> i) & 1
-
-    # Bottom-left and top-right strips
-    for i in range(7):
-        modules[size - 1 - i][8] = (fmt >> i) & 1
-    for i in range(7, 15):
-        modules[8][size - 15 + i] = (fmt >> i) & 1
+    # ISO/IEC 18004 Section 7.9.1 & Figure 25 (bit 0 = LSB, bit 14 = MSB):
+    # Copy 1 (vertical along col 8, top-left then bottom-left)
+    # Copy 2 (horizontal along row 8, top-right then top-left)
+    for i in range(15):
+        bit = (fmt >> i) & 1
+        # Vertical strip (col 8)
+        if i < 6:
+            modules[i][8] = bit
+        elif i < 8:
+            modules[i + 1][8] = bit
+        else:
+            modules[size - 15 + i][8] = bit
+        # Horizontal strip (row 8)
+        if i < 8:
+            modules[8][size - 1 - i] = bit
+        elif i < 9:
+            modules[8][7] = bit
+        else:
+            modules[8][14 - i] = bit
 
 
 def _mask_bit(mask_pattern: int, r: int, c: int) -> bool:
