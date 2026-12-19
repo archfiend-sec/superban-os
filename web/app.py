@@ -28,7 +28,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import GetCommonChatsRequest
 from telethon.errors import (
-    SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError
+    SessionPasswordNeededError, PhoneCodeInvalidError, PhoneCodeExpiredError, FloodWaitError
 )
 
 from core.config import Config
@@ -41,6 +41,7 @@ from core.engine import (
 )
 from core.forensics import ForensicInspector
 from core.intel import IntelSynthesizer
+from core.qr_svg import generate_qr_svg_data_uri
 
 logger = logging.getLogger("WebMissionControl")
 
@@ -1606,130 +1607,250 @@ def create_app(engine: SuperBanEngine):
         "status": "idle",
         "url": "",
         "expires": "",
+        "expires_in": 0,
         "user": None,
         "error": None
     }
     qr_poll_task = None
+    qr_temp_client = None
+    qr_lock = asyncio.Lock()
+
+    async def _safe_disconnect_qr_client(client_obj):
+        if client_obj is None or client_obj is getattr(engine, "client", None):
+            return
+        try:
+            if hasattr(client_obj, "is_connected") and client_obj.is_connected():
+                await asyncio.wait_for(client_obj.disconnect(), timeout=4.0)
+        except Exception:
+            pass
+
+    async def _cleanup_qr_session(disconnect_client: bool = True):
+        nonlocal qr_poll_task, qr_temp_client
+        task = qr_poll_task
+        qr_poll_task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, timeout=2.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+        if disconnect_client and qr_temp_client is not None:
+            old_client = qr_temp_client
+            qr_temp_client = None
+            await _safe_disconnect_qr_client(old_client)
+
+    async def _finalize_qr_user(target_client, u, source_tag: str = "qr_login"):
+        nonlocal qr_temp_client
+        temp_s = StringSession()
+        temp_s.set_dc(
+            target_client.session.dc_id,
+            target_client.session.server_address,
+            target_client.session.port
+        )
+        temp_s.auth_key = target_client.session.auth_key
+        saved_str = temp_s.save()
+        if saved_str:
+            Config.save_string_session(saved_str)
+        if getattr(u, "phone", None):
+            Config.save_phone("+" + str(u.phone).lstrip("+"))
+
+        me = await asyncio.wait_for(target_client.get_me(), timeout=10.0)
+        active_user = me or u
+
+        # Promote dedicated QR client into the authoritative engine slot without disrupting live auth before success
+        if target_client is not getattr(engine, "client", None):
+            if hasattr(engine, "switch_client"):
+                await engine.switch_client(target_client, disconnect_previous=True)
+            else:
+                prev = getattr(engine, "client", None)
+                if prev is not None and prev is not target_client:
+                    try:
+                        await asyncio.wait_for(prev.disconnect(), timeout=4.0)
+                    except Exception:
+                        pass
+                engine.set_client(target_client)
+            if qr_temp_client is target_client:
+                qr_temp_client = None
+
+        if active_user:
+            engine._me_id = active_user.id
+        engine._permanent_auth_error = False
+        engine._mtproto_reconnect_failures = 0
+        if hasattr(engine, "sync_metrics"):
+            now_ts = time.time()
+            engine.sync_metrics["telegram_connected"] = True
+            engine.sync_metrics["telegram_authorized"] = True
+            engine.sync_metrics["telegram_error"] = None
+            engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
+            engine.sync_metrics["last_successful_connection_at"] = now_ts
+            engine.sync_metrics["last_heartbeat_at"] = now_ts
+            engine.sync_metrics["consecutive_failures"] = 0
+        if hasattr(engine, "sentinel") and engine.sentinel:
+            engine.sentinel.attach_client(engine.client)
+        if hasattr(engine, "_schedule_reconciliation"):
+            engine._schedule_reconciliation(source_tag)
+        try:
+            await asyncio.wait_for(engine.get_dialogs(force=True), timeout=15.0)
+        except Exception as dlg_err:
+            logger.debug(f"Post-QR dialog refresh note: {dlg_err}")
+
+        user_payload = {
+            "id": active_user.id,
+            "first_name": getattr(active_user, "first_name", "") or "",
+            "username": getattr(active_user, "username", "") or ""
+        }
+        qr_auth_state["status"] = "authorized"
+        qr_auth_state["user"] = user_payload
+        qr_auth_state["error"] = None
+        return user_payload
 
     @app.get("/api/auth/qr")
     async def get_qr_auth():
-        nonlocal qr_poll_task
-        if qr_poll_task and not qr_poll_task.done():
-            qr_poll_task.cancel()
+        nonlocal qr_poll_task, qr_temp_client
+        async with qr_lock:
+            await _cleanup_qr_session(disconnect_client=True)
 
-        try:
-            if not engine.client.is_connected():
-                if hasattr(engine, "ensure_connected"):
-                    await engine.ensure_connected()
-                else:
-                    await engine.client.connect()
+            creds = Config.get_credentials() or {}
+            api_creds = Config.get_api_credentials()
+            api_id = creds.get("api_id") or api_creds["api_id"]
+            api_hash = creds.get("api_hash") or api_creds["api_hash"]
 
-            qr = await engine.client.qr_login()
-            qr_auth_state["status"] = "pending"
-            qr_auth_state["url"] = qr.url
-            qr_auth_state["expires"] = qr.expires.isoformat() if hasattr(qr, "expires") and qr.expires else ""
-            qr_auth_state["user"] = None
-            qr_auth_state["error"] = None
+            candidate_client = None
+            try:
+                # Use an isolated temporary MTProto client so generating/scanning a QR code
+                # never mutates an active authorized session or fails due to _permanent_auth_error.
+                candidate_client = TelegramClient(StringSession(), api_id, api_hash, **TELETHON_CLIENT_KWARGS)
+                await asyncio.wait_for(candidate_client.connect(), timeout=10.0)
+                qr = await asyncio.wait_for(candidate_client.qr_login(), timeout=12.0)
 
-            async def _finalize_qr_user(u):
-                temp_s = StringSession()
-                temp_s.set_dc(engine.client.session.dc_id, engine.client.session.server_address, engine.client.session.port)
-                temp_s.auth_key = engine.client.session.auth_key
-                saved_str = temp_s.save()
-                if saved_str:
-                    Config.save_string_session(saved_str)
-                if getattr(u, "phone", None):
-                    Config.save_phone("+" + str(u.phone).lstrip("+"))
-                me = await engine.client.get_me()
-                if me:
-                    engine._me_id = me.id
-                engine._permanent_auth_error = False
-                engine._mtproto_reconnect_failures = 0
-                if hasattr(engine, "sync_metrics"):
-                    now_ts = time.time()
-                    engine.sync_metrics["telegram_connected"] = True
-                    engine.sync_metrics["telegram_authorized"] = True
-                    engine.sync_metrics["telegram_error"] = None
-                    engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
-                    engine.sync_metrics["last_successful_connection_at"] = now_ts
-                    engine.sync_metrics["last_heartbeat_at"] = now_ts
-                if hasattr(engine, "sentinel") and engine.sentinel:
-                    engine.sentinel.attach_client(engine.client)
-                if hasattr(engine, "_schedule_reconciliation"):
-                    engine._schedule_reconciliation("qr_login")
-                await engine.get_dialogs(force=True)
-                qr_auth_state["status"] = "authorized"
-                qr_auth_state["user"] = {
-                    "id": u.id,
-                    "first_name": u.first_name,
-                    "username": u.username
-                }
+                qr_temp_client = candidate_client
+                expires_dt = getattr(qr, "expires", None)
+                expires_iso = expires_dt.isoformat() if expires_dt else ""
+                expires_in = 60
+                if expires_dt:
+                    try:
+                        now_utc = datetime.now(timezone.utc)
+                        exp_utc = expires_dt if expires_dt.tzinfo else expires_dt.replace(tzinfo=timezone.utc)
+                        expires_in = max(25, min(120, int((exp_utc - now_utc).total_seconds())))
+                    except Exception:
+                        expires_in = 60
 
-            async def _wait_for_qr_scan():
+                qr_svg_data_uri = None
                 try:
-                    user = await qr.wait(timeout=120)
-                    if user:
-                        await _finalize_qr_user(user)
-                except SessionPasswordNeededError:
-                    qr_auth_state["status"] = "password_needed"
-                except Exception as e:
-                    qr_auth_state["status"] = "expired"
-                    qr_auth_state["error"] = str(e)
+                    qr_svg_data_uri = generate_qr_svg_data_uri(qr.url)
+                except Exception as svg_err:
+                    logger.warning(f"Local QR SVG render fallback engaged: {svg_err}")
 
-            qr_poll_task = asyncio.create_task(_wait_for_qr_scan())
-            return {
-                "status": "ok",
-                "token_url": qr.url,
-                "expires": qr_auth_state["expires"]
-            }
-        except Exception as e:
-            logger.error(f"QR Login generation failed: {e}")
-            raise HTTPException(status_code=500, detail=f"Could not generate Telegram QR code: {e}")
+                qr_auth_state["status"] = "pending"
+                qr_auth_state["url"] = qr.url
+                qr_auth_state["expires"] = expires_iso
+                qr_auth_state["expires_in"] = expires_in
+                qr_auth_state["user"] = None
+                qr_auth_state["error"] = None
+
+                async def _wait_for_qr_scan(active_client, active_qr, wait_secs):
+                    nonlocal qr_temp_client
+                    keep_client = False
+                    try:
+                        user = await active_qr.wait(timeout=wait_secs)
+                        if user:
+                            await _finalize_qr_user(active_client, user, source_tag="qr_login")
+                            keep_client = True
+                    except asyncio.CancelledError:
+                        return
+                    except SessionPasswordNeededError:
+                        keep_client = True
+                        qr_auth_state["status"] = "password_needed"
+                        qr_auth_state["error"] = None
+                    except asyncio.TimeoutError:
+                        qr_auth_state["status"] = "expired"
+                        qr_auth_state["error"] = "QR code expired. Tap Refresh to generate a new QR code."
+                    except Exception as e:
+                        qr_auth_state["status"] = "expired"
+                        qr_auth_state["error"] = str(e)
+                    finally:
+                        if not keep_client:
+                            if qr_temp_client is active_client:
+                                qr_temp_client = None
+                            await _safe_disconnect_qr_client(active_client)
+
+                qr_poll_task = asyncio.create_task(_wait_for_qr_scan(candidate_client, qr, expires_in))
+                return {
+                    "status": "ok",
+                    "token_url": qr.url,
+                    "qr_svg_data_uri": qr_svg_data_uri,
+                    "expires": expires_iso,
+                    "expires_in": expires_in,
+                }
+            except FloodWaitError as e:
+                await _safe_disconnect_qr_client(candidate_client)
+                qr_auth_state["status"] = "error"
+                qr_auth_state["error"] = f"Telegram rate limit active. Wait {e.seconds}s."
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "detail": f"Telegram rate limit active. Wait {e.seconds}s before requesting a new QR code.",
+                        "subsystem": "TELEGRAM",
+                        "error_code": "FLOOD_WAIT",
+                    },
+                )
+            except asyncio.TimeoutError:
+                await _safe_disconnect_qr_client(candidate_client)
+                qr_auth_state["status"] = "error"
+                qr_auth_state["error"] = "Telegram connection timed out while generating QR code."
+                logger.error("QR Login generation timed out waiting for Telegram MTProto.")
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": "Telegram did not respond in time while generating the QR code. Please try again.",
+                        "subsystem": "TELEGRAM",
+                        "error_code": "TELEGRAM_TIMEOUT",
+                    },
+                )
+            except Exception as e:
+                await _safe_disconnect_qr_client(candidate_client)
+                err_msg = f"Could not generate Telegram QR code: {e}"
+                qr_auth_state["status"] = "error"
+                qr_auth_state["error"] = err_msg
+                logger.error(f"QR Login generation failed: {e}")
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": err_msg,
+                        "subsystem": "TELEGRAM",
+                        "error_code": "TELEGRAM_QR_FAILED",
+                    },
+                )
 
     @app.get("/api/auth/qr/status")
     async def get_qr_auth_status():
         return qr_auth_state
+
+    @app.post("/api/auth/qr/cancel")
+    async def cancel_qr_auth():
+        async with qr_lock:
+            await _cleanup_qr_session(disconnect_client=True)
+            qr_auth_state["status"] = "idle"
+            qr_auth_state["url"] = ""
+            qr_auth_state["expires"] = ""
+            qr_auth_state["expires_in"] = 0
+            qr_auth_state["error"] = None
+            return {"status": "idle"}
 
     class QrPasswordReq(BaseModel):
         password: str
 
     @app.post("/api/auth/qr/password")
     async def submit_qr_password(req: QrPasswordReq):
+        target_client = qr_temp_client if qr_temp_client is not None else getattr(engine, "client", None)
+        if target_client is None:
+            raise HTTPException(status_code=400, detail="QR login session expired. Please generate a new QR code.")
         try:
-            user = await engine.client.sign_in(password=req.password)
-            temp_s = StringSession()
-            temp_s.set_dc(engine.client.session.dc_id, engine.client.session.server_address, engine.client.session.port)
-            temp_s.auth_key = engine.client.session.auth_key
-            saved_str = temp_s.save()
-            if saved_str:
-                Config.save_string_session(saved_str)
-            if getattr(user, "phone", None):
-                Config.save_phone("+" + str(user.phone).lstrip("+"))
-            me = await engine.client.get_me()
-            if me:
-                engine._me_id = me.id
-            engine._permanent_auth_error = False
-            engine._mtproto_reconnect_failures = 0
-            if hasattr(engine, "sync_metrics"):
-                now_ts = time.time()
-                engine.sync_metrics["telegram_connected"] = True
-                engine.sync_metrics["telegram_authorized"] = True
-                engine.sync_metrics["telegram_error"] = None
-                engine.sync_metrics["connection_state"] = TelegramConnectionState.CONNECTED
-                engine.sync_metrics["last_successful_connection_at"] = now_ts
-                engine.sync_metrics["last_heartbeat_at"] = now_ts
-            if hasattr(engine, "sentinel") and engine.sentinel:
-                engine.sentinel.attach_client(engine.client)
-            if hasattr(engine, "_schedule_reconciliation"):
-                engine._schedule_reconciliation("qr_password")
-            await engine.get_dialogs(force=True)
-            qr_auth_state["status"] = "authorized"
-            qr_auth_state["user"] = {
-                "id": user.id,
-                "first_name": user.first_name,
-                "username": user.username
-            }
-            return {"status": "authorized", "user": qr_auth_state["user"]}
+            user = await asyncio.wait_for(target_client.sign_in(password=req.password), timeout=15.0)
+            user_payload = await _finalize_qr_user(target_client, user, source_tag="qr_password")
+            return {"status": "authorized", "user": user_payload}
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Telegram 2FA verification timed out. Please try again.")
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
 

@@ -7573,6 +7573,23 @@ body.theme-light input[type="checkbox"]:checked {
   to { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
+@keyframes kageSpin {
+  to { transform: rotate(360deg); }
+}
+
+.loading-spin {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.25);
+  border-top-color: #38bdf8;
+  border-radius: 50%;
+  animation: kageSpin 0.75s linear infinite;
+  vertical-align: middle;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
 .kage-panel-entering {
   animation: kageTabEnter 180ms var(--ease-smooth) both;
 }
@@ -11724,8 +11741,30 @@ body.theme-light .kage-skeleton-line::after {
     }
   }
 
+  let qrPollTimer = null;
+  let _qrFetchSeq = 0;
+  let _qrAbortCtrl = null;
+  let _qrActiveSession = false;
+
+  function _stopQrPollingAndCancel(notifyServer = false) {
+    if (qrPollTimer) {
+      clearInterval(qrPollTimer);
+      qrPollTimer = null;
+    }
+    _qrFetchSeq++;
+    if (_qrAbortCtrl) {
+      try { _qrAbortCtrl.abort(); } catch (_) {}
+      _qrAbortCtrl = null;
+    }
+    if (notifyServer && _qrActiveSession) {
+      _qrActiveSession = false;
+      fetch('/api/auth/qr/cancel', { method: 'POST', timeoutMs: 5000 }).catch(() => {});
+    }
+  }
+
   function closeAuthModal() {
     playZenSound('click');
+    _stopQrPollingAndCancel(true);
     const modal = document.getElementById('auth-modal');
     if (modal) modal.style.display = 'none';
   }
@@ -11734,7 +11773,6 @@ body.theme-light .kage-skeleton-line::after {
     if (e.target.id === 'auth-modal') closeAuthModal();
   }
 
-  let qrPollTimer = null;
   function switchAuthTab(tab) {
     const otpContent = document.getElementById('auth-tab-content-otp');
     const stringContent = document.getElementById('auth-tab-content-string');
@@ -11743,9 +11781,8 @@ body.theme-light .kage-skeleton-line::after {
     const stringBtn = document.getElementById('auth-tab-btn-string');
     const qrBtn = document.getElementById('auth-tab-btn-qr');
 
-    if (qrPollTimer && tab !== 'qr') {
-      clearInterval(qrPollTimer);
-      qrPollTimer = null;
+    if (tab !== 'qr') {
+      _stopQrPollingAndCancel(true);
     }
 
     if (tab === 'otp') {
@@ -11779,25 +11816,62 @@ body.theme-light .kage-skeleton-line::after {
     const statusEl = document.getElementById('auth-qr-status');
     const errEl = document.getElementById('auth-qr-error');
     const box2Fa = document.getElementById('auth-qr-2fa-box');
-    if (box2Fa) box2Fa.style.display = 'none';
-    if (errEl) errEl.style.display = 'none';
-    if (statusEl) statusEl.innerText = 'Requesting secure Telegram QR token...';
-    if (qrEl) qrEl.innerHTML = '<span class="loading-spin" style="width: 28px; height: 28px; border-width: 3px; border-color: #0c101a; border-top-color: transparent;"></span>';
 
-    if (qrPollTimer) clearInterval(qrPollTimer);
+    _stopQrPollingAndCancel(false);
+    const mySeq = ++_qrFetchSeq;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    _qrAbortCtrl = ctrl;
+    let localTimeoutTid = null;
+    let timedOut = false;
+    if (ctrl) {
+      localTimeoutTid = setTimeout(() => {
+        timedOut = true;
+        try { ctrl.abort(); } catch (_) {}
+      }, 18000);
+    }
+
+    if (box2Fa) box2Fa.style.display = 'none';
+    if (errEl) {
+      errEl.innerText = '';
+      errEl.style.display = 'none';
+    }
+    if (statusEl) {
+      statusEl.style.color = '#38bdf8';
+      statusEl.innerText = 'Requesting secure Telegram QR token...';
+    }
+    if (qrEl) {
+      qrEl.innerHTML = '<span class="loading-spin" style="width: 30px; height: 30px; border-width: 3px; border-color: rgba(12,16,26,0.2); border-top-color: #0c101a;"></span>';
+    }
 
     try {
-      const res = await fetch('/api/auth/qr');
+      const res = await fetch('/api/auth/qr', {
+        signal: ctrl ? ctrl.signal : undefined,
+        _kageCallerAbort: true,
+        cache: 'no-store'
+      });
+      if (mySeq !== _qrFetchSeq) return;
+
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || 'Could not generate QR code');
+        throw new Error(err.detail || `Could not generate QR code (HTTP ${res.status})`);
       }
       const data = await res.json();
+      if (mySeq !== _qrFetchSeq) return;
       if (!data.token_url) throw new Error('No QR token received from Telegram');
+
+      _qrActiveSession = true;
 
       if (qrEl) {
         qrEl.innerHTML = '';
-        if (typeof QRCode !== 'undefined') {
+        if (typeof data.qr_svg_data_uri === 'string' && data.qr_svg_data_uri.startsWith('data:image/svg+xml;base64,')) {
+          const img = document.createElement('img');
+          img.src = data.qr_svg_data_uri;
+          img.alt = 'Telegram Login QR Code';
+          img.width = 200;
+          img.height = 200;
+          img.style.cssText = 'width:200px;height:200px;display:block;border-radius:8px;image-rendering:pixelated;';
+          qrEl.appendChild(img);
+        } else if (typeof QRCode !== 'undefined') {
           new QRCode(qrEl, {
             text: data.token_url,
             width: 200,
@@ -11807,32 +11881,50 @@ body.theme-light .kage-skeleton-line::after {
             correctLevel: QRCode.CorrectLevel.M
           });
         } else {
-          const imgUrl = 'https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=' + encodeURIComponent(data.token_url);
-          qrEl.innerHTML = `<img src="${imgUrl}" alt="Telegram QR" style="width:200px;height:200px;border-radius: var(--radius-card);display:block;" />`;
+          throw new Error('QR renderer unavailable. Please refresh the page or use String Session / OTP.');
         }
       }
 
-      if (statusEl) statusEl.innerHTML = '📷 <b style="color:#34c759;">QR Code Active!</b> Scan with Telegram on your phone.';
+      if (statusEl) {
+        statusEl.style.color = '#34c759';
+        statusEl.innerHTML = '📷 <b>QR Code Active!</b> Scan with Telegram on your phone.';
+      }
       qrPollTimer = setInterval(pollQrStatus, 2000);
     } catch (e) {
-      if (statusEl) statusEl.innerText = 'Failed to generate QR';
+      if (mySeq !== _qrFetchSeq) return;
+      _qrActiveSession = false;
+      const msg = timedOut
+        ? 'Timed out waiting for Telegram to generate a QR token. Tap Refresh QR Code to retry.'
+        : (e && e.message ? e.message : 'Could not generate QR code');
+      if (qrEl) {
+        qrEl.innerHTML = '<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:#0c101a;padding:12px;text-align:center;"><div style="font-size:26px;line-height:1;">⚠️</div><div style="font-size:11px;font-weight:700;font-family:monospace;letter-spacing:0.04em;">QR UNAVAILABLE</div><div style="font-size:10px;color:#475569;line-height:1.35;">Tap Refresh below</div></div>';
+      }
+      if (statusEl) {
+        statusEl.style.color = '#f87171';
+        statusEl.innerText = 'Failed to generate QR';
+      }
       if (errEl) {
-        errEl.innerText = 'Error: ' + e.message;
+        errEl.innerText = 'Error: ' + msg;
         errEl.style.display = 'block';
       }
+    } finally {
+      if (localTimeoutTid) clearTimeout(localTimeoutTid);
+      if (_qrAbortCtrl === ctrl) _qrAbortCtrl = null;
     }
   }
 
   async function pollQrStatus() {
     try {
-      const res = await fetch('/api/auth/qr/status');
+      const res = await fetch('/api/auth/qr/status', { cache: 'no-store', timeoutMs: 8000 });
       if (!res.ok) return;
       const data = await res.json();
       const statusEl = document.getElementById('auth-qr-status');
       const box2Fa = document.getElementById('auth-qr-2fa-box');
+      const errEl = document.getElementById('auth-qr-error');
 
       if (data.status === 'authorized') {
-        if (qrPollTimer) clearInterval(qrPollTimer);
+        _qrActiveSession = false;
+        if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
         if (statusEl) statusEl.innerHTML = '<span style="color:#34c759;font-weight:700;">✅ Telegram Authorized! Loading War Room...</span>';
         if (window.showToast) showToast('👑 Telegram account successfully linked via QR!', 'success');
         setTimeout(() => {
@@ -11840,11 +11932,24 @@ body.theme-light .kage-skeleton-line::after {
           checkAuth();
         }, 1200);
       } else if (data.status === 'password_needed') {
-        if (statusEl) statusEl.innerText = '⚠️ 2-Step Verification password required.';
+        if (statusEl) {
+          statusEl.style.color = '#fbbf24';
+          statusEl.innerText = '⚠️ 2-Step Verification password required.';
+        }
         if (box2Fa) box2Fa.style.display = 'block';
-      } else if (data.status === 'expired') {
-        if (qrPollTimer) clearInterval(qrPollTimer);
-        if (statusEl) statusEl.innerText = 'QR Code expired. Tap Refresh to generate new QR.';
+      } else if (data.status === 'expired' || data.status === 'error') {
+        _qrActiveSession = false;
+        if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+        if (statusEl) {
+          statusEl.style.color = '#f87171';
+          statusEl.innerText = data.status === 'expired'
+            ? 'QR Code expired. Tap Refresh to generate new QR.'
+            : 'QR login failed. Tap Refresh to try again.';
+        }
+        if (errEl && data.error) {
+          errEl.innerText = 'Error: ' + data.error;
+          errEl.style.display = 'block';
+        }
       }
     } catch (e) {}
   }
@@ -24750,6 +24855,7 @@ body.theme-light .kage-skeleton-line::after {
     }
 
     const urlStr = typeof url === 'string' ? url : (url && url.url) || '';
+    const isAuthReq = urlStr.startsWith('/api/auth/');
     const isHistoryReq = urlStr.startsWith('/api/messages?') || urlStr.includes('/api/messages/history');
     const isHealthProbe = urlStr.startsWith('/api/system/health') || urlStr.startsWith('/health');
     const isLongRunning = urlStr.includes('/audio_stream') || urlStr.includes('/export/') || urlStr.includes('/recording/') || urlStr.includes('/upload_') || urlStr.includes('/scan') || urlStr.includes('/deep_scan');
@@ -24765,7 +24871,7 @@ body.theme-light .kage-skeleton-line::after {
     let response;
     try {
       response = await _rawFetch(url, nextOpts);
-      if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/') && !isHealthProbe) {
+      if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/') && !isHealthProbe && !isAuthReq) {
         if (isHistoryReq) {
           reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `History endpoint returned HTTP ${response.status} [${reqCorrId}]`);
         } else {
@@ -24794,7 +24900,7 @@ body.theme-light .kage-skeleton-line::after {
         // Caller-initiated AbortError (e.g. history timeout or group switch) must NOT declare the server offline
         throw fetchErr;
       }
-      if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/') && !isHealthProbe) {
+      if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/') && !isHealthProbe && !isAuthReq) {
         if (isHistoryReq) {
           reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `${fetchErr?.message || 'History request failed'} [${reqCorrId}]`);
         } else {
