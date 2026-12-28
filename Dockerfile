@@ -3,9 +3,14 @@
 # ==============================================================================
 FROM python:3.11-slim-bookworm
 
-# Prevent Python from writing .pyc files and enable unbuffered output
+# Prevent Python from writing .pyc files, enable unbuffered output,
+# and tune glibc malloc to stop 64MB arena fragmentation on 512MB Render free tier.
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONMALLOC=malloc \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
     PIP_NO_CACHE_DIR=1 \
     HEADLESS=1 \
     DOCKER=1 \

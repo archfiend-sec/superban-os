@@ -930,10 +930,12 @@ class PostgresPoolWrapper:
         except Exception:
             env_min = min_size
         self.min_size = max(1, min(env_min, 5))
+        constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
+        default_max = "4" if constrained else "8"
         try:
-            env_max = int(os.environ.get("PG_POOL_MAX_SIZE", "8"))
+            env_max = int(os.environ.get("PG_POOL_MAX_SIZE", default_max))
         except Exception:
-            env_max = 8
+            env_max = int(default_max)
         self.max_size = max_size if max_size is not None else max(self.min_size + 1, min(env_max, 20))
         try:
             self.acquire_timeout = max(1.0, min(float(os.environ.get("PG_ACQUIRE_TIMEOUT", "4.5")), 20.0))

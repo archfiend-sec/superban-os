@@ -9,6 +9,14 @@ services:
     envVars:
       - key: HEADLESS
         value: "1"
+      - key: PYTHONMALLOC
+        value: malloc
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: MALLOC_MMAP_THRESHOLD_
+        value: "131072"
+      - key: MALLOC_TRIM_THRESHOLD_
+        value: "131072"
       - key: TELEGRAM_API_ID
         sync: false
       - key: TELEGRAM_API_HASH

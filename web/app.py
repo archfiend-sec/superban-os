@@ -1,5 +1,7 @@
 import asyncio
 import csv
+import gzip
+import hashlib
 import inspect
 import io
 import json
@@ -300,7 +302,7 @@ def create_app(engine: SuperBanEngine):
     app.add_middleware(
         StreamingSafeGZipMiddleware,
         minimum_size=1024,
-        compresslevel=6,
+        compresslevel=4,
     )
     app.add_middleware(
         CORSMiddleware,
@@ -1139,17 +1141,41 @@ def create_app(engine: SuperBanEngine):
         clamped_limit = max(1, min(int(limit), 200))
         return await engine.db.get_security_audit_logs(limit=clamped_limit)
 
+    _index_cache: Dict[str, Any] = {"mtime_ns": -1, "size": -1, "etag": "", "gz": b""}
+
     @app.get("/", response_class=HTMLResponse)
     @app.head("/")
-    async def get_index():
+    async def get_index(request: Request):
         index_file = STATIC_DIR / "index.html"
         if not index_file.exists():
             raise HTTPException(status_code=404, detail="Index file not found")
-        return FileResponse(index_file, headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "Pragma": "no-cache",
-            "Expires": "0"
-        })
+        st = index_file.stat()
+        if _index_cache["mtime_ns"] != st.st_mtime_ns or _index_cache["size"] != st.st_size:
+            raw_html = index_file.read_bytes()
+            etag = f'"{hashlib.blake2b(raw_html, digest_size=8).hexdigest()}"'
+            _index_cache["gz"] = gzip.compress(raw_html, compresslevel=6)
+            _index_cache["etag"] = etag
+            _index_cache["mtime_ns"] = st.st_mtime_ns
+            _index_cache["size"] = st.st_size
+            del raw_html
+
+        base_headers = {
+            "Cache-Control": "no-cache, must-revalidate",
+            "ETag": _index_cache["etag"],
+            "Vary": "Accept-Encoding",
+        }
+        inm = request.headers.get("if-none-match", "")
+        if inm and _index_cache["etag"] in inm:
+            return Response(status_code=304, headers=base_headers)
+
+        accept_enc = (request.headers.get("accept-encoding") or "").lower()
+        if "gzip" in accept_enc and _index_cache["gz"]:
+            return Response(
+                content=_index_cache["gz"],
+                media_type="text/html; charset=utf-8",
+                headers={**base_headers, "Content-Encoding": "gzip"},
+            )
+        return FileResponse(index_file, media_type="text/html; charset=utf-8", headers=base_headers)
 
     # ═══════════════════════════════════════════════════════
     #   PWA & BRAND ASSET SERVING (ICONS, MANIFEST, FAVICONS)
@@ -1963,7 +1989,7 @@ def create_app(engine: SuperBanEngine):
             cached_members[req.group_id] = members
             cached_members_ts[req.group_id] = time.time()
             # Bound member cache to fit comfortably within 512MB Render RAM
-            _max_cached_groups = 3 if _constrained_web else 8
+            _max_cached_groups = 2 if _constrained_web else 8
             while len(cached_members) > _max_cached_groups:
                 oldest_gid = min(cached_members_ts, key=lambda k: cached_members_ts.get(k, 0.0), default=None)
                 if oldest_gid is not None and oldest_gid != req.group_id:
@@ -4570,29 +4596,49 @@ def create_app(engine: SuperBanEngine):
             offset=offset
         )
 
+    def _stream_csv_response(headers_row: List[str], rows_iter, filename: str) -> StreamingResponse:
+        def _gen():
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(headers_row)
+            for row in rows_iter:
+                w.writerow(row)
+                if buf.tell() >= 32768:
+                    yield buf.getvalue()
+                    buf.seek(0)
+                    buf.truncate(0)
+            if buf.tell() > 0:
+                yield buf.getvalue()
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+
+    _export_limit = 2500 if _constrained_web else 5000
+
     @app.get("/api/siphon/export")
     async def export_siphon_records(job_id: Optional[str] = None, group_id: Optional[int] = None, format: str = "csv"):
         if not engine.db:
             raise HTTPException(status_code=500, detail="Database offline")
-        records = await engine.db.get_siphon_records(job_id=job_id, group_id=group_id, limit=5000)
+        records = await engine.db.get_siphon_records(job_id=job_id, group_id=group_id, limit=_export_limit)
         if format == "json":
             return records
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(["ID", "Job ID", "Group ID", "Group Title", "Message ID", "Sender ID", "Sender Name", "Username", "Message Type", "Collected At", "Message Text"])
-        for r in records:
-            writer.writerow([
+        rows_iter = (
+            [
                 r.get("id"), r.get("job_id"), r.get("group_id"), r.get("group_title"),
                 r.get("message_id"), r.get("sender_id"), r.get("sender_name"),
                 r.get("sender_username"), r.get("message_type"), r.get("collected_at"),
                 _sanitize_csv_cell(r.get("message_text") or "")
-            ])
-        output.seek(0)
-        return StreamingResponse(
-            iter([output.getvalue()]),
-            media_type="text/csv",
-            headers={"Content-Disposition": "attachment; filename=kage_siphon_collected_intel.csv"}
+            ]
+            for r in records
+        )
+        return _stream_csv_response(
+            ["ID", "Job ID", "Group ID", "Group Title", "Message ID", "Sender ID", "Sender Name", "Username", "Message Type", "Collected At", "Message Text"],
+            rows_iter,
+            "kage_siphon_collected_intel.csv",
         )
 
     # =========================================================================
@@ -4724,27 +4770,25 @@ def create_app(engine: SuperBanEngine):
     async def export_radar_indicators(format: str = "csv"):
         if not engine.db:
             raise HTTPException(status_code=500, detail="Database offline")
-        indicators = await engine.db.get_threat_indicators(limit=5000)
+        indicators = await engine.db.get_threat_indicators(limit=_export_limit)
         if format == "json":
             return indicators
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(["ID", "Type", "Indicator Value", "Group ID", "Group Title", "Severity", "Sender Name", "Occurrences", "Acknowledged", "First Seen", "Last Seen", "Context"])
-        for ind in indicators:
-            writer.writerow([
+        rows_iter = (
+            [
                 ind.get("id"), ind.get("indicator_type"), _sanitize_csv_cell(ind.get("indicator_value") or ""),
                 ind.get("group_id"), ind.get("group_title"), ind.get("severity"),
                 _sanitize_csv_cell(ind.get("sender_name") or ""), ind.get("occurrence_count"),
                 "YES" if ind.get("is_acknowledged") else "NO",
                 ind.get("first_seen"), ind.get("last_seen"),
                 _sanitize_csv_cell(ind.get("context") or "")
-            ])
-        output.seek(0)
-        return StreamingResponse(
-            iter([output.getvalue()]),
-            media_type="text/csv",
-            headers={"Content-Disposition": "attachment; filename=kage_threat_intel_indicators.csv"}
+            ]
+            for ind in indicators
+        )
+        return _stream_csv_response(
+            ["ID", "Type", "Indicator Value", "Group ID", "Group Title", "Severity", "Sender Name", "Occurrences", "Acknowledged", "First Seen", "Last Seen", "Context"],
+            rows_iter,
+            "kage_threat_intel_indicators.csv",
         )
 
     # =========================================================================
@@ -4979,13 +5023,13 @@ def create_app(engine: SuperBanEngine):
                 group_id=norm_gid,
                 sort_by=sort_by,
                 filter_mode=filter_mode,
-                limit=5000,
+                limit=_export_limit,
                 query=query
             )
 
         # 2. Fall back to live participant inspection if DB is empty
         if not members and entity:
-            members = await engine.inspect_group_members(entity, limit=5000)
+            members = await engine.inspect_group_members(entity, limit=_export_limit)
 
         if not members and not entity:
             raise HTTPException(status_code=404, detail="Target group not found and no offline records available")
@@ -4993,53 +5037,39 @@ def create_app(engine: SuperBanEngine):
         if format == "json":
             return members
 
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow([
-            "User ID", "Full Name", "Username", "Reputation Score", "Reputation Tier",
-            "Archetype", "Message Count", "Reactions Received", "First Seen", "Last Seen",
-            "Is Premium", "Is Verified", "Is Bot", "Is Risky"
-        ])
+        def _member_rows():
+            for m in members:
+                uid = m.get("user_id") or m.get("id") or 0
+                fname = m.get("full_name") or m.get("name") or "User"
+                uname = m.get("username") or ""
+                rep_score = m.get("reputation_score") if m.get("reputation_score") is not None else m.get("trust_score", 50)
+                rep_tier = m.get("reputation_tier") or m.get("trust_level", "NEUTRAL CITIZEN")
+                archetype = m.get("persona_archetype") or "CITIZEN"
+                msg_cnt = m.get("message_count", 0)
+                rx_cnt = m.get("reactions_received", 0)
+                f_seen = m.get("first_seen") or m.get("vintage", "Standard Account")
+                l_seen = m.get("last_seen", "")
+                is_prem = "YES" if m.get("is_premium") else "NO"
+                is_ver = "YES" if m.get("is_verified") else "NO"
+                is_b = "YES" if m.get("is_bot") else "NO"
+                is_risk = "YES" if (m.get("is_scam") or m.get("is_fake") or (m.get("risk_flags") and len(m.get("risk_flags")) > 0) or rep_score < 40) else "NO"
+                yield [
+                    _sanitize_csv_cell(uid), _sanitize_csv_cell(fname), _sanitize_csv_cell(uname),
+                    _sanitize_csv_cell(rep_score), _sanitize_csv_cell(rep_tier), _sanitize_csv_cell(archetype),
+                    _sanitize_csv_cell(msg_cnt), _sanitize_csv_cell(rx_cnt), _sanitize_csv_cell(f_seen),
+                    _sanitize_csv_cell(l_seen), _sanitize_csv_cell(is_prem), _sanitize_csv_cell(is_ver),
+                    _sanitize_csv_cell(is_b), _sanitize_csv_cell(is_risk),
+                ]
 
-        for m in members:
-            uid = m.get("user_id") or m.get("id") or 0
-            fname = m.get("full_name") or m.get("name") or "User"
-            uname = m.get("username") or ""
-            rep_score = m.get("reputation_score") if m.get("reputation_score") is not None else m.get("trust_score", 50)
-            rep_tier = m.get("reputation_tier") or m.get("trust_level", "NEUTRAL CITIZEN")
-            archetype = m.get("persona_archetype") or "CITIZEN"
-            msg_cnt = m.get("message_count", 0)
-            rx_cnt = m.get("reactions_received", 0)
-            f_seen = m.get("first_seen") or m.get("vintage", "Standard Account")
-            l_seen = m.get("last_seen", "")
-            is_prem = "YES" if m.get("is_premium") else "NO"
-            is_ver = "YES" if m.get("is_verified") else "NO"
-            is_b = "YES" if m.get("is_bot") else "NO"
-            is_risk = "YES" if (m.get("is_scam") or m.get("is_fake") or (m.get("risk_flags") and len(m.get("risk_flags")) > 0) or rep_score < 40) else "NO"
-
-            writer.writerow([
-                _sanitize_csv_cell(uid),
-                _sanitize_csv_cell(fname),
-                _sanitize_csv_cell(uname),
-                _sanitize_csv_cell(rep_score),
-                _sanitize_csv_cell(rep_tier),
-                _sanitize_csv_cell(archetype),
-                _sanitize_csv_cell(msg_cnt),
-                _sanitize_csv_cell(rx_cnt),
-                _sanitize_csv_cell(f_seen),
-                _sanitize_csv_cell(l_seen),
-                _sanitize_csv_cell(is_prem),
-                _sanitize_csv_cell(is_ver),
-                _sanitize_csv_cell(is_b),
-                _sanitize_csv_cell(is_risk)
-            ])
-
-        output.seek(0)
         clean_title = "".join(c for c in group_title if c.isalnum() or c in ('_', '-')) or "group"
-        return StreamingResponse(
-            iter([output.getvalue()]),
-            media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename=superban_members_{clean_title}.csv"}
+        return _stream_csv_response(
+            [
+                "User ID", "Full Name", "Username", "Reputation Score", "Reputation Tier",
+                "Archetype", "Message Count", "Reactions Received", "First Seen", "Last Seen",
+                "Is Premium", "Is Verified", "Is Bot", "Is Risky"
+            ],
+            _member_rows(),
+            f"superban_members_{clean_title}.csv",
         )
 
     @app.get("/api/siphon/logs")
@@ -5097,17 +5127,14 @@ def create_app(engine: SuperBanEngine):
     async def export_entities_csv(group_id: Optional[int] = None, format: str = "csv"):
         if not engine.db:
             raise HTTPException(status_code=500, detail="Database offline")
-        data = await engine.db.get_extracted_entities(group_id=group_id, limit=5000)
+        data = await engine.db.get_extracted_entities(group_id=group_id, limit=_export_limit)
         items = data.get("items", [])
-        
+
         if format == "json":
             return items
-            
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(["ID", "Timestamp", "Group Title", "Group ID", "Sender ID", "Sender Name", "Entity Type", "Entity Value", "Context"])
-        for it in items:
-            writer.writerow([
+
+        rows_iter = (
+            [
                 it.get("id"),
                 _sanitize_csv_cell(it.get("timestamp")),
                 _sanitize_csv_cell(it.get("group_title")),
@@ -5117,46 +5144,43 @@ def create_app(engine: SuperBanEngine):
                 _sanitize_csv_cell(it.get("entity_type")),
                 _sanitize_csv_cell(it.get("entity_value")),
                 _sanitize_csv_cell(it.get("context")),
-            ])
-        output.seek(0)
-        return StreamingResponse(
-            iter([output.getvalue()]),
-            media_type="text/csv",
-            headers={"Content-Disposition": "attachment; filename=kage_threat_indicators.csv"}
+            ]
+            for it in items
+        )
+        return _stream_csv_response(
+            ["ID", "Timestamp", "Group Title", "Group ID", "Sender ID", "Sender Name", "Entity Type", "Entity Value", "Context"],
+            rows_iter,
+            "kage_threat_indicators.csv",
         )
 
     @app.get("/api/export/ghost")
     async def export_ghost_csv(group_id: Optional[int] = None, format: str = "csv"):
         if not engine.db:
             raise HTTPException(status_code=500, detail="Database offline")
-        items = await engine.db.get_ghost_messages(group_id=group_id, filter_mode='all', limit=5000)
-        
+        items = await engine.db.get_ghost_messages(group_id=group_id, filter_mode='all', limit=_export_limit)
+
         if format == "json":
             return items
-            
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(["ID", "Status", "Date Sent", "Date Deleted/Edited", "Group Title", "Sender ID", "Sender Name", "Username", "Message Text", "Original Text Before Edit"])
-        for it in items:
-            status = "DELETED" if it.get("is_deleted") else "EDITED"
-            date_action = it.get("date_deleted") or it.get("date_edited") or ""
-            writer.writerow([
+
+        rows_iter = (
+            [
                 it.get("id"),
-                status,
+                "DELETED" if it.get("is_deleted") else "EDITED",
                 _sanitize_csv_cell(it.get("date_sent")),
-                _sanitize_csv_cell(date_action),
+                _sanitize_csv_cell(it.get("date_deleted") or it.get("date_edited") or ""),
                 _sanitize_csv_cell(it.get("group_title")),
                 it.get("user_id"),
                 _sanitize_csv_cell(it.get("full_name")),
                 _sanitize_csv_cell(it.get("username")),
                 _sanitize_csv_cell(it.get("text")),
                 _sanitize_csv_cell(it.get("original_text") or ""),
-            ])
-        output.seek(0)
-        return StreamingResponse(
-            iter([output.getvalue()]),
-            media_type="text/csv",
-            headers={"Content-Disposition": "attachment; filename=superban_ghost_vault_evidence.csv"}
+            ]
+            for it in items
+        )
+        return _stream_csv_response(
+            ["ID", "Status", "Date Sent", "Date Deleted/Edited", "Group Title", "Sender ID", "Sender Name", "Username", "Message Text", "Original Text Before Edit"],
+            rows_iter,
+            "superban_ghost_vault_evidence.csv",
         )
 
     # Mount /static for public assets (icons, manifest, etc.)

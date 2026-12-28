@@ -1300,14 +1300,15 @@ class SuperBanEngine:
                 norm = normalize_telegram_role(p_tl)
                 roles_map[admin_user.id] = norm
             self._group_roles_cache[gid] = {'roles': roles_map, 'time': time.time()}
-            if len(self._group_roles_cache) > 200:
-                for old_k in list(self._group_roles_cache.keys())[:40]:
+            _cap_roles = 40 if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")) else 200
+            if len(self._group_roles_cache) > _cap_roles:
+                for old_k in list(self._group_roles_cache.keys())[:max(10, _cap_roles // 4)]:
                     self._group_roles_cache.pop(old_k, None)
             if not hasattr(self, '_admins_cache'):
                 self._admins_cache = {}
             self._admins_cache[gid] = {'admins': set(roles_map.keys()), 'time': time.time()}
-            if len(self._admins_cache) > 200:
-                for old_k in list(self._admins_cache.keys())[:40]:
+            if len(self._admins_cache) > _cap_roles:
+                for old_k in list(self._admins_cache.keys())[:max(10, _cap_roles // 4)]:
                     self._admins_cache.pop(old_k, None)
         except Exception as e:
             logger.warning(f"Authoritative admin discovery warning: {e}")
@@ -1608,52 +1609,76 @@ class SuperBanEngine:
             self._scan_semaphore = sem
         return sem
 
+    _libc_malloc_trim = None
+
+    @classmethod
+    def _malloc_trim(cls) -> None:
+        """Return freed glibc heap pages back to the Linux kernel (safe no-op on non-glibc platforms)."""
+        if os.uname().sysname != "Linux":
+            return
+        try:
+            fn = cls._libc_malloc_trim
+            if fn is None:
+                import ctypes
+                libc = ctypes.CDLL("libc.so.6")
+                fn = getattr(libc, "malloc_trim", None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_size_t]
+                    fn.restype = ctypes.c_int
+                cls._libc_malloc_trim = fn if fn is not None else False
+            if fn and fn is not False:
+                fn(0)
+        except Exception:
+            cls._libc_malloc_trim = False
+
     def release_memory_pressure(self, aggressive: bool = False) -> Dict[str, Any]:
-        """Trim transient caches, drop finished task refs, and run GC safely to stay under container RAM limits."""
+        """Trim transient caches, drop finished task refs, run GC, and release heap pages to OS."""
         now_t = time.time()
         constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
-        if aggressive or (now_t - getattr(self, "_dialogs_cache_time", 0.0)) > (120.0 if constrained else 180.0):
+        if aggressive or (now_t - getattr(self, "_dialogs_cache_time", 0.0)) > (90.0 if constrained else 180.0):
             if not getattr(self, "_active_deep_scans_in_flight", None) and getattr(self, "_dialogs_cache", None):
                 self._dialogs_cache = []
                 self._dialogs_cache_time = 0.0
         roles_cache = getattr(self, "_group_roles_cache", None)
-        if isinstance(roles_cache, dict) and len(roles_cache) > (15 if (aggressive or constrained) else 100):
-            for k in list(roles_cache.keys())[:max(1, len(roles_cache) - 15)]:
+        if isinstance(roles_cache, dict) and len(roles_cache) > (10 if (aggressive or constrained) else 100):
+            for k in list(roles_cache.keys())[:max(1, len(roles_cache) - 10)]:
                 roles_cache.pop(k, None)
         admins_cache = getattr(self, "_admins_cache", None)
-        if isinstance(admins_cache, dict) and len(admins_cache) > (10 if (aggressive or constrained) else 50):
+        if isinstance(admins_cache, dict) and len(admins_cache) > (8 if (aggressive or constrained) else 50):
             admins_cache.clear()
         call_cache = getattr(self, "_call_input_cache", None)
-        if isinstance(call_cache, dict) and len(call_cache) > 10:
-            for k in list(call_cache.keys())[:max(1, len(call_cache) - 5)]:
+        if isinstance(call_cache, dict) and len(call_cache) > (6 if (aggressive or constrained) else 10):
+            for k in list(call_cache.keys())[:max(1, len(call_cache) - 4)]:
                 call_cache.pop(k, None)
         # Drop completed media download task references so finished Task objects/events can be freed
         media_tasks = getattr(self, "_media_download_tasks", None)
         if isinstance(media_tasks, dict) and media_tasks:
             for tk in [k for k, t in list(media_tasks.items()) if (t is None or (hasattr(t, "done") and t.done()))]:
                 media_tasks.pop(tk, None)
-        # Trim old finished deep-scan status dicts (keep last 8 completed entries for UI polling)
-        if isinstance(self.active_deep_scans, dict) and len(self.active_deep_scans) > 16:
+        # Trim old finished deep-scan status dicts (keep last 6 completed entries on constrained containers)
+        keep_done = 6 if constrained else 8
+        if isinstance(self.active_deep_scans, dict) and len(self.active_deep_scans) > (keep_done * 2):
             done_keys = [
                 k for k, v in list(self.active_deep_scans.items())
                 if isinstance(v, dict) and v.get("status") in ("COMPLETED", "FAILED", "CANCELLED", "PAUSED")
                 and k not in self._active_deep_scans_in_flight
             ]
-            for dk in done_keys[:-8]:
+            for dk in done_keys[:-keep_done]:
                 self.active_deep_scans.pop(dk, None)
         sentinel = getattr(self, "sentinel", None)
         if sentinel and hasattr(sentinel, "_trim_cache"):
-            sender_cap = 400 if (aggressive or constrained) else 1200
-            chat_cap = 100 if (aggressive or constrained) else 300
-            rep_cap = 600 if (aggressive or constrained) else 1500
-            msg_cap = 300 if (aggressive or constrained) else 800
-            sentinel._trim_cache(sentinel._sender_cache, sender_cap, max(100, sender_cap // 3))
-            sentinel._trim_cache(sentinel._chat_title_cache, chat_cap, max(25, chat_cap // 3))
-            sentinel._trim_cache(sentinel._member_rep_cache, rep_cap, max(150, rep_cap // 3))
+            sender_cap = 250 if aggressive else (400 if constrained else 1200)
+            chat_cap = 60 if aggressive else (100 if constrained else 300)
+            rep_cap = 300 if aggressive else (400 if constrained else 1500)
+            msg_cap = 150 if aggressive else (250 if constrained else 800)
+            sentinel._trim_cache(sentinel._sender_cache, sender_cap, max(80, sender_cap // 3))
+            sentinel._trim_cache(sentinel._chat_title_cache, chat_cap, max(20, chat_cap // 3))
+            sentinel._trim_cache(sentinel._member_rep_cache, rep_cap, max(100, rep_cap // 3))
             if len(sentinel._recent_msg_cache) > msg_cap:
                 for k in list(sentinel._recent_msg_cache.keys())[:len(sentinel._recent_msg_cache) - msg_cap]:
                     sentinel._recent_msg_cache.pop(k, None)
         gc.collect()
+        self._malloc_trim()
         rss_mb = self.get_process_rss_mb()
         lim_mb = self.get_memory_soft_limit_mb()
         if hasattr(self, "sync_metrics") and isinstance(self.sync_metrics, dict):
@@ -4522,7 +4547,8 @@ class SuperBanEngine:
                             "is_verified": bool(getattr(sender, 'verified', False))
                         }
                         if hasattr(self.sentinel, '_trim_cache'):
-                            self.sentinel._trim_cache(self.sentinel._sender_cache, 600, 150)
+                            _s_cap = int(getattr(self.sentinel, '_sender_cache_cap', 600))
+                            self.sentinel._trim_cache(self.sentinel._sender_cache, _s_cap, max(80, _s_cap // 3))
 
                 # STRICT OPSEC: Mask own userbot identity from wiretap surveillance
                 is_self = bool(
@@ -4884,29 +4910,56 @@ class SuperBanEngine:
             return summary
 
     async def _transcode_to_mp3(self, source_path: Path, target_mp3: Path) -> bool:
-        """Transcode OGG/Opus/OGA voice note to universal MP3 format using ffmpeg."""
-        try:
-            if not source_path.exists() or source_path.stat().st_size == 0:
-                return False
-            if target_mp3.exists() and target_mp3.stat().st_size > 0:
-                return True
+        """Transcode OGG/Opus/OGA voice note to universal MP3 format using bounded ffmpeg concurrency."""
+        if not source_path.exists() or source_path.stat().st_size == 0:
+            return False
+        if target_mp3.exists() and target_mp3.stat().st_size > 0:
+            return True
 
-            ffmpeg_bin = self._get_ffmpeg_bin()
-            tmp_target = target_mp3.parent / f"{target_mp3.stem}_{secrets.token_hex(4)}.tmp"
-            proc = await asyncio.create_subprocess_exec(
-                ffmpeg_bin, "-y", "-i", str(source_path),
-                "-c:a", "libmp3lame", "-b:a", "64k",
-                "-ar", "44100",
-                str(tmp_target),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL
-            )
-            await asyncio.wait_for(proc.wait(), timeout=12.0)
-            if tmp_target.exists() and tmp_target.stat().st_size > 0:
-                os.replace(tmp_target, target_mp3)
-                logger.info(f"🎙️ Transcoded voice note to MP3: {target_mp3.name} ({target_mp3.stat().st_size} bytes)")
-                return True
+        constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
+        loop = asyncio.get_running_loop()
+        sems = getattr(self, "_ffmpeg_loop_sems", None)
+        if sems is None:
+            sems = weakref.WeakKeyDictionary()
+            self._ffmpeg_loop_sems = sems
+        sem = sems.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(1 if constrained else 2)
+            sems[loop] = sem
+
+        proc = None
+        tmp_target = None
+        try:
+            async with sem:
+                if target_mp3.exists() and target_mp3.stat().st_size > 0:
+                    return True
+                ffmpeg_bin = self._get_ffmpeg_bin()
+                tmp_target = target_mp3.parent / f"{target_mp3.stem}_{secrets.token_hex(4)}.tmp"
+                proc = await asyncio.create_subprocess_exec(
+                    ffmpeg_bin, "-y", "-i", str(source_path),
+                    "-threads", "1",
+                    "-c:a", "libmp3lame", "-b:a", "64k",
+                    "-ar", "44100",
+                    str(tmp_target),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL
+                )
+                await asyncio.wait_for(proc.wait(), timeout=12.0)
+                if tmp_target.exists() and tmp_target.stat().st_size > 0:
+                    os.replace(tmp_target, target_mp3)
+                    logger.info(f"🎙️ Transcoded voice note to MP3: {target_mp3.name} ({target_mp3.stat().st_size} bytes)")
+                    return True
         except Exception as e:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            if tmp_target is not None and tmp_target.exists():
+                try:
+                    tmp_target.unlink()
+                except Exception:
+                    pass
             logger.debug(f"Voice note transcoding error: {e}")
         return False
 
@@ -5242,8 +5295,9 @@ class SuperBanEngine:
             res = InputGroupCall(id=call.id, access_hash=call.access_hash)
         
         self._call_input_cache[gid] = {'input': res, 'time': time.time()}
-        if len(self._call_input_cache) > 200:
-            for old_k in list(self._call_input_cache.keys())[:40]:
+        _cap_calls = 40 if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")) else 200
+        if len(self._call_input_cache) > _cap_calls:
+            for old_k in list(self._call_input_cache.keys())[:max(10, _cap_calls // 4)]:
                 self._call_input_cache.pop(old_k, None)
         return res
 
@@ -6961,22 +7015,11 @@ class SuperBanEngine:
             session = await self.start_vc_recording(group_id)
 
         session["chunks_received"] = int(session.get("chunks_received") or 0) + 1
-        rec_id = session.get("id")
-        chunk_file = f"/tmp/vc_recordings/chunk_{rec_id}_{session['chunks_received']}.tmp"
-        with open(chunk_file, "wb") as f:
-            f.write(audio_bytes)
-
         target_file = session.get("file_path")
-        if target_file and os.path.exists(chunk_file):
-            with open(chunk_file, "rb") as rf:
-                with open(target_file, "ab") as wf:
-                    wf.write(rf.read())
-
-        if os.path.exists(chunk_file):
-            try:
-                os.remove(chunk_file)
-            except Exception:
-                pass
+        if target_file and audio_bytes:
+            # Append directly without writing a temp file and re-reading the chunk into RAM
+            with open(target_file, "ab") as wf:
+                wf.write(audio_bytes)
 
         return self._format_vc_recording_telemetry(session)
 

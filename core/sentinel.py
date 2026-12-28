@@ -69,17 +69,17 @@ class SentinelShield:
 
         # Durable Ingestion Queue & Background Retry Task (strictly bounded for 512MB containers)
         _constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
-        self._ingestion_retry_queue: asyncio.Queue = asyncio.Queue(maxsize=500 if _constrained else 2000)
+        self._ingestion_retry_queue: asyncio.Queue = asyncio.Queue(maxsize=300 if _constrained else 2000)
         self._retry_queued_keys: Set[Tuple[int, int]] = set()
         self._retry_max_attempts: int = 10
         self._needs_db_gap_reconcile: bool = False
         self._retry_worker_task = None
         self._activity_buffer: Dict[Tuple[int, int, int], int] = defaultdict(int)
         self._activity_flush_task = None
-        self._sender_cache_cap: int = 600 if _constrained else 1500
-        self._chat_title_cache_cap: int = 150 if _constrained else 400
-        self._member_rep_cache_cap: int = 800 if _constrained else 2000
-        self._recent_msg_cache_cap: int = 500 if _constrained else 1200
+        self._sender_cache_cap: int = 400 if _constrained else 1500
+        self._chat_title_cache_cap: int = 100 if _constrained else 400
+        self._member_rep_cache_cap: int = 400 if _constrained else 2000
+        self._recent_msg_cache_cap: int = 250 if _constrained else 1200
         self._ensure_retry_worker()
 
         self.event_callbacks: List[Callable[[Dict[str, Any]], Any]] = []

@@ -199,10 +199,13 @@ async def main():
     except Exception:
         pass
 
+    _constrained_runtime = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
+
     async def _runtime_health_monitor_loop():
+        poll_interval = 10.0 if _constrained_runtime else 30.0
         while not getattr(engine, "_shutting_down", False):
             try:
-                await asyncio.sleep(30.0)
+                await asyncio.sleep(poll_interval)
                 if getattr(engine, "_shutting_down", False):
                     break
                 t0 = time.perf_counter()
@@ -216,10 +219,14 @@ async def main():
                         engine.sync_metrics["rss_memory_mb"] = rss_mb
                     if soft_lim is not None:
                         engine.sync_metrics["memory_soft_limit_mb"] = soft_lim
-                if rss_mb is not None and soft_lim is not None and rss_mb >= (soft_lim * 0.80):
-                    if hasattr(engine, "release_memory_pressure"):
+                if rss_mb is not None and soft_lim is not None and hasattr(engine, "release_memory_pressure"):
+                    aggressive_at = soft_lim * (0.69 if _constrained_runtime else 0.80)
+                    soft_at = soft_lim * (0.58 if _constrained_runtime else 0.70)
+                    if rss_mb >= aggressive_at:
                         mem_st = engine.release_memory_pressure(aggressive=True)
-                        logger.warning(f"⚠️ Runtime memory pressure detected (RSS={mem_st['rss_mb']}MB / soft={mem_st['limit_mb']}MB, lag={lag_ms}ms) — trimmed caches & ran GC")
+                        logger.warning(f"⚠️ Runtime memory pressure detected (RSS={mem_st['rss_mb']}MB / soft={mem_st['limit_mb']}MB, lag={lag_ms}ms) — trimmed caches, GC & malloc_trim")
+                    elif rss_mb >= soft_at:
+                        engine.release_memory_pressure(aggressive=False)
             except asyncio.CancelledError:
                 break
             except Exception as mon_err:
@@ -295,6 +302,11 @@ async def main():
             logger.warning(f"Telegram background bootstrap notice: {e}")
         finally:
             if not _cancelled:
+                if hasattr(engine, "release_memory_pressure"):
+                    try:
+                        engine.release_memory_pressure(aggressive=False)
+                    except Exception:
+                        pass
                 engine.start_mtproto_watchdog()
 
     bootstrap_task = asyncio.create_task(_async_telegram_bootstrap())
@@ -323,8 +335,8 @@ async def main():
         timeout_keep_alive=15,
         ws_ping_interval=20.0,
         ws_ping_timeout=20.0,
-        limit_concurrency=250,
-        backlog=512,
+        limit_concurrency=64 if _constrained_runtime else 250,
+        backlog=128 if _constrained_runtime else 512,
     )
     server = uvicorn.Server(config)
     if engine.db and hasattr(engine.db, "record_forensic_event"):

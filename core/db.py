@@ -62,19 +62,19 @@ class DatabaseManager:
             resolved_path = db_path if db_path is not None else Config.get_sqlite_db_path()
             self.db_path = str(resolved_path or DB_FILE)
             self.pg = None
+            constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
             self._sqlite_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kage_sqlite")
-            self._ro_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kage_sqlite_ro")
+            self._ro_executor = ThreadPoolExecutor(max_workers=1 if constrained else 2, thread_name_prefix="kage_sqlite_ro")
             self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=15.0)
             self.cursor = self.conn.cursor()
 
             # Enable Write-Ahead Logging (WAL) & container-aware bounded cache pragmas for 512MB stability
-            constrained = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
             self.cursor.execute("PRAGMA journal_mode=WAL;")
             self.cursor.execute("PRAGMA synchronous=NORMAL;")
             self.cursor.execute("PRAGMA busy_timeout=10000;")
-            self.cursor.execute(f"PRAGMA cache_size={-8000 if constrained else -16000};")
+            self.cursor.execute(f"PRAGMA cache_size={-4000 if constrained else -16000};")
             self.cursor.execute(f"PRAGMA temp_store={'FILE' if constrained else 'MEMORY'};")
-            self.cursor.execute(f"PRAGMA wal_autocheckpoint={500 if constrained else 1000};")
+            self.cursor.execute(f"PRAGMA wal_autocheckpoint={250 if constrained else 1000};")
             self.conn.commit()
 
             self.init_schema()
