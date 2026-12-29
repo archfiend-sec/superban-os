@@ -1024,6 +1024,82 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_threat_ind_sev ON threat_intel_indicators(severity);
             CREATE INDEX IF NOT EXISTS idx_threat_ind_ack ON threat_intel_indicators(is_acknowledged);
             CREATE INDEX IF NOT EXISTS idx_threat_ind_gid ON threat_intel_indicators(group_id);
+
+            -- ═══════════════════════════════════════════════════════
+            --   HYBRID DISTRIBUTED EXECUTION (RENDER + MAC MINI)
+            -- ═══════════════════════════════════════════════════════
+            CREATE TABLE IF NOT EXISTS hybrid_workers (
+                worker_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT DEFAULT 'mac_mini',
+                status TEXT DEFAULT 'OFFLINE',
+                version TEXT DEFAULT '1.0.0',
+                platform TEXT DEFAULT 'darwin',
+                cpu_cores INTEGER DEFAULT 0,
+                cpu_percent REAL DEFAULT 0.0,
+                total_ram_mb REAL DEFAULT 0.0,
+                avail_ram_mb REAL DEFAULT 0.0,
+                current_workload TEXT DEFAULT '',
+                capabilities_json TEXT DEFAULT '{}',
+                token_hash TEXT NOT NULL,
+                token_prefix TEXT DEFAULT '',
+                revoked INTEGER DEFAULT 0,
+                last_heartbeat_at REAL DEFAULT 0.0,
+                lease_expires_at REAL DEFAULT 0.0,
+                registered_at REAL DEFAULT 0.0,
+                updated_at REAL DEFAULT 0.0
+            );
+
+            CREATE TABLE IF NOT EXISTS hybrid_jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL,
+                execution_mode TEXT DEFAULT 'AUTO',
+                target_role TEXT DEFAULT 'mac_mini',
+                assigned_worker_id TEXT,
+                fencing_token INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'QUEUED',
+                priority INTEGER DEFAULT 100,
+                params_json TEXT DEFAULT '{}',
+                progress_json TEXT DEFAULT '{}',
+                checkpoint_json TEXT DEFAULT '{}',
+                result_json TEXT DEFAULT '{}',
+                retrieved_count INTEGER DEFAULT 0,
+                persisted_count INTEGER DEFAULT 0,
+                analysed_count INTEGER DEFAULT 0,
+                failed_count INTEGER DEFAULT 0,
+                retry_count INTEGER DEFAULT 0,
+                max_retries INTEGER DEFAULT 5,
+                wait_reason TEXT DEFAULT '',
+                failure_reason TEXT DEFAULT '',
+                created_by TEXT DEFAULT 'owner',
+                created_at REAL DEFAULT 0.0,
+                started_at REAL DEFAULT 0.0,
+                last_heartbeat_at REAL DEFAULT 0.0,
+                lease_expires_at REAL DEFAULT 0.0,
+                completed_at REAL DEFAULT 0.0,
+                updated_at REAL DEFAULT 0.0
+            );
+            CREATE INDEX IF NOT EXISTS idx_hybrid_jobs_status_prio ON hybrid_jobs(status, target_role, priority, created_at);
+            CREATE INDEX IF NOT EXISTS idx_hybrid_jobs_worker ON hybrid_jobs(assigned_worker_id, status);
+
+            CREATE TABLE IF NOT EXISTS hybrid_worker_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                worker_id TEXT NOT NULL,
+                job_id TEXT DEFAULT '',
+                level TEXT DEFAULT 'INFO',
+                message TEXT NOT NULL,
+                created_at REAL DEFAULT 0.0
+            );
+            CREATE INDEX IF NOT EXISTS idx_hybrid_worker_logs_wid ON hybrid_worker_logs(worker_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS telegram_session_leases (
+                session_key TEXT PRIMARY KEY,
+                owner_worker_id TEXT NOT NULL,
+                owner_role TEXT DEFAULT 'render',
+                fencing_token INTEGER DEFAULT 1,
+                lease_expires_at REAL DEFAULT 0.0,
+                updated_at REAL DEFAULT 0.0
+            );
         ''')
         self.conn.commit()
 
@@ -6553,6 +6629,688 @@ class DatabaseManager:
             self._failed_transactions = getattr(self, "_failed_transactions", 0) + 1
             logger.error(f"SQLite backup failed: {e}")
             return {"success": False, "error": str(e)}
+
+    # ═══════════════════════════════════════════════════════════════════════
+    #   HYBRID DISTRIBUTED EXECUTION STORE (WORKERS, JOBS, LOGS, LEASES)
+    # ═══════════════════════════════════════════════════════════════════════
+    @staticmethod
+    def _row_to_worker(row: Tuple) -> Dict[str, Any]:
+        caps = {}
+        try:
+            caps = json.loads(row[11] or "{}")
+        except Exception:
+            caps = {}
+        return {
+            "worker_id": row[0],
+            "name": row[1],
+            "role": row[2],
+            "status": row[3],
+            "version": row[4],
+            "platform": row[5],
+            "cpu_cores": int(row[6] or 0),
+            "cpu_percent": round(float(row[7] or 0.0), 1),
+            "total_ram_mb": round(float(row[8] or 0.0), 1),
+            "avail_ram_mb": round(float(row[9] or 0.0), 1),
+            "current_workload": row[10] or "",
+            "capabilities": caps if isinstance(caps, dict) else {},
+            "token_prefix": row[12] or "",
+            "revoked": bool(row[13]),
+            "last_heartbeat_at": float(row[14] or 0.0),
+            "lease_expires_at": float(row[15] or 0.0),
+            "registered_at": float(row[16] or 0.0),
+            "updated_at": float(row[17] or 0.0),
+        }
+
+    _WORKER_COLS = (
+        "worker_id, name, role, status, version, platform, cpu_cores, cpu_percent, "
+        "total_ram_mb, avail_ram_mb, current_workload, capabilities_json, token_prefix, "
+        "revoked, last_heartbeat_at, lease_expires_at, registered_at, updated_at"
+    )
+
+    @staticmethod
+    def _row_to_hybrid_job(row: Tuple) -> Dict[str, Any]:
+        def _jload(raw):
+            try:
+                val = json.loads(raw or "{}")
+                return val if isinstance(val, dict) else {}
+            except Exception:
+                return {}
+        return {
+            "job_id": row[0],
+            "job_type": row[1],
+            "execution_mode": row[2],
+            "target_role": row[3],
+            "assigned_worker_id": row[4],
+            "fencing_token": int(row[5] or 0),
+            "status": row[6],
+            "priority": int(row[7] or 100),
+            "params": _jload(row[8]),
+            "progress": _jload(row[9]),
+            "checkpoint": _jload(row[10]),
+            "result": _jload(row[11]),
+            "retrieved_count": int(row[12] or 0),
+            "persisted_count": int(row[13] or 0),
+            "analysed_count": int(row[14] or 0),
+            "failed_count": int(row[15] or 0),
+            "retry_count": int(row[16] or 0),
+            "max_retries": int(row[17] or 5),
+            "wait_reason": row[18] or "",
+            "failure_reason": row[19] or "",
+            "created_by": row[20] or "owner",
+            "created_at": float(row[21] or 0.0),
+            "started_at": float(row[22] or 0.0),
+            "last_heartbeat_at": float(row[23] or 0.0),
+            "lease_expires_at": float(row[24] or 0.0),
+            "completed_at": float(row[25] or 0.0),
+            "updated_at": float(row[26] or 0.0),
+        }
+
+    _HYBRID_JOB_COLS = (
+        "job_id, job_type, execution_mode, target_role, assigned_worker_id, fencing_token, "
+        "status, priority, params_json, progress_json, checkpoint_json, result_json, "
+        "retrieved_count, persisted_count, analysed_count, failed_count, retry_count, "
+        "max_retries, wait_reason, failure_reason, created_by, created_at, started_at, "
+        "last_heartbeat_at, lease_expires_at, completed_at, updated_at"
+    )
+
+    async def create_hybrid_worker(
+        self,
+        worker_id: str,
+        name: str,
+        token_hash: str,
+        token_prefix: str,
+        role: str = "mac_mini",
+    ) -> Dict[str, Any]:
+        now = time.time()
+        async with self.lock:
+            await self._db_execute(
+                '''INSERT INTO hybrid_workers
+                   (worker_id, name, role, status, token_hash, token_prefix, revoked, registered_at, updated_at)
+                   VALUES (?, ?, ?, 'OFFLINE', ?, ?, 0, ?, ?)''',
+                (worker_id, name[:80], role, token_hash, token_prefix, now, now),
+            )
+            row = await self._db_fetchone(
+                f"SELECT {self._WORKER_COLS} FROM hybrid_workers WHERE worker_id = ?",
+                (worker_id,),
+            )
+        return self._row_to_worker(row)
+
+    async def get_hybrid_worker_with_hash(self, worker_id: str) -> Optional[Dict[str, Any]]:
+        row = await self._ro_fetchone(
+            f"SELECT {self._WORKER_COLS}, token_hash FROM hybrid_workers WHERE worker_id = ?",
+            (worker_id,),
+        )
+        if not row:
+            return None
+        d = self._row_to_worker(row[:-1])
+        d["token_hash"] = row[-1]
+        return d
+
+    async def list_hybrid_workers(self) -> List[Dict[str, Any]]:
+        rows = await self._ro_fetchall(
+            f"SELECT {self._WORKER_COLS} FROM hybrid_workers ORDER BY registered_at ASC"
+        )
+        return [self._row_to_worker(r) for r in (rows or [])]
+
+    async def register_hybrid_worker(
+        self,
+        worker_id: str,
+        version: str,
+        platform: str,
+        cpu_cores: int,
+        total_ram_mb: float,
+        avail_ram_mb: float,
+        capabilities: Dict[str, Any],
+        ttl_sec: float = 45.0,
+    ) -> Optional[Dict[str, Any]]:
+        now = time.time()
+        async with self.lock:
+            await self._db_execute(
+                '''UPDATE hybrid_workers
+                   SET status = 'IDLE', version = ?, platform = ?, cpu_cores = ?,
+                       total_ram_mb = ?, avail_ram_mb = ?, capabilities_json = ?,
+                       current_workload = '', last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+                   WHERE worker_id = ? AND revoked = 0''',
+                (
+                    str(version)[:32],
+                    str(platform)[:48],
+                    int(cpu_cores or 0),
+                    float(total_ram_mb or 0.0),
+                    float(avail_ram_mb or 0.0),
+                    json.dumps(capabilities or {}),
+                    now,
+                    now + ttl_sec,
+                    now,
+                    worker_id,
+                ),
+            )
+            row = await self._db_fetchone(
+                f"SELECT {self._WORKER_COLS} FROM hybrid_workers WHERE worker_id = ?",
+                (worker_id,),
+            )
+        return self._row_to_worker(row) if row else None
+
+    async def heartbeat_hybrid_worker(
+        self,
+        worker_id: str,
+        status: str,
+        cpu_percent: float,
+        avail_ram_mb: float,
+        total_ram_mb: float,
+        current_workload: str = "",
+        ttl_sec: float = 45.0,
+        job_lease_ttl: float = 60.0,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        async with self.lock:
+            await self._db_execute(
+                '''UPDATE hybrid_workers
+                   SET status = ?, cpu_percent = ?, avail_ram_mb = ?, total_ram_mb = ?,
+                       current_workload = ?, last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+                   WHERE worker_id = ? AND revoked = 0''',
+                (
+                    status,
+                    float(cpu_percent or 0.0),
+                    float(avail_ram_mb or 0.0),
+                    float(total_ram_mb or 0.0),
+                    str(current_workload or "")[:160],
+                    now,
+                    now + ttl_sec,
+                    now,
+                    worker_id,
+                ),
+            )
+            await self._db_execute(
+                '''UPDATE hybrid_jobs
+                   SET last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+                   WHERE assigned_worker_id = ? AND status IN ('ASSIGNED', 'RUNNING')''',
+                (now, now + job_lease_ttl, now, worker_id),
+            )
+            job_rows = await self._db_fetchall(
+                '''SELECT job_id, status, fencing_token FROM hybrid_jobs
+                   WHERE assigned_worker_id = ? AND status IN ('ASSIGNED', 'RUNNING', 'PAUSED', 'CANCELLED')''',
+                (worker_id,),
+            )
+        return {
+            "ok": True,
+            "server_time": now,
+            "active_jobs": [
+                {"job_id": r[0], "status": r[1], "fencing_token": int(r[2] or 0)}
+                for r in (job_rows or [])
+            ],
+        }
+
+    async def rotate_hybrid_worker_token(self, worker_id: str, new_hash: str, new_prefix: str) -> bool:
+        now = time.time()
+        async with self.lock:
+            rc = await self._db_execute(
+                '''UPDATE hybrid_workers
+                   SET token_hash = ?, token_prefix = ?, revoked = 0, updated_at = ?
+                   WHERE worker_id = ?''',
+                (new_hash, new_prefix, now, worker_id),
+            )
+        return rc > 0
+
+    async def revoke_hybrid_worker(self, worker_id: str, reason: str = "Worker credential revoked by owner") -> bool:
+        now = time.time()
+        async with self.lock:
+            rc = await self._db_execute(
+                '''UPDATE hybrid_workers
+                   SET revoked = 1, status = 'OFFLINE', lease_expires_at = 0.0, current_workload = '', updated_at = ?
+                   WHERE worker_id = ?''',
+                (now, worker_id),
+            )
+            await self._db_execute(
+                '''UPDATE hybrid_jobs
+                   SET status = 'RECOVERY_PENDING', wait_reason = ?, lease_expires_at = 0.0, updated_at = ?
+                   WHERE assigned_worker_id = ? AND status IN ('ASSIGNED', 'RUNNING')''',
+                (reason[:240], now, worker_id),
+            )
+            await self._db_execute(
+                "DELETE FROM telegram_session_leases WHERE owner_worker_id = ?",
+                (worker_id,),
+            )
+        return rc > 0
+
+    async def disconnect_hybrid_worker(self, worker_id: str, reason: str = "Worker disconnected safely") -> bool:
+        now = time.time()
+        async with self.lock:
+            rc = await self._db_execute(
+                '''UPDATE hybrid_workers
+                   SET status = 'OFFLINE', lease_expires_at = 0.0, current_workload = '', updated_at = ?
+                   WHERE worker_id = ?''',
+                (now, worker_id),
+            )
+            await self._db_execute(
+                '''UPDATE hybrid_jobs
+                   SET status = 'PAUSED', wait_reason = ?, lease_expires_at = 0.0, updated_at = ?
+                   WHERE assigned_worker_id = ? AND status IN ('ASSIGNED', 'RUNNING')''',
+                (reason[:240], now, worker_id),
+            )
+            await self._db_execute(
+                "DELETE FROM telegram_session_leases WHERE owner_worker_id = ?",
+                (worker_id,),
+            )
+        return rc > 0
+
+    async def reap_stale_hybrid_workers(self) -> Dict[str, int]:
+        """Detect expired worker heartbeats, mark workers OFFLINE, and move interrupted jobs to RECOVERY_PENDING."""
+        now = time.time()
+        async with self.lock:
+            stale_rows = await self._db_fetchall(
+                '''SELECT worker_id FROM hybrid_workers
+                   WHERE status != 'OFFLINE' AND lease_expires_at > 0 AND lease_expires_at < ?''',
+                (now,),
+            )
+            stale_ids = [r[0] for r in (stale_rows or [])]
+            jobs_recovered = 0
+            for wid in stale_ids:
+                await self._db_execute(
+                    '''UPDATE hybrid_workers
+                       SET status = 'OFFLINE', current_workload = '', updated_at = ?
+                       WHERE worker_id = ?''',
+                    (now, wid),
+                )
+                rc = await self._db_execute(
+                    '''UPDATE hybrid_jobs
+                       SET status = 'RECOVERY_PENDING',
+                           wait_reason = 'Worker heartbeat expired — checkpoint preserved, waiting for worker to reconnect',
+                           lease_expires_at = 0.0, updated_at = ?
+                       WHERE assigned_worker_id = ? AND status IN ('ASSIGNED', 'RUNNING')''',
+                    (now, wid),
+                )
+                jobs_recovered += rc
+            rc_orphan = await self._db_execute(
+                '''UPDATE hybrid_jobs
+                   SET status = 'RECOVERY_PENDING',
+                       wait_reason = 'Job lease expired — checkpoint preserved, waiting for eligible worker',
+                       lease_expires_at = 0.0, updated_at = ?
+                   WHERE status IN ('ASSIGNED', 'RUNNING') AND lease_expires_at > 0 AND lease_expires_at < ?''',
+                (now, now),
+            )
+            await self._db_execute(
+                "DELETE FROM telegram_session_leases WHERE lease_expires_at > 0 AND lease_expires_at < ?",
+                (now,),
+            )
+        return {"workers_offlined": len(stale_ids), "jobs_recovery_pending": jobs_recovered + rc_orphan}
+
+    async def create_hybrid_job(
+        self,
+        job_id: str,
+        job_type: str,
+        execution_mode: str,
+        target_role: str,
+        status: str,
+        params: Dict[str, Any],
+        priority: int = 100,
+        wait_reason: str = "",
+        created_by: str = "owner",
+        max_retries: int = 5,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        async with self.lock:
+            await self._db_execute(
+                '''INSERT INTO hybrid_jobs
+                   (job_id, job_type, execution_mode, target_role, status, priority,
+                    params_json, wait_reason, created_by, max_retries, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    job_id,
+                    job_type,
+                    execution_mode,
+                    target_role,
+                    status,
+                    int(priority),
+                    json.dumps(params or {}),
+                    str(wait_reason or "")[:300],
+                    str(created_by or "owner")[:64],
+                    int(max_retries),
+                    now,
+                    now,
+                ),
+            )
+            row = await self._db_fetchone(
+                f"SELECT {self._HYBRID_JOB_COLS} FROM hybrid_jobs WHERE job_id = ?",
+                (job_id,),
+            )
+        return self._row_to_hybrid_job(row)
+
+    async def get_hybrid_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        row = await self._ro_fetchone(
+            f"SELECT {self._HYBRID_JOB_COLS} FROM hybrid_jobs WHERE job_id = ?",
+            (job_id,),
+        )
+        return self._row_to_hybrid_job(row) if row else None
+
+    async def list_hybrid_jobs(self, status: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        clamped = max(1, min(int(limit or 50), 200))
+        if status:
+            rows = await self._ro_fetchall(
+                f"SELECT {self._HYBRID_JOB_COLS} FROM hybrid_jobs WHERE status = ? ORDER BY priority ASC, created_at DESC LIMIT ?",
+                (status.upper(), clamped),
+            )
+        else:
+            rows = await self._ro_fetchall(
+                f"SELECT {self._HYBRID_JOB_COLS} FROM hybrid_jobs ORDER BY created_at DESC LIMIT ?",
+                (clamped,),
+            )
+        return [self._row_to_hybrid_job(r) for r in (rows or [])]
+
+    async def claim_next_hybrid_job(
+        self,
+        worker_id: str,
+        worker_role: str = "mac_mini",
+        capabilities: Optional[List[str]] = None,
+        lease_ttl: float = 60.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically claim one eligible waiting job with a strictly monotonic fencing_token."""
+        now = time.time()
+        cap_set = {str(c).upper() for c in (capabilities or [])}
+        async with self.lock:
+            rows = await self._db_fetchall(
+                '''SELECT job_id, job_type, fencing_token, status, assigned_worker_id
+                   FROM hybrid_jobs
+                   WHERE target_role = ?
+                     AND status IN ('RECOVERY_PENDING', 'QUEUED', 'WAITING_FOR_WORKER')
+                   ORDER BY
+                     CASE status WHEN 'RECOVERY_PENDING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END,
+                     priority ASC, created_at ASC
+                   LIMIT 20''',
+                (worker_role,),
+            )
+            for r in (rows or []):
+                jid, jtype, old_token, cur_status, _prev_owner = r[0], r[1], int(r[2] or 0), r[3], r[4]
+                if cap_set and str(jtype).upper() not in cap_set:
+                    continue
+                new_token = old_token + 1
+                rc = await self._db_execute(
+                    '''UPDATE hybrid_jobs
+                       SET assigned_worker_id = ?, fencing_token = ?, status = 'ASSIGNED',
+                           wait_reason = '', started_at = CASE WHEN started_at > 0 THEN started_at ELSE ? END,
+                           last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+                       WHERE job_id = ? AND status = ? AND fencing_token = ?''',
+                    (worker_id, new_token, now, now, now + lease_ttl, now, jid, cur_status, old_token),
+                )
+                if rc == 1:
+                    row = await self._db_fetchone(
+                        f"SELECT {self._HYBRID_JOB_COLS} FROM hybrid_jobs WHERE job_id = ?",
+                        (jid,),
+                    )
+                    return self._row_to_hybrid_job(row) if row else None
+        return None
+
+    async def checkpoint_hybrid_job(
+        self,
+        job_id: str,
+        worker_id: str,
+        fencing_token: int,
+        checkpoint: Optional[Dict[str, Any]] = None,
+        progress: Optional[Dict[str, Any]] = None,
+        retrieved_count: Optional[int] = None,
+        persisted_count: Optional[int] = None,
+        analysed_count: Optional[int] = None,
+        failed_count: Optional[int] = None,
+        lease_ttl: float = 60.0,
+    ) -> Dict[str, Any]:
+        """Fencing-token-guarded checkpoint commit. Rejects stale/zombie workers."""
+        now = time.time()
+        async with self.lock:
+            row = await self._db_fetchone(
+                "SELECT assigned_worker_id, fencing_token, status, checkpoint_json, progress_json, retrieved_count, persisted_count, analysed_count, failed_count FROM hybrid_jobs WHERE job_id = ?",
+                (job_id,),
+            )
+            if not row:
+                return {"ok": False, "code": 404, "detail": "Job not found"}
+            if row[0] != worker_id or int(row[1] or 0) != int(fencing_token):
+                return {"ok": False, "code": 409, "detail": "Stale worker or fencing token mismatch"}
+            if row[2] in ("PAUSED", "CANCELLED"):
+                return {"ok": False, "code": 409, "detail": f"Job is {row[2]}", "status": row[2]}
+
+            await self._db_execute(
+                '''UPDATE hybrid_jobs
+                   SET status = 'RUNNING',
+                       checkpoint_json = ?, progress_json = ?,
+                       retrieved_count = ?, persisted_count = ?, analysed_count = ?, failed_count = ?,
+                       last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+                   WHERE job_id = ? AND assigned_worker_id = ? AND fencing_token = ?''',
+                (
+                    json.dumps(checkpoint) if checkpoint is not None else (row[3] or "{}"),
+                    json.dumps(progress) if progress is not None else (row[4] or "{}"),
+                    int(retrieved_count) if retrieved_count is not None else int(row[5] or 0),
+                    int(persisted_count) if persisted_count is not None else int(row[6] or 0),
+                    int(analysed_count) if analysed_count is not None else int(row[7] or 0),
+                    int(failed_count) if failed_count is not None else int(row[8] or 0),
+                    now,
+                    now + lease_ttl,
+                    now,
+                    job_id,
+                    worker_id,
+                    int(fencing_token),
+                ),
+            )
+        return {"ok": True, "status": "RUNNING", "fencing_token": int(fencing_token)}
+
+    async def complete_hybrid_job(
+        self,
+        job_id: str,
+        worker_id: str,
+        fencing_token: int,
+        result: Optional[Dict[str, Any]] = None,
+        checkpoint: Optional[Dict[str, Any]] = None,
+        retrieved_count: Optional[int] = None,
+        persisted_count: Optional[int] = None,
+        analysed_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        async with self.lock:
+            row = await self._db_fetchone(
+                "SELECT assigned_worker_id, fencing_token, checkpoint_json, retrieved_count, persisted_count, analysed_count FROM hybrid_jobs WHERE job_id = ?",
+                (job_id,),
+            )
+            if not row:
+                return {"ok": False, "code": 404, "detail": "Job not found"}
+            if row[0] != worker_id or int(row[1] or 0) != int(fencing_token):
+                return {"ok": False, "code": 409, "detail": "Stale worker or fencing token mismatch"}
+            await self._db_execute(
+                '''UPDATE hybrid_jobs
+                   SET status = 'COMPLETED', result_json = ?, checkpoint_json = ?,
+                       retrieved_count = ?, persisted_count = ?, analysed_count = ?,
+                       wait_reason = '', failure_reason = '', lease_expires_at = 0.0,
+                       completed_at = ?, updated_at = ?
+                   WHERE job_id = ? AND assigned_worker_id = ? AND fencing_token = ?''',
+                (
+                    json.dumps(result or {}),
+                    json.dumps(checkpoint) if checkpoint is not None else (row[2] or "{}"),
+                    int(retrieved_count) if retrieved_count is not None else int(row[3] or 0),
+                    int(persisted_count) if persisted_count is not None else int(row[4] or 0),
+                    int(analysed_count) if analysed_count is not None else int(row[5] or 0),
+                    now,
+                    now,
+                    job_id,
+                    worker_id,
+                    int(fencing_token),
+                ),
+            )
+        return {"ok": True, "status": "COMPLETED"}
+
+    async def fail_hybrid_job(
+        self,
+        job_id: str,
+        worker_id: str,
+        fencing_token: int,
+        reason: str,
+        retryable: bool = True,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        async with self.lock:
+            row = await self._db_fetchone(
+                "SELECT assigned_worker_id, fencing_token, retry_count, max_retries FROM hybrid_jobs WHERE job_id = ?",
+                (job_id,),
+            )
+            if not row:
+                return {"ok": False, "code": 404, "detail": "Job not found"}
+            if row[0] != worker_id or int(row[1] or 0) != int(fencing_token):
+                return {"ok": False, "code": 409, "detail": "Stale worker or fencing token mismatch"}
+            retries = int(row[2] or 0) + 1
+            max_r = int(row[3] or 5)
+            new_status = "RECOVERY_PENDING" if (retryable and retries < max_r) else "FAILED"
+            await self._db_execute(
+                '''UPDATE hybrid_jobs
+                   SET status = ?, retry_count = ?, failure_reason = ?,
+                       wait_reason = ?, lease_expires_at = 0.0, updated_at = ?
+                   WHERE job_id = ? AND assigned_worker_id = ? AND fencing_token = ?''',
+                (
+                    new_status,
+                    retries,
+                    str(reason or "")[:300],
+                    "Waiting to retry from last committed checkpoint" if new_status == "RECOVERY_PENDING" else "",
+                    now,
+                    job_id,
+                    worker_id,
+                    int(fencing_token),
+                ),
+            )
+        return {"ok": True, "status": new_status, "retry_count": retries}
+
+    async def transition_hybrid_job_control(self, job_id: str, action: str) -> Optional[Dict[str, Any]]:
+        """Owner control transitions: pause, resume, cancel, retry."""
+        now = time.time()
+        act = str(action or "").lower()
+        async with self.lock:
+            row = await self._db_fetchone(
+                f"SELECT {self._HYBRID_JOB_COLS} FROM hybrid_jobs WHERE job_id = ?",
+                (job_id,),
+            )
+            if not row:
+                return None
+            cur = self._row_to_hybrid_job(row)
+            status = cur["status"]
+            if act == "pause" and status in ("QUEUED", "WAITING_FOR_WORKER", "ASSIGNED", "RUNNING", "RECOVERY_PENDING"):
+                await self._db_execute(
+                    "UPDATE hybrid_jobs SET status = 'PAUSED', wait_reason = 'Paused by owner', lease_expires_at = 0.0, updated_at = ? WHERE job_id = ?",
+                    (now, job_id),
+                )
+            elif act in ("resume", "retry") and status in ("PAUSED", "FAILED", "RECOVERY_PENDING", "WAITING_FOR_WORKER"):
+                next_st = "RECOVERY_PENDING" if (cur["checkpoint"] or cur["persisted_count"] > 0) else "WAITING_FOR_WORKER"
+                if cur["target_role"] == "render":
+                    next_st = "QUEUED"
+                await self._db_execute(
+                    "UPDATE hybrid_jobs SET status = ?, failure_reason = '', wait_reason = 'Ready for eligible worker', updated_at = ? WHERE job_id = ?",
+                    (next_st, now, job_id),
+                )
+            elif act == "cancel" and status not in ("COMPLETED", "CANCELLED"):
+                await self._db_execute(
+                    "UPDATE hybrid_jobs SET status = 'CANCELLED', wait_reason = '', lease_expires_at = 0.0, completed_at = ?, updated_at = ? WHERE job_id = ?",
+                    (now, now, job_id),
+                )
+            row2 = await self._db_fetchone(
+                f"SELECT {self._HYBRID_JOB_COLS} FROM hybrid_jobs WHERE job_id = ?",
+                (job_id,),
+            )
+        return self._row_to_hybrid_job(row2) if row2 else None
+
+    async def append_hybrid_worker_log(self, worker_id: str, message: str, level: str = "INFO", job_id: str = "") -> None:
+        now = time.time()
+        async with self.lock:
+            await self._db_execute(
+                "INSERT INTO hybrid_worker_logs (worker_id, job_id, level, message, created_at) VALUES (?, ?, ?, ?, ?)",
+                (worker_id, str(job_id or "")[:64], str(level or "INFO").upper()[:12], str(message or "")[:400], now),
+            )
+            self._hlog_counter = getattr(self, "_hlog_counter", 0) + 1
+            if (self._hlog_counter % 50) == 0:
+                if self.backend == "postgres":
+                    await self._db_execute(
+                        "DELETE FROM hybrid_worker_logs WHERE id NOT IN (SELECT id FROM hybrid_worker_logs ORDER BY id DESC LIMIT 1000)"
+                    )
+                else:
+                    cut = await self._db_fetchone("SELECT id FROM hybrid_worker_logs ORDER BY id DESC LIMIT 1 OFFSET 1000")
+                    if cut and cut[0] is not None:
+                        await self._db_execute("DELETE FROM hybrid_worker_logs WHERE id <= ?", (cut[0],))
+
+    async def get_hybrid_worker_logs(self, worker_id: Optional[str] = None, limit: int = 80) -> List[Dict[str, Any]]:
+        clamped = max(1, min(int(limit or 80), 200))
+        if worker_id:
+            rows = await self._ro_fetchall(
+                "SELECT id, worker_id, job_id, level, message, created_at FROM hybrid_worker_logs WHERE worker_id = ? ORDER BY id DESC LIMIT ?",
+                (worker_id, clamped),
+            )
+        else:
+            rows = await self._ro_fetchall(
+                "SELECT id, worker_id, job_id, level, message, created_at FROM hybrid_worker_logs ORDER BY id DESC LIMIT ?",
+                (clamped,),
+            )
+        return [
+            {"id": r[0], "worker_id": r[1], "job_id": r[2] or "", "level": r[3], "message": r[4], "created_at": float(r[5] or 0.0)}
+            for r in (rows or [])
+        ]
+
+    async def acquire_session_lease(
+        self,
+        session_key: str,
+        owner_worker_id: str,
+        owner_role: str = "mac_mini",
+        ttl_sec: float = 90.0,
+    ) -> Dict[str, Any]:
+        """Single-owner Telegram session lease preventing concurrent duplicate MTProto auth-key use."""
+        now = time.time()
+        async with self.lock:
+            row = await self._db_fetchone(
+                "SELECT owner_worker_id, owner_role, fencing_token, lease_expires_at FROM telegram_session_leases WHERE session_key = ?",
+                (session_key,),
+            )
+            if row:
+                cur_owner, cur_role, cur_tok, exp = row[0], row[1], int(row[2] or 0), float(row[3] or 0.0)
+                if cur_owner == owner_worker_id:
+                    await self._db_execute(
+                        "UPDATE telegram_session_leases SET lease_expires_at = ?, updated_at = ? WHERE session_key = ?",
+                        (now + ttl_sec, now, session_key),
+                    )
+                    return {"granted": True, "session_key": session_key, "owner_worker_id": owner_worker_id, "fencing_token": cur_tok, "lease_expires_at": now + ttl_sec}
+                if exp > now:
+                    return {"granted": False, "session_key": session_key, "owner_worker_id": cur_owner, "owner_role": cur_role, "lease_expires_at": exp}
+                new_tok = cur_tok + 1
+                await self._db_execute(
+                    "UPDATE telegram_session_leases SET owner_worker_id = ?, owner_role = ?, fencing_token = ?, lease_expires_at = ?, updated_at = ? WHERE session_key = ?",
+                    (owner_worker_id, owner_role, new_tok, now + ttl_sec, now, session_key),
+                )
+                return {"granted": True, "session_key": session_key, "owner_worker_id": owner_worker_id, "fencing_token": new_tok, "lease_expires_at": now + ttl_sec}
+            await self._db_execute(
+                "INSERT INTO telegram_session_leases (session_key, owner_worker_id, owner_role, fencing_token, lease_expires_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+                (session_key, owner_worker_id, owner_role, now + ttl_sec, now),
+            )
+        return {"granted": True, "session_key": session_key, "owner_worker_id": owner_worker_id, "fencing_token": 1, "lease_expires_at": now + ttl_sec}
+
+    async def release_session_lease(self, session_key: str, owner_worker_id: Optional[str] = None) -> bool:
+        async with self.lock:
+            if owner_worker_id:
+                rc = await self._db_execute(
+                    "DELETE FROM telegram_session_leases WHERE session_key = ? AND owner_worker_id = ?",
+                    (session_key, owner_worker_id),
+                )
+            else:
+                rc = await self._db_execute(
+                    "DELETE FROM telegram_session_leases WHERE session_key = ?",
+                    (session_key,),
+                )
+        return rc > 0
+
+    async def list_session_leases(self) -> List[Dict[str, Any]]:
+        now = time.time()
+        rows = await self._ro_fetchall(
+            "SELECT session_key, owner_worker_id, owner_role, fencing_token, lease_expires_at, updated_at FROM telegram_session_leases ORDER BY session_key ASC"
+        )
+        return [
+            {
+                "session_key": r[0],
+                "owner_worker_id": r[1],
+                "owner_role": r[2],
+                "fencing_token": int(r[3] or 0),
+                "lease_expires_at": float(r[4] or 0.0),
+                "active": float(r[4] or 0.0) > now,
+                "updated_at": float(r[5] or 0.0),
+            }
+            for r in (rows or [])
+        ]
 
     async def aclose(self):
         """Asynchronous clean shutdown closing PostgreSQL pool or SQLite WAL connection."""

@@ -716,6 +716,83 @@ PG_SCHEMA_STATEMENTS: List[str] = [
     VALUES (1, 'IDLE', 0, 0, 0)
     ON CONFLICT (id) DO NOTHING;
     """,
+    """
+    CREATE TABLE IF NOT EXISTS hybrid_workers (
+        worker_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        role TEXT DEFAULT 'mac_mini',
+        status TEXT DEFAULT 'OFFLINE',
+        version TEXT DEFAULT '1.0.0',
+        platform TEXT DEFAULT 'darwin',
+        cpu_cores INTEGER DEFAULT 0,
+        cpu_percent DOUBLE PRECISION DEFAULT 0.0,
+        total_ram_mb DOUBLE PRECISION DEFAULT 0.0,
+        avail_ram_mb DOUBLE PRECISION DEFAULT 0.0,
+        current_workload TEXT DEFAULT '',
+        capabilities_json TEXT DEFAULT '{}',
+        token_hash TEXT NOT NULL,
+        token_prefix TEXT DEFAULT '',
+        revoked INTEGER DEFAULT 0,
+        last_heartbeat_at DOUBLE PRECISION DEFAULT 0.0,
+        lease_expires_at DOUBLE PRECISION DEFAULT 0.0,
+        registered_at DOUBLE PRECISION DEFAULT 0.0,
+        updated_at DOUBLE PRECISION DEFAULT 0.0
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hybrid_jobs (
+        job_id TEXT PRIMARY KEY,
+        job_type TEXT NOT NULL,
+        execution_mode TEXT DEFAULT 'AUTO',
+        target_role TEXT DEFAULT 'mac_mini',
+        assigned_worker_id TEXT,
+        fencing_token INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'QUEUED',
+        priority INTEGER DEFAULT 100,
+        params_json TEXT DEFAULT '{}',
+        progress_json TEXT DEFAULT '{}',
+        checkpoint_json TEXT DEFAULT '{}',
+        result_json TEXT DEFAULT '{}',
+        retrieved_count INTEGER DEFAULT 0,
+        persisted_count INTEGER DEFAULT 0,
+        analysed_count INTEGER DEFAULT 0,
+        failed_count INTEGER DEFAULT 0,
+        retry_count INTEGER DEFAULT 0,
+        max_retries INTEGER DEFAULT 5,
+        wait_reason TEXT DEFAULT '',
+        failure_reason TEXT DEFAULT '',
+        created_by TEXT DEFAULT 'owner',
+        created_at DOUBLE PRECISION DEFAULT 0.0,
+        started_at DOUBLE PRECISION DEFAULT 0.0,
+        last_heartbeat_at DOUBLE PRECISION DEFAULT 0.0,
+        lease_expires_at DOUBLE PRECISION DEFAULT 0.0,
+        completed_at DOUBLE PRECISION DEFAULT 0.0,
+        updated_at DOUBLE PRECISION DEFAULT 0.0
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hybrid_jobs_status_prio ON hybrid_jobs(status, target_role, priority, created_at);",
+    "CREATE INDEX IF NOT EXISTS idx_hybrid_jobs_worker ON hybrid_jobs(assigned_worker_id, status);",
+    """
+    CREATE TABLE IF NOT EXISTS hybrid_worker_logs (
+        id BIGSERIAL PRIMARY KEY,
+        worker_id TEXT NOT NULL,
+        job_id TEXT DEFAULT '',
+        level TEXT DEFAULT 'INFO',
+        message TEXT NOT NULL,
+        created_at DOUBLE PRECISION DEFAULT 0.0
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hybrid_worker_logs_wid ON hybrid_worker_logs(worker_id, id DESC);",
+    """
+    CREATE TABLE IF NOT EXISTS telegram_session_leases (
+        session_key TEXT PRIMARY KEY,
+        owner_worker_id TEXT NOT NULL,
+        owner_role TEXT DEFAULT 'render',
+        fencing_token INTEGER DEFAULT 1,
+        lease_expires_at DOUBLE PRECISION DEFAULT 0.0,
+        updated_at DOUBLE PRECISION DEFAULT 0.0
+    );
+    """,
 ]
 
 

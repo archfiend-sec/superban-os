@@ -44,6 +44,26 @@ from core.engine import (
 from core.forensics import ForensicInspector
 from core.intel import IntelSynthesizer
 from core.qr_svg import generate_qr_svg_data_uri
+from core.hybrid import (
+    ALLOWED_JOB_TYPES,
+    EXECUTION_MODES,
+    JOB_LEASE_TTL_SEC,
+    RENDER_SAFE_SCAN_LIMIT,
+    SESSION_LEASE_TTL_SEC,
+    WORKER_HEARTBEAT_TTL_SEC,
+    WORKER_PROTOCOL_VERSION,
+    WORKER_STATES,
+    choose_execution_target,
+    generate_worker_token,
+    is_constrained_env,
+    is_job_heavy,
+    is_worker_version_compatible,
+    normalize_execution_mode,
+    sanitize_log_text,
+    validate_job_type,
+    validate_replay_headers,
+    verify_worker_token,
+)
 
 logger = logging.getLogger("WebMissionControl")
 
@@ -608,7 +628,7 @@ def create_app(engine: SuperBanEngine):
             "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png",
             "/manifest.json", "/site.webmanifest", "/icon-192.png", "/icon-512.png", "/icon.svg"
         )
-        if path in public_paths or path.startswith("/static") or path.startswith("/api/owner/"):
+        if path in public_paths or path.startswith("/static") or path.startswith("/api/owner/") or path.startswith("/api/worker/"):
             return await call_next(request)
 
         # Allow HEAD strictly for audio stream probing
@@ -648,6 +668,7 @@ def create_app(engine: SuperBanEngine):
             "/api/auth/import_session",
             "/api/auth/qr",
             "/api/terminal/launch",
+            "/api/hybrid",
         )
         if any(path.startswith(prefix) for prefix in owner_exclusive_prefixes):
             if user_role != "owner":
@@ -2014,15 +2035,76 @@ def create_app(engine: SuperBanEngine):
         job_id: Optional[str] = None
         offset_id: int = 0
         batch_size: int = 1000
+        execution_mode: Optional[str] = None
 
     @app.post("/api/messages/deep_scan")
     async def start_deep_scan(req: DeepScanReq):
         """Initiate or resume bounded-memory historical message collection & analysis (up to 10M)."""
+        clamped_limit = max(100, min(int(req.limit), 10000000))
+        requested_mode = normalize_execution_mode(req.execution_mode) if req.execution_mode else None
+
+        # Hybrid Control-Plane Guard: never silently run 10M/heavy scans on Render 512 MB
+        should_route_hybrid = (
+            requested_mode == "MAC_MINI"
+            or (is_constrained_env() and clamped_limit > RENDER_SAFE_SCAN_LIMIT and requested_mode != "RENDER")
+        )
+        if should_route_hybrid and engine.db and hasattr(engine.db, "create_hybrid_job"):
+            await engine.db.reap_stale_hybrid_workers()
+            workers = await engine.db.list_hybrid_workers()
+            params = {
+                "group_id": int(req.group_id),
+                "limit": clamped_limit,
+                "offset_id": int(req.offset_id or 0),
+                "batch_size": max(50, min(int(req.batch_size or 500), 1000)),
+                "resume": bool(req.resume),
+            }
+            decision = choose_execution_target(
+                "HISTORICAL_SCAN",
+                requested_mode or "AUTO",
+                params,
+                workers,
+            )
+            if decision["rejected"]:
+                raise HTTPException(status_code=409, detail=decision["reject_reason"])
+            jid = req.job_id or f"hscan_{uuid.uuid4().hex[:12]}"
+            job = await engine.db.create_hybrid_job(
+                job_id=jid,
+                job_type="HISTORICAL_SCAN",
+                execution_mode=requested_mode or "AUTO",
+                target_role=decision["target_role"],
+                status=decision["initial_status"],
+                params=params,
+                priority=50,
+                wait_reason=decision["wait_reason"] or "",
+                created_by="owner",
+            )
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "status": "queued_for_worker" if decision["initial_status"] == "WAITING_FOR_WORKER" else "queued",
+                    "hybrid_status": job["status"],
+                    "job_id": job["job_id"],
+                    "target_role": job["target_role"],
+                    "execution_mode": job["execution_mode"],
+                    "group_id": req.group_id,
+                    "target_limit": clamped_limit,
+                    "wait_reason": job["wait_reason"],
+                    "message": job["wait_reason"] or f"Historical scan ({clamped_limit:,}) queued for Mac mini worker.",
+                },
+            )
+        if requested_mode == "RENDER" and clamped_limit > RENDER_SAFE_SCAN_LIMIT:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Scan limit {clamped_limit:,} exceeds Render 512 MB safe cap ({RENDER_SAFE_SCAN_LIMIT:,}). "
+                    "Use MAC_MINI or AUTO mode so it runs on your Mac mini."
+                ),
+            )
+
         entity = await engine.get_group_entity(req.group_id)
         if not entity:
             raise HTTPException(status_code=404, detail="Target group not found")
 
-        clamped_limit = max(100, min(int(req.limit), 10000000))
         norm_gid = engine.normalize_gid(req.group_id) if hasattr(engine, "normalize_gid") else req.group_id
         abs_gid = abs(int(req.group_id)) if str(req.group_id).lstrip("-").isdigit() else norm_gid
 
@@ -5182,6 +5264,455 @@ def create_app(engine: SuperBanEngine):
             rows_iter,
             "superban_ghost_vault_evidence.csv",
         )
+
+    # ═══════════════════════════════════════════════════════════════════════
+    #   HYBRID DISTRIBUTED ARCHITECTURE (RENDER CONTROL PLANE + MAC WORKER)
+    # ═══════════════════════════════════════════════════════════════════════
+    async def _require_worker_auth(request: Request, check_replay: bool = True) -> Dict[str, Any]:
+        """Authenticate outbound Mac worker via dedicated hashed Bearer token (never accepts owner PIN)."""
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Coordination database unavailable")
+        auth_hdr = request.headers.get("authorization") or ""
+        token = ""
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+        if not token:
+            token = (request.headers.get("x-worker-token") or "").strip()
+        worker_id = (request.headers.get("x-worker-id") or "").strip()
+        if not token or not worker_id:
+            raise HTTPException(status_code=401, detail="Worker authentication required (X-Worker-ID + Bearer token)")
+        if check_replay:
+            rep_ok, rep_msg = validate_replay_headers(
+                request.headers.get("x-worker-timestamp"),
+                request.headers.get("x-worker-nonce"),
+            )
+            if not rep_ok:
+                raise HTTPException(status_code=401, detail=rep_msg)
+        rec = await engine.db.get_hybrid_worker_with_hash(worker_id)
+        if not rec:
+            raise HTTPException(status_code=401, detail="Unknown worker identity")
+        if rec.get("revoked"):
+            raise HTTPException(status_code=403, detail="Worker credential has been revoked")
+        if not verify_worker_token(token, rec.get("token_hash", "")):
+            raise HTTPException(status_code=401, detail="Invalid worker credential")
+        rec.pop("token_hash", None)
+        return rec
+
+    class EnrollWorkerReq(BaseModel):
+        name: str = "Mac mini Worker"
+        worker_id: Optional[str] = None
+        role: str = "mac_mini"
+
+    class HybridJobSubmitReq(BaseModel):
+        job_type: str = "HISTORICAL_SCAN"
+        execution_mode: str = "AUTO"
+        params: Dict[str, Any] = {}
+        priority: int = 100
+
+    class WorkerRegisterReq(BaseModel):
+        version: str = WORKER_PROTOCOL_VERSION
+        platform: str = "darwin"
+        cpu_cores: int = 0
+        total_ram_mb: float = 0.0
+        avail_ram_mb: float = 0.0
+        capabilities: Dict[str, Any] = {}
+
+    class WorkerHeartbeatReq(BaseModel):
+        status: str = "IDLE"
+        cpu_percent: float = 0.0
+        avail_ram_mb: float = 0.0
+        total_ram_mb: float = 0.0
+        current_workload: str = ""
+
+    class WorkerClaimReq(BaseModel):
+        capabilities: List[str] = list(ALLOWED_JOB_TYPES)
+
+    class WorkerCheckpointReq(BaseModel):
+        fencing_token: int
+        checkpoint: Optional[Dict[str, Any]] = None
+        progress: Optional[Dict[str, Any]] = None
+        retrieved_count: Optional[int] = None
+        persisted_count: Optional[int] = None
+        analysed_count: Optional[int] = None
+        failed_count: Optional[int] = None
+
+    class WorkerCompleteReq(BaseModel):
+        fencing_token: int
+        result: Optional[Dict[str, Any]] = None
+        checkpoint: Optional[Dict[str, Any]] = None
+        retrieved_count: Optional[int] = None
+        persisted_count: Optional[int] = None
+        analysed_count: Optional[int] = None
+
+    class WorkerFailReq(BaseModel):
+        fencing_token: int
+        reason: str = "Worker execution error"
+        retryable: bool = True
+
+    class WorkerLogReq(BaseModel):
+        level: str = "INFO"
+        message: str
+        job_id: str = ""
+
+    class WorkerMessagesBatchReq(BaseModel):
+        fencing_token: int
+        messages: List[Dict[str, Any]]
+
+    class SessionLeaseReq(BaseModel):
+        session_key: str = "primary_userbot"
+        ttl_sec: float = SESSION_LEASE_TTL_SEC
+
+    # ── Owner Control-Plane Routes (/api/hybrid/*) ──────────────────────────
+    @app.get("/api/hybrid/overview")
+    async def hybrid_overview():
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        reap_info = await engine.db.reap_stale_hybrid_workers()
+        workers = await engine.db.list_hybrid_workers()
+        jobs = await engine.db.list_hybrid_jobs(limit=50)
+        leases = await engine.db.list_session_leases()
+        counts: Dict[str, int] = {
+            "queued": 0, "waiting": 0, "active": 0, "paused": 0,
+            "recovery_pending": 0, "failed": 0, "completed": 0, "cancelled": 0,
+        }
+        for j in jobs:
+            st = j["status"]
+            if st == "QUEUED":
+                counts["queued"] += 1
+            elif st == "WAITING_FOR_WORKER":
+                counts["waiting"] += 1
+            elif st in ("ASSIGNED", "RUNNING"):
+                counts["active"] += 1
+            elif st == "PAUSED":
+                counts["paused"] += 1
+            elif st == "RECOVERY_PENDING":
+                counts["recovery_pending"] += 1
+            elif st == "FAILED":
+                counts["failed"] += 1
+            elif st == "COMPLETED":
+                counts["completed"] += 1
+            elif st == "CANCELLED":
+                counts["cancelled"] += 1
+
+        rss_mb = engine.get_process_rss_mb() if hasattr(engine, "get_process_rss_mb") else None
+        soft_lim = engine.get_memory_soft_limit_mb() if hasattr(engine, "get_memory_soft_limit_mb") else None
+        return {
+            "control_plane": {
+                "role": getattr(engine, "process_role", "all"),
+                "constrained": is_constrained_env(),
+                "uptime_sec": round(time.time() - app_metrics["started_at"], 2),
+                "rss_mb": rss_mb,
+                "memory_soft_limit_mb": soft_lim,
+                "safe_scan_limit": RENDER_SAFE_SCAN_LIMIT,
+                "db_backend": getattr(engine.db, "backend", "sqlite"),
+                "protocol_version": WORKER_PROTOCOL_VERSION,
+            },
+            "reaped": reap_info,
+            "workers": workers,
+            "queue_counts": counts,
+            "jobs": jobs,
+            "session_leases": leases,
+            "allowed_job_types": list(ALLOWED_JOB_TYPES),
+            "execution_modes": list(EXECUTION_MODES),
+        }
+
+    @app.post("/api/hybrid/workers/enroll")
+    async def hybrid_enroll_worker(req: EnrollWorkerReq):
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        role = str(req.role or "mac_mini").strip().lower()
+        if role not in ("mac_mini", "render"):
+            raise HTTPException(status_code=400, detail="Invalid worker role")
+        raw_wid = (req.worker_id or f"mac-{uuid.uuid4().hex[:8]}").strip()
+        safe_wid = "".join(ch for ch in raw_wid if ch.isalnum() or ch in ("-", "_"))[:48]
+        if len(safe_wid) < 3:
+            raise HTTPException(status_code=400, detail="Invalid worker_id")
+        plain_tok, tok_hash, tok_prefix = generate_worker_token()
+        worker = await engine.db.create_hybrid_worker(
+            worker_id=safe_wid,
+            name=req.name.strip() or safe_wid,
+            token_hash=tok_hash,
+            token_prefix=tok_prefix,
+            role=role,
+        )
+        await engine.db.append_hybrid_worker_log(safe_wid, f"Worker identity enrolled ({worker['name']})")
+        return {
+            "worker": worker,
+            "worker_token": plain_tok,  # Shown ONCE — never stored in plaintext or returned again
+            "notice": "Save this token into macOS Keychain via worker/manage_worker.sh set-token. It will not be shown again.",
+        }
+
+    @app.post("/api/hybrid/workers/{worker_id}/rotate_token")
+    async def hybrid_rotate_worker_token(worker_id: str):
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        plain_tok, tok_hash, tok_prefix = generate_worker_token()
+        ok = await engine.db.rotate_hybrid_worker_token(worker_id, tok_hash, tok_prefix)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Worker not found")
+        await engine.db.append_hybrid_worker_log(worker_id, f"Worker credential rotated (prefix {tok_prefix})")
+        return {"worker_id": worker_id, "worker_token": plain_tok, "token_prefix": tok_prefix}
+
+    @app.post("/api/hybrid/workers/{worker_id}/revoke")
+    async def hybrid_revoke_worker(worker_id: str):
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        ok = await engine.db.revoke_hybrid_worker(worker_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Worker not found")
+        await engine.db.append_hybrid_worker_log(worker_id, "Worker credential revoked by owner", level="WARN")
+        return {"status": "revoked", "worker_id": worker_id}
+
+    @app.post("/api/hybrid/workers/{worker_id}/disconnect")
+    async def hybrid_disconnect_worker(worker_id: str):
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        ok = await engine.db.disconnect_hybrid_worker(worker_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Worker not found")
+        await engine.db.append_hybrid_worker_log(worker_id, "Worker safely disconnected by owner")
+        return {"status": "offline", "worker_id": worker_id}
+
+    @app.get("/api/hybrid/workers/{worker_id}/logs")
+    async def hybrid_worker_logs(worker_id: str, limit: int = 80):
+        if not engine.db:
+            return []
+        return await engine.db.get_hybrid_worker_logs(worker_id=worker_id, limit=limit)
+
+    @app.get("/api/hybrid/jobs")
+    async def hybrid_list_jobs(status: Optional[str] = None, limit: int = 50):
+        if not engine.db:
+            return []
+        await engine.db.reap_stale_hybrid_workers()
+        return await engine.db.list_hybrid_jobs(status=status, limit=limit)
+
+    @app.post("/api/hybrid/jobs")
+    async def hybrid_submit_job(req: HybridJobSubmitReq):
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        try:
+            jt = validate_job_type(req.job_type)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
+        mode = normalize_execution_mode(req.execution_mode)
+        await engine.db.reap_stale_hybrid_workers()
+        workers = await engine.db.list_hybrid_workers()
+        rss_mb = engine.get_process_rss_mb() if hasattr(engine, "get_process_rss_mb") else 0.0
+        soft_lim = engine.get_memory_soft_limit_mb() if hasattr(engine, "get_memory_soft_limit_mb") else 1536.0
+        render_pressure = bool(is_constrained_env() and soft_lim > 0 and rss_mb >= soft_lim * 0.72)
+
+        safe_params = dict(req.params or {})
+        if jt in ("HISTORICAL_SCAN", "REPUTATION_SCAN"):
+            safe_params["limit"] = max(1, min(int(safe_params.get("limit") or 100000), 10_000_000))
+            safe_params["batch_size"] = max(50, min(int(safe_params.get("batch_size") or 500), 1000))
+
+        decision = choose_execution_target(jt, mode, safe_params, workers, render_memory_pressure=render_pressure)
+        if decision["rejected"]:
+            raise HTTPException(status_code=409, detail=decision["reject_reason"])
+
+        jid = f"hjob_{uuid.uuid4().hex[:12]}"
+        job = await engine.db.create_hybrid_job(
+            job_id=jid,
+            job_type=jt,
+            execution_mode=mode,
+            target_role=decision["target_role"],
+            status=decision["initial_status"],
+            params=safe_params,
+            priority=max(1, min(int(req.priority or 100), 999)),
+            wait_reason=decision["wait_reason"] or "",
+            created_by="owner",
+        )
+        return {"job": job, "routing": decision}
+
+    @app.post("/api/hybrid/jobs/{job_id}/{action}")
+    async def hybrid_control_job(job_id: str, action: str):
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        if action not in ("pause", "resume", "cancel", "retry"):
+            raise HTTPException(status_code=400, detail="Unsupported job action")
+        job = await engine.db.transition_hybrid_job_control(job_id, action)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"job": job}
+
+    @app.get("/api/hybrid/session_leases")
+    async def hybrid_list_session_leases():
+        if not engine.db:
+            return []
+        return await engine.db.list_session_leases()
+
+    @app.post("/api/hybrid/session_leases/release")
+    async def hybrid_release_session_lease(req: SessionLeaseReq):
+        if not engine.db:
+            raise HTTPException(status_code=503, detail="Database unavailable")
+        released = await engine.db.release_session_lease(req.session_key)
+        return {"released": released, "session_key": req.session_key}
+
+    # ── Authenticated Outbound Worker Routes (/api/worker/*) ────────────────
+    @app.post("/api/worker/register")
+    async def worker_register(req: WorkerRegisterReq, request: Request):
+        w = await _require_worker_auth(request)
+        if not is_worker_version_compatible(req.version):
+            raise HTTPException(
+                status_code=426,
+                detail=f"Worker version {req.version} is incompatible; minimum required is {WORKER_PROTOCOL_VERSION}",
+            )
+        updated = await engine.db.register_hybrid_worker(
+            worker_id=w["worker_id"],
+            version=req.version,
+            platform=req.platform,
+            cpu_cores=req.cpu_cores,
+            total_ram_mb=req.total_ram_mb,
+            avail_ram_mb=req.avail_ram_mb,
+            capabilities=req.capabilities,
+            ttl_sec=WORKER_HEARTBEAT_TTL_SEC,
+        )
+        await engine.db.append_hybrid_worker_log(
+            w["worker_id"],
+            f"Worker registered online (v{req.version}, {req.cpu_cores} cores, {round(req.avail_ram_mb)}/{round(req.total_ram_mb)} MB RAM)",
+        )
+        return {"ok": True, "worker": updated, "heartbeat_interval_sec": 15, "lease_ttl_sec": WORKER_HEARTBEAT_TTL_SEC}
+
+    @app.post("/api/worker/heartbeat")
+    async def worker_heartbeat(req: WorkerHeartbeatReq, request: Request):
+        w = await _require_worker_auth(request, check_replay=False)
+        st = str(req.status or "IDLE").upper()
+        if st not in WORKER_STATES:
+            st = "DEGRADED"
+        hb = await engine.db.heartbeat_hybrid_worker(
+            worker_id=w["worker_id"],
+            status=st,
+            cpu_percent=req.cpu_percent,
+            avail_ram_mb=req.avail_ram_mb,
+            total_ram_mb=req.total_ram_mb,
+            current_workload=req.current_workload,
+            ttl_sec=WORKER_HEARTBEAT_TTL_SEC,
+            job_lease_ttl=JOB_LEASE_TTL_SEC,
+        )
+        return hb
+
+    @app.post("/api/worker/jobs/claim")
+    async def worker_claim_job(req: WorkerClaimReq, request: Request):
+        w = await _require_worker_auth(request)
+        await engine.db.reap_stale_hybrid_workers()
+        allowed_caps = [c.upper() for c in (req.capabilities or []) if c.upper() in ALLOWED_JOB_TYPES]
+        job = await engine.db.claim_next_hybrid_job(
+            worker_id=w["worker_id"],
+            worker_role=w.get("role", "mac_mini"),
+            capabilities=allowed_caps,
+            lease_ttl=JOB_LEASE_TTL_SEC,
+        )
+        if not job:
+            return {"job": None}
+        await engine.db.append_hybrid_worker_log(
+            w["worker_id"],
+            f"Claimed {job['job_type']} (fence={job['fencing_token']})",
+            job_id=job["job_id"],
+        )
+        return {"job": job}
+
+    @app.post("/api/worker/jobs/{job_id}/checkpoint")
+    async def worker_checkpoint_job(job_id: str, req: WorkerCheckpointReq, request: Request):
+        w = await _require_worker_auth(request)
+        res = await engine.db.checkpoint_hybrid_job(
+            job_id=job_id,
+            worker_id=w["worker_id"],
+            fencing_token=req.fencing_token,
+            checkpoint=req.checkpoint,
+            progress=req.progress,
+            retrieved_count=req.retrieved_count,
+            persisted_count=req.persisted_count,
+            analysed_count=req.analysed_count,
+            failed_count=req.failed_count,
+            lease_ttl=JOB_LEASE_TTL_SEC,
+        )
+        if not res.get("ok"):
+            return JSONResponse(status_code=int(res.get("code", 409)), content=res)
+        return res
+
+    @app.post("/api/worker/jobs/{job_id}/messages")
+    async def worker_ingest_messages_batch(job_id: str, req: WorkerMessagesBatchReq, request: Request):
+        """API-mediated bounded batch write so Mac mini never needs direct DATABASE_URL access."""
+        w = await _require_worker_auth(request)
+        job = await engine.db.get_hybrid_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job["assigned_worker_id"] != w["worker_id"] or int(job["fencing_token"]) != int(req.fencing_token):
+            raise HTTPException(status_code=409, detail="Stale worker or fencing token mismatch")
+        if len(req.messages) > 500:
+            raise HTTPException(status_code=413, detail="Batch size exceeds maximum (500 messages per request)")
+        saved = 0
+        if req.messages:
+            saved = await engine.db.batch_save_intercepted_messages(req.messages)
+        return {"ok": True, "received": len(req.messages), "persisted": saved}
+
+    @app.post("/api/worker/jobs/{job_id}/complete")
+    async def worker_complete_job(job_id: str, req: WorkerCompleteReq, request: Request):
+        w = await _require_worker_auth(request)
+        res = await engine.db.complete_hybrid_job(
+            job_id=job_id,
+            worker_id=w["worker_id"],
+            fencing_token=req.fencing_token,
+            result=req.result,
+            checkpoint=req.checkpoint,
+            retrieved_count=req.retrieved_count,
+            persisted_count=req.persisted_count,
+            analysed_count=req.analysed_count,
+        )
+        if not res.get("ok"):
+            return JSONResponse(status_code=int(res.get("code", 409)), content=res)
+        await engine.db.append_hybrid_worker_log(w["worker_id"], "Completed job", job_id=job_id)
+        return res
+
+    @app.post("/api/worker/jobs/{job_id}/fail")
+    async def worker_fail_job(job_id: str, req: WorkerFailReq, request: Request):
+        w = await _require_worker_auth(request)
+        safe_reason = sanitize_log_text(req.reason, 300)
+        res = await engine.db.fail_hybrid_job(
+            job_id=job_id,
+            worker_id=w["worker_id"],
+            fencing_token=req.fencing_token,
+            reason=safe_reason,
+            retryable=req.retryable,
+        )
+        if not res.get("ok"):
+            return JSONResponse(status_code=int(res.get("code", 409)), content=res)
+        await engine.db.append_hybrid_worker_log(w["worker_id"], f"Job failed ({res['status']}): {safe_reason}", level="ERROR", job_id=job_id)
+        return res
+
+    @app.post("/api/worker/jobs/{job_id}/log")
+    async def worker_append_log(job_id: str, req: WorkerLogReq, request: Request):
+        w = await _require_worker_auth(request, check_replay=False)
+        await engine.db.append_hybrid_worker_log(
+            w["worker_id"],
+            sanitize_log_text(req.message, 400),
+            level=req.level,
+            job_id=req.job_id or job_id,
+        )
+        return {"ok": True}
+
+    @app.post("/api/worker/session_lease/acquire")
+    async def worker_acquire_session_lease(req: SessionLeaseReq, request: Request):
+        w = await _require_worker_auth(request)
+        ttl = max(30.0, min(float(req.ttl_sec or SESSION_LEASE_TTL_SEC), 300.0))
+        res = await engine.db.acquire_session_lease(
+            session_key=str(req.session_key or "primary_userbot")[:64],
+            owner_worker_id=w["worker_id"],
+            owner_role=w.get("role", "mac_mini"),
+            ttl_sec=ttl,
+        )
+        if not res.get("granted"):
+            return JSONResponse(status_code=409, content=res)
+        return res
+
+    @app.post("/api/worker/session_lease/release")
+    async def worker_release_session_lease(req: SessionLeaseReq, request: Request):
+        w = await _require_worker_auth(request)
+        released = await engine.db.release_session_lease(
+            session_key=str(req.session_key or "primary_userbot")[:64],
+            owner_worker_id=w["worker_id"],
+        )
+        return {"released": released, "session_key": req.session_key}
 
     # Mount /static for public assets (icons, manifest, etc.)
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
