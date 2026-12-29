@@ -1258,7 +1258,7 @@ def create_app(engine: SuperBanEngine):
         if engine.db and hasattr(engine.db, "check_health"):
             try:
                 res = engine.db.check_health()
-                db_health = await asyncio.wait_for(res, timeout=2.0) if asyncio.iscoroutine(res) else (res or {"healthy": True})
+                db_health = await asyncio.wait_for(res, timeout=3.5) if asyncio.iscoroutine(res) else (res or {"healthy": True})
             except Exception as db_err:
                 db_health = {
                     "healthy": False,
@@ -4861,11 +4861,11 @@ def create_app(engine: SuperBanEngine):
         if engine.db and hasattr(engine.db, "check_health"):
             try:
                 res = engine.db.check_health()
-                checked = await asyncio.wait_for(res, timeout=2.0) if asyncio.iscoroutine(res) else (res or {})
+                checked = await asyncio.wait_for(res, timeout=3.5) if asyncio.iscoroutine(res) else (res or {})
                 if isinstance(checked, dict):
                     db_health = {**db_snapshot, **checked}
             except Exception as db_e:
-                err_txt = f"{type(db_e).__name__}: {str(db_e).strip() or 'Database health check timed out (>2.0s)'}"
+                err_txt = f"{type(db_e).__name__}: {str(db_e).strip() or 'Database health check timed out (>3.5s)'}"
                 db_health = {
                     **db_snapshot,
                     "healthy": False,

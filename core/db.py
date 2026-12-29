@@ -74,7 +74,7 @@ class DatabaseManager:
             self.cursor.execute("PRAGMA busy_timeout=10000;")
             self.cursor.execute(f"PRAGMA cache_size={-4000 if constrained else -16000};")
             self.cursor.execute(f"PRAGMA temp_store={'FILE' if constrained else 'MEMORY'};")
-            self.cursor.execute(f"PRAGMA wal_autocheckpoint={250 if constrained else 1000};")
+            self.cursor.execute(f"PRAGMA wal_autocheckpoint={1000};")
             self.conn.commit()
 
             self.init_schema()
@@ -226,8 +226,9 @@ class DatabaseManager:
         self._last_failed_query_at = self._now_db_iso()
         self._last_error = err_msg
         self._last_error_code = code
-        self._db_consecutive_failures += 1
-        if increment_retry or inferred == "DATABASE DEGRADED":
+        if inferred != "DATABASE DEGRADED":
+            self._db_consecutive_failures += 1
+        if increment_retry:
             self._db_retry_count += 1
         self._db_was_unhealthy = True
         self._db_recovered_until_mono = 0.0
@@ -294,19 +295,26 @@ class DatabaseManager:
         """Non-blocking WAL read-only probe used when write lock is busy during heavy batch commits."""
         if not self.db_path or str(self.db_path) == ":memory:":
             return False
-        with self._ro_lock:
+        # Never block behind a slow query holding _ro_lock; use a tiny short-lived probe conn instead
+        acquired = self._ro_lock.acquire(blocking=False)
+        if acquired:
             try:
                 conn = self._get_or_open_ro_conn_sync()
                 conn.execute("SELECT 1").fetchone()
                 return True
             except Exception:
                 self._reset_ro_conn_sync()
-                ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.8)
-                try:
-                    ro_conn.execute("SELECT 1").fetchone()
-                    return True
-                finally:
-                    ro_conn.close()
+            finally:
+                self._ro_lock.release()
+        ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=0.6)
+        try:
+            ro_conn.execute("PRAGMA query_only=ON;")
+            ro_conn.execute("PRAGMA busy_timeout=600;")
+            ro_conn.execute("PRAGMA cache_size=-500;")
+            ro_conn.execute("SELECT 1").fetchone()
+            return True
+        finally:
+            ro_conn.close()
 
     async def _ro_fetchone(self, sql: str, params: Tuple = ()) -> Optional[Tuple]:
         """Execute a pure read query on WAL mode=ro without contending with write lock self.lock."""
@@ -2106,12 +2114,22 @@ class DatabaseManager:
                 )
                 self._forensic_write_counter = getattr(self, "_forensic_write_counter", 0) + 1
                 if (self._forensic_write_counter % 100) == 0:
-                    await self._db_execute(
-                        '''DELETE FROM ingestion_forensic_events
-                           WHERE id NOT IN (
-                               SELECT id FROM ingestion_forensic_events ORDER BY id DESC LIMIT 4000
-                           )'''
-                    )
+                    if self.backend == "postgres":
+                        await self._db_execute(
+                            '''DELETE FROM ingestion_forensic_events
+                               WHERE id NOT IN (
+                                   SELECT id FROM ingestion_forensic_events ORDER BY id DESC LIMIT 4000
+                               )'''
+                        )
+                    else:
+                        cutoff = await self._db_fetchone(
+                            '''SELECT id FROM ingestion_forensic_events ORDER BY id DESC LIMIT 1 OFFSET 4000'''
+                        )
+                        if cutoff and cutoff[0] is not None:
+                            await self._db_execute(
+                                '''DELETE FROM ingestion_forensic_events WHERE id <= ?''',
+                                (cutoff[0],),
+                            )
             except Exception as e:
                 logger.debug(f"record_forensic_event note: {e}")
 
