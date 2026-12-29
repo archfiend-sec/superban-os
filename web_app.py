@@ -335,8 +335,8 @@ async def main():
         timeout_keep_alive=15,
         ws_ping_interval=20.0,
         ws_ping_timeout=20.0,
-        limit_concurrency=64 if _constrained_runtime else 250,
-        backlog=128 if _constrained_runtime else 512,
+        limit_concurrency=250,
+        backlog=512,
     )
     server = uvicorn.Server(config)
     if engine.db and hasattr(engine.db, "record_forensic_event"):
