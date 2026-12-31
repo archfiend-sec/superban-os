@@ -13589,12 +13589,41 @@ body.theme-light .kage-skeleton-line::after {
       if (sock._kageGen !== wsConnectionGeneration || ws !== sock) return;
       lastWiretapActivityTime = Date.now();
       wsMissedPongs = 0;
+      const _clearStaleServerOfflineFromWs = (isRealData = false) => {
+        if (!wsVerified) return;
+        const h = lastBackendHealth;
+        if (!h) return;
+        const st = String(h.server_state || '').toUpperCase();
+        const isStaleDown = h.backend_healthy === false || st === 'SERVER OFFLINE' || st === 'SERVER RECONNECTING';
+        const isStaleDegraded = isRealData && (h.backend_degraded || st === 'SERVER DEGRADED');
+        if (!isStaleDown && !isStaleDegraded) return;
+        _kageHealthConsecutiveErrors = 0;
+        _kageConsecutiveFailures = 0;
+        lastBackendHealth = { ...h, backend_healthy: true, backend_degraded: false, server_state: 'CONNECTED' };
+        if (typeof _kageActiveIssues === 'object' && _kageActiveIssues && _kageActiveIssues['SERVER']) {
+          const code = String(_kageActiveIssues['SERVER'].code || '').toUpperCase();
+          if (code === 'SERVER OFFLINE' || code === 'SERVER RECONNECTING' || isRealData) {
+            if (typeof resolveSubsystemIssue === 'function') {
+              resolveSubsystemIssue('SERVER', 'Live WebSocket stream active');
+            }
+          }
+        }
+        const _beSt = document.getElementById('health-backend-status');
+        const _beDt = document.getElementById('health-be-dot');
+        if (_beSt && _beDt) {
+          _beSt.innerText = 'API: OK';
+          _beDt.className = 'health-dot active';
+        }
+        if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+      };
       if (event.data === 'pong') {
+        _clearStaleServerOfflineFromWs(false);
         return;
       }
       try {
         const msg = JSON.parse(event.data);
         if (msg.type === 'server_ping') {
+          _clearStaleServerOfflineFromWs(false);
           try { if (sock.readyState === WebSocket.OPEN) sock.send("pong"); } catch (_) {}
           return;
         }
@@ -13622,11 +13651,23 @@ body.theme-light .kage-skeleton-line::after {
               lastServerSeq = msg.current_seq;
             }
           }
+          const initHealthy = !(msg.sync_metrics && msg.sync_metrics.backend_healthy === false);
           if (msg.sync_metrics) {
-            lastBackendHealth = { ...(lastBackendHealth || {}), ...msg.sync_metrics };
+            lastBackendHealth = {
+              ...(lastBackendHealth || {}),
+              ...msg.sync_metrics,
+              backend_healthy: initHealthy,
+              backend_degraded: false,
+              server_state: initHealthy ? 'CONNECTED' : 'SERVER OFFLINE',
+            };
+          } else if (lastBackendHealth && (lastBackendHealth.backend_healthy === false || ['SERVER OFFLINE', 'SERVER RECONNECTING', 'SERVER DEGRADED'].includes(String(lastBackendHealth.server_state || '').toUpperCase()))) {
+            lastBackendHealth = { ...lastBackendHealth, backend_healthy: true, backend_degraded: false, server_state: 'CONNECTED' };
           }
           if (typeof resolveSubsystemIssue === 'function') {
             resolveSubsystemIssue('WEBSOCKET', 'WebSocket live stream verified');
+            if (initHealthy && typeof _kageActiveIssues === 'object' && _kageActiveIssues && _kageActiveIssues['SERVER']) {
+              resolveSubsystemIssue('SERVER', 'Live WebSocket stream verified');
+            }
           }
           if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
 
@@ -13703,6 +13744,7 @@ body.theme-light .kage-skeleton-line::after {
           showToast(`📥 Cloud Database Restored! Imported ${(msg.data && msg.data.restored_members) || 0} members from Saved Messages.`, 'success');
           if (typeof loadGroupReputationGrid === 'function') loadGroupReputationGrid();
         } else if (msg.type === 'live_chat_message') {
+          _clearStaleServerOfflineFromWs(false);
           appendWiretapMessage(msg.data || msg);
         } else if (msg.type === 'message_sender_resolved') {
           if (typeof handleMessageSenderResolved === 'function') handleMessageSenderResolved(msg.data || msg);
@@ -16539,6 +16581,15 @@ body.theme-light .kage-skeleton-line::after {
     } catch (_) {}
   }
 
+  function _isServerAliveViaWs(maxAgeMs = 35000) {
+    return Boolean(
+      ws &&
+      ws.readyState === WebSocket.OPEN &&
+      wsVerified &&
+      (Date.now() - (lastWiretapActivityTime || 0)) <= maxAgeMs
+    );
+  }
+
   function updateWiretapSyncStatusUI() {
     const ingestEl = document.getElementById('hud-ingest-status');
     const dockLbl = document.querySelector('.hud-dock-status-label');
@@ -16546,6 +16597,7 @@ body.theme-light .kage-skeleton-line::after {
     const healthBtnTxt = document.getElementById('wiretap-ingestion-health-txt');
     const h = lastBackendHealth || {};
     const wsOpen = Boolean(ws && ws.readyState === WebSocket.OPEN && wsVerified);
+    const wsLiveNow = _isServerAliveViaWs();
     const wsHandshaking = Boolean(ws && ws.readyState === WebSocket.OPEN && !wsVerified);
     const wsConnecting = Boolean((ws && ws.readyState === WebSocket.CONNECTING) || wsHandshaking);
     const tgConn = h.telegram_connected;
@@ -16573,17 +16625,25 @@ body.theme-light .kage-skeleton-line::after {
       dotClass = 'hud-pulse-dot-green status-degraded';
       healthBadgeText = '🔒 SYNC: LOCKED';
     } else if (!backendHealthy || serverState === 'SERVER OFFLINE') {
-      label = 'SERVER OFFLINE';
-      color = '#ef4444';
-      dockText = 'KAGE SERVER // OFFLINE';
-      dotClass = 'hud-pulse-dot-green status-offline';
-      healthBadgeText = '⚠️ SERVER OFFLINE';
+      if (wsLiveNow && tgConn !== false) {
+        label = 'API DEGRADED';
+        color = '#f59e0b';
+        dockText = 'MTPROTO LIVE // HTTP DELAYED';
+        dotClass = 'hud-pulse-dot-green status-degraded';
+        healthBadgeText = '⚠️ API: DELAYED';
+      } else {
+        label = 'SERVER OFFLINE';
+        color = '#ef4444';
+        dockText = 'KAGE SERVER // OFFLINE';
+        dotClass = 'hud-pulse-dot-green status-offline';
+        healthBadgeText = '⚠️ SERVER OFFLINE';
+      }
     } else if (serverState === 'SERVER RECONNECTING') {
-      label = 'SERVER RETRY';
+      label = wsLiveNow && tgConn !== false ? 'API DEGRADED' : 'SERVER RETRY';
       color = '#f59e0b';
-      dockText = 'KAGE SERVER // RECONNECTING';
+      dockText = wsLiveNow && tgConn !== false ? 'MTPROTO LIVE // HTTP RETRYING' : 'KAGE SERVER // RECONNECTING';
       dotClass = 'hud-pulse-dot-green status-degraded';
-      healthBadgeText = '↻ SERVER RETRYING';
+      healthBadgeText = wsLiveNow && tgConn !== false ? '↻ API: RETRYING' : '↻ SERVER RETRYING';
     } else if (!dbHealthy) {
       const isDbRetry = dbState === 'DATABASE RECONNECTING' || dbState === 'DATABASE DEGRADED';
       label = isDbRetry ? dbState.replace('DATABASE ', 'DB ') : 'DB UNAVAILABLE';
@@ -16651,7 +16711,7 @@ body.theme-light .kage-skeleton-line::after {
     const diagTip = [
       `WS: ${wsOpen ? 'VERIFIED' : (wsConnecting ? 'CONNECTING' : 'DISCONNECTED')}`,
       `TG: ${connState || h.sync_status || (tgConn ? 'CONNECTED' : 'OFFLINE')}`,
-      `API: ${backendHealthy ? 'OK' : 'OFFLINE'}`,
+      `API: ${backendHealthy ? 'OK' : (wsLiveNow ? 'HTTP DELAYED (WS LIVE)' : 'OFFLINE')}`,
       `DB: ${dbState}`,
       dbInfo.pool ? `Pool: ${dbInfo.pool.in_use ?? 0}/${dbInfo.pool.max_size ?? 0}` : null,
       dbInfo.retry_count ? `DB Retries: ${dbInfo.retry_count}` : null,
@@ -17125,9 +17185,6 @@ body.theme-light .kage-skeleton-line::after {
   // Active Connection Wakeup: auto-reconnects WS and fetches missed delta messages when waking/returning
   function handleConnectionWakeup() {
     if (!isOwnerVerified) return;
-    if (typeof resolveSubsystemIssue === 'function' && navigator.onLine) {
-      resolveSubsystemIssue('SERVER');
-    }
     const wasDead = !ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING;
     if (wasDead) {
       wsReconnectAttempts = 0;
@@ -24417,27 +24474,30 @@ body.theme-light .kage-skeleton-line::after {
   let _kageHealthPollInFlight = false;
 
   async function _probeBackendLiveness() {
-    try {
+    const probeOnce = async (path, timeoutMs) => {
       let ctrl = null;
       let tid = null;
       const opts = { headers: { 'X-Correlation-ID': 'live_' + Math.random().toString(36).slice(2, 8) } };
       if (typeof AbortController !== 'undefined') {
         ctrl = new AbortController();
         opts.signal = ctrl.signal;
-        tid = setTimeout(() => ctrl.abort(), 4500);
+        tid = setTimeout(() => ctrl.abort(), timeoutMs);
       }
       try {
         const probeFn = typeof _rawFetch === 'function' ? _rawFetch : fetch;
-        const r = await probeFn('/health/live', opts);
+        const r = await probeFn(path, opts);
         if (!r || !r.ok) return false;
+        if (path === '/ping') return true;
         const body = await r.json().catch(() => null);
         return Boolean(body && body.status === 'alive');
+      } catch (_) {
+        return false;
       } finally {
         if (tid) clearTimeout(tid);
       }
-    } catch (_) {
-      return false;
-    }
+    };
+    if (await probeOnce('/health/live', 8000)) return true;
+    return await probeOnce('/ping', 5000);
   }
 
   async function pollSystemHealth() {
@@ -24448,12 +24508,13 @@ body.theme-light .kage-skeleton-line::after {
     try {
       const res = await fetch('/api/system/health');
       if (!res.ok) {
+        const wsLive = typeof _isServerAliveViaWs === 'function' ? _isServerAliveViaWs() : false;
         const liveOk = (res.status >= 500) ? await _probeBackendLiveness() : false;
-        if (liveOk) {
+        if (liveOk || wsLive) {
           _kageHealthConsecutiveErrors = 0;
           lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: true, backend_degraded: true, server_state: 'SERVER DEGRADED' };
           if (typeof reportSubsystemIssue === 'function') {
-            reportSubsystemIssue('SERVER', 'SERVER DEGRADED', `API server online; health endpoint returned HTTP ${res.status}`);
+            reportSubsystemIssue('SERVER', 'SERVER DEGRADED', liveOk ? `API server online; health endpoint returned HTTP ${res.status}` : `Live WS active; health check returned HTTP ${res.status}`);
           }
           const beStatus = document.getElementById('health-backend-status');
           const beDot = document.getElementById('health-be-dot');
@@ -24466,8 +24527,9 @@ body.theme-light .kage-skeleton-line::after {
         }
         if (res.status >= 502 && res.status <= 504) {
           _kageHealthConsecutiveErrors++;
-          const stCode = _kageHealthConsecutiveErrors >= 3 ? 'SERVER OFFLINE' : 'SERVER RECONNECTING';
-          lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: _kageHealthConsecutiveErrors < 3, backend_degraded: true, server_state: stCode };
+          const isDown = _kageHealthConsecutiveErrors >= 3;
+          const stCode = isDown ? 'SERVER OFFLINE' : 'SERVER RECONNECTING';
+          lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: !isDown, backend_degraded: true, server_state: stCode };
           if (typeof reportSubsystemIssue === 'function') {
             reportSubsystemIssue('SERVER', stCode, `Backend health check returned HTTP ${res.status} — retrying...`);
           }
@@ -24574,32 +24636,35 @@ body.theme-light .kage-skeleton-line::after {
         updateWiretapSyncStatusUI();
         return;
       }
+      const wsLive = typeof _isServerAliveViaWs === 'function' ? _isServerAliveViaWs() : false;
       const liveOk = await _probeBackendLiveness();
-      if (liveOk) {
-        _kageHealthConsecutiveErrors = 0;
-        lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: true, backend_degraded: true, server_state: 'SERVER DEGRADED' };
-        if (typeof reportSubsystemIssue === 'function') {
-          reportSubsystemIssue('SERVER', 'SERVER DEGRADED', `Health check delayed (${e?.name || 'Timeout'}) — API process alive`);
-        }
-        updateWiretapSyncStatusUI();
-        const beStatus = document.getElementById('health-backend-status');
-        const beDot = document.getElementById('health-be-dot');
-        if (beStatus && beDot) {
-          beStatus.innerText = "API: DEGRADED";
-          beDot.className = "health-dot idle";
+      if (liveOk || wsLive) {
+        _kageHealthConsecutiveErrors++;
+        if (_kageHealthConsecutiveErrors >= 2) {
+          lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: true, backend_degraded: true, server_state: 'SERVER DEGRADED' };
+          if (typeof reportSubsystemIssue === 'function') {
+            reportSubsystemIssue('SERVER', 'SERVER DEGRADED', liveOk ? `Health check delayed (${e?.name || 'Timeout'}) — API process alive` : `Health check delayed (${e?.name || 'Timeout'}) — live WS active`);
+          }
+          const beStatus = document.getElementById('health-backend-status');
+          const beDot = document.getElementById('health-be-dot');
+          if (beStatus && beDot) {
+            beStatus.innerText = "API: DEGRADED";
+            beDot.className = "health-dot idle";
+          }
+          updateWiretapSyncStatusUI();
         }
         return;
       }
       _kageHealthConsecutiveErrors++;
       if (_kageHealthConsecutiveErrors === 1) {
         await new Promise((r) => setTimeout(r, 900));
-        if (await _probeBackendLiveness()) {
+        if (await _probeBackendLiveness() || (typeof _isServerAliveViaWs === 'function' && _isServerAliveViaWs())) {
           _kageHealthConsecutiveErrors = 0;
           return;
         }
         _kageHealthConsecutiveErrors = 2;
       }
-      const isDown = _kageHealthConsecutiveErrors >= 3;
+      const isDown = _kageHealthConsecutiveErrors >= 3 && !(typeof _isServerAliveViaWs === 'function' && _isServerAliveViaWs());
       const srvState = isDown ? 'SERVER OFFLINE' : 'SERVER RECONNECTING';
       lastBackendHealth = { ...(lastBackendHealth || {}), backend_healthy: !isDown, backend_degraded: true, server_state: srvState };
       if (typeof reportSubsystemIssue === 'function') {
@@ -24862,7 +24927,25 @@ body.theme-light .kage-skeleton-line::after {
     const hadIssue = Boolean(_kageActiveIssues[sub]);
     delete _kageActiveIssues[sub];
     delete _kageAckedIssues[sub];
-    if (sub === 'SERVER') _kageConsecutiveFailures = 0;
+    if (sub === 'SERVER') {
+      _kageConsecutiveFailures = 0;
+      if (typeof _kageHealthConsecutiveErrors === 'number') _kageHealthConsecutiveErrors = 0;
+      const wsAlive = typeof _isServerAliveViaWs === 'function' && _isServerAliveViaWs();
+      if (recoveryDetail || wsAlive) {
+        const h = (typeof lastBackendHealth === 'object' && lastBackendHealth) ? lastBackendHealth : null;
+        const hSt = h ? String(h.server_state || '').toUpperCase() : '';
+        if (h && (h.backend_healthy === false || h.backend_degraded || hSt === 'SERVER OFFLINE' || hSt === 'SERVER RECONNECTING' || hSt === 'SERVER DEGRADED')) {
+          lastBackendHealth = { ...h, backend_healthy: true, backend_degraded: false, server_state: 'CONNECTED' };
+          const _beSt = document.getElementById('health-backend-status');
+          const _beDt = document.getElementById('health-be-dot');
+          if (_beSt && _beDt) {
+            _beSt.innerText = 'API: OK';
+            _beDt.className = 'health-dot active';
+          }
+        }
+      }
+      if (typeof updateWiretapSyncStatusUI === 'function') updateWiretapSyncStatusUI();
+    }
 
     if (hadIssue && Object.keys(_kageActiveIssues).length === 0 && _kageHadFailureBanner) {
       _kageHadFailureBanner = false;
@@ -24940,7 +25023,8 @@ body.theme-light .kage-skeleton-line::after {
     const urlStr = typeof url === 'string' ? url : (url && url.url) || '';
     const isAuthReq = urlStr.startsWith('/api/auth/');
     const isHistoryReq = urlStr.startsWith('/api/messages?') || urlStr.includes('/api/messages/history');
-    const isHealthProbe = urlStr.startsWith('/api/system/health') || urlStr.startsWith('/health');
+    const isHealthProbe = urlStr.startsWith('/api/system/health') || urlStr.startsWith('/health') || urlStr.startsWith('/ping');
+    const isNonCriticalAsset = urlStr.includes('/api/user/avatar/') || urlStr.includes('/api/media/') || urlStr.includes('/api/ghost/media/') || urlStr.includes('/api/message/reactions');
     const isLongRunning = urlStr.includes('/audio_stream') || urlStr.includes('/export/') || urlStr.includes('/recording/') || urlStr.includes('/upload_') || urlStr.includes('/scan') || urlStr.includes('/deep_scan');
     let abortCtrl = null;
     let timeoutTid = null;
@@ -24954,15 +25038,16 @@ body.theme-light .kage-skeleton-line::after {
     let response;
     try {
       response = await _rawFetch(url, nextOpts);
-      if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/') && !isHealthProbe && !isAuthReq) {
+      if (response.status >= 502 && response.status <= 504 && urlStr.startsWith('/api/') && !isHealthProbe && !isAuthReq && !isNonCriticalAsset) {
         if (isHistoryReq) {
           reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `History endpoint returned HTTP ${response.status} [${reqCorrId}]`);
         } else {
+          const wsLive = typeof _isServerAliveViaWs === 'function' ? _isServerAliveViaWs() : false;
           _kageConsecutiveFailures++;
-          if (_kageConsecutiveFailures >= 4) {
+          if (_kageConsecutiveFailures >= 4 && !wsLive) {
             reportSubsystemIssue('SERVER', 'SERVER OFFLINE', `Backend unavailable (HTTP ${response.status})`);
           } else if (_kageConsecutiveFailures >= 2) {
-            reportSubsystemIssue('SERVER', 'SERVER RECONNECTING', `Backend temporarily unavailable (HTTP ${response.status}) — retrying...`);
+            reportSubsystemIssue('SERVER', wsLive ? 'SERVER DEGRADED' : 'SERVER RECONNECTING', wsLive ? `HTTP endpoint returned ${response.status} — live WS active` : `Backend temporarily unavailable (HTTP ${response.status}) — retrying...`);
           }
         }
       } else if (response.status === 503 && urlStr.startsWith('/api/')) {
@@ -24973,7 +25058,9 @@ body.theme-light .kage-skeleton-line::after {
           }
         } catch (_) {}
       } else if (response.ok && urlStr.startsWith('/api/')) {
-        if (!isHistoryReq && (_kageConsecutiveFailures > 0 || _kageActiveIssues['SERVER'])) {
+        const hSt = lastBackendHealth ? String(lastBackendHealth.server_state || '').toUpperCase() : '';
+        const hasStaleHealth = Boolean(lastBackendHealth && (lastBackendHealth.backend_healthy === false || lastBackendHealth.backend_degraded || hSt === 'SERVER OFFLINE' || hSt === 'SERVER RECONNECTING' || hSt === 'SERVER DEGRADED'));
+        if (!isHistoryReq && !isAuthReq && !isNonCriticalAsset && (_kageConsecutiveFailures > 0 || _kageActiveIssues['SERVER'] || hasStaleHealth)) {
           resolveSubsystemIssue('SERVER', 'Server API connection restored');
         }
       }
@@ -24983,17 +25070,18 @@ body.theme-light .kage-skeleton-line::after {
         // Caller-initiated AbortError (e.g. history timeout or group switch) must NOT declare the server offline
         throw fetchErr;
       }
-      if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/') && !isHealthProbe && !isAuthReq) {
+      if (urlStr.startsWith('/api/') && !urlStr.includes('/api/owner/') && !isHealthProbe && !isAuthReq && !isNonCriticalAsset) {
         if (isHistoryReq) {
           reportSubsystemIssue('HISTORY', 'HISTORY REQUEST FAILED', `${fetchErr?.message || 'History request failed'} [${reqCorrId}]`);
         } else {
+          const wsLive = typeof _isServerAliveViaWs === 'function' ? _isServerAliveViaWs() : false;
           _kageConsecutiveFailures++;
           if (navigator.onLine === false) {
             reportSubsystemIssue('SERVER', 'SERVER OFFLINE', 'Browser network offline — waiting for connection...');
-          } else if (_kageConsecutiveFailures >= 4) {
+          } else if (_kageConsecutiveFailures >= 4 && !wsLive) {
             reportSubsystemIssue('SERVER', 'SERVER OFFLINE', 'Backend server unreachable — check deployment or network');
           } else if (_kageConsecutiveFailures >= 2) {
-            reportSubsystemIssue('SERVER', 'SERVER RECONNECTING', 'Server connection interrupted — reconnecting...');
+            reportSubsystemIssue('SERVER', wsLive ? 'SERVER DEGRADED' : 'SERVER RECONNECTING', wsLive ? 'HTTP requests delayed — live WS active' : 'Server connection interrupted — reconnecting...');
           }
         }
       }
