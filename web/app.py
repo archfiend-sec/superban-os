@@ -166,6 +166,8 @@ def _validate_safe_server_media_path(raw_path: Optional[str]) -> Optional[str]:
 class StreamingSafeGZipMiddleware:
     """Apply GZip compression to JSON/HTML responses while bypassing live binary media streams."""
     _BYPASS_PREFIXES = (
+        "/health",
+        "/ping",
         "/api/vc/audio_stream",
         "/api/vc/replay",
         "/api/vc/download_recording",
@@ -4969,7 +4971,9 @@ def create_app(engine: SuperBanEngine):
         if db_is_healthy and not db_is_degraded and sentinel_obj and getattr(sentinel_obj, "_needs_db_gap_reconcile", False):
             sentinel_obj._needs_db_gap_reconcile = False
             if hasattr(engine, "reconcile_recent_group_gaps") and hasattr(engine, "_track_bg_task"):
-                engine._track_bg_task(engine.reconcile_recent_group_gaps(max_groups=12, page_limit=200))
+                _rec_groups = 4 if _constrained_web else 12
+                _rec_pages = 50 if _constrained_web else 200
+                engine._track_bg_task(engine.reconcile_recent_group_gaps(max_groups=_rec_groups, page_limit=_rec_pages))
 
         try:
             if hasattr(engine, "get_process_rss_mb"):
@@ -4980,11 +4984,17 @@ def create_app(engine: SuperBanEngine):
         except Exception:
             rss_mb = None
 
-        try:
-            du = shutil.disk_usage("/tmp")
-            disk_free_mb = round(du.free / (1024 * 1024), 1)
-        except Exception:
-            disk_free_mb = None
+        now_mono = time.monotonic()
+        du_cache = app_metrics.get("_disk_usage_cache")
+        if du_cache and (now_mono - du_cache[0]) < 60.0:
+            disk_free_mb = du_cache[1]
+        else:
+            try:
+                du = shutil.disk_usage("/tmp")
+                disk_free_mb = round(du.free / (1024 * 1024), 1)
+            except Exception:
+                disk_free_mb = None
+            app_metrics["_disk_usage_cache"] = (now_mono, disk_free_mb)
 
         req_tot = int(app_metrics.get("requests_total", 0))
         avg_lat = round(float(app_metrics.get("latency_sum_ms", 0.0)) / max(1, req_tot), 2)

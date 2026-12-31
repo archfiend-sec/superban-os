@@ -1655,6 +1655,9 @@ class SuperBanEngine:
         if isinstance(media_tasks, dict) and media_tasks:
             for tk in [k for k, t in list(media_tasks.items()) if (t is None or (hasattr(t, "done") and t.done()))]:
                 media_tasks.pop(tk, None)
+        media_cache = getattr(self, "_media_path_cache", None)
+        if isinstance(media_cache, dict) and (aggressive or len(media_cache) > (250 if constrained else 800)):
+            media_cache.clear()
         # Trim old finished deep-scan status dicts (keep last 6 completed entries on constrained containers)
         keep_done = 6 if constrained else 8
         if isinstance(self.active_deep_scans, dict) and len(self.active_deep_scans) > (keep_done * 2):
@@ -1677,8 +1680,12 @@ class SuperBanEngine:
             if len(sentinel._recent_msg_cache) > msg_cap:
                 for k in list(sentinel._recent_msg_cache.keys())[:len(sentinel._recent_msg_cache) - msg_cap]:
                     sentinel._recent_msg_cache.pop(k, None)
-        gc.collect()
-        self._malloc_trim()
+        # Avoid freezing 0.1-vCPU Render event loop with frequent full gen-2 GC when memory is healthy
+        last_gc_ts = getattr(self, "_last_pressure_gc_ts", 0.0)
+        if aggressive or (now_t - last_gc_ts) >= 60.0:
+            gc.collect()
+            self._malloc_trim()
+            self._last_pressure_gc_ts = now_t
         rss_mb = self.get_process_rss_mb()
         lim_mb = self.get_memory_soft_limit_mb()
         if hasattr(self, "sync_metrics") and isinstance(self.sync_metrics, dict):
@@ -4981,55 +4988,76 @@ class SuperBanEngine:
             except Exception:
                 pass
 
-        # 2. Browser-compatible cache check across all polymorphic group_id variants
-        target_prefixes = tuple(f"{p}_{gv}_{message_id}." for p in ("ghost", "preview", "thumb") for gv in gid_variants)
-        browser_renderable_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".webm", ".ogg", ".oga", ".opus", ".mp3", ".m4a", ".aac", ".wav"}
-        found_thumbs = []
-        found_previews = []
+        # 2. O(1) direct cache lookup (replaces full vault_dir.iterdir() scan that stalled Render event loop)
+        if not hasattr(self, "_media_path_cache"):
+            self._media_path_cache = {}
+        cache_key = f"{bare_gid}:{message_id}:{'t' if prefer_thumb else 'p'}:{target_format or ''}"
+        cached_hit = self._media_path_cache.get(cache_key)
+        if cached_hit and os.path.isfile(cached_hit) and os.path.getsize(cached_hit) > 0:
+            return cached_hit
 
-        for f in vault_dir.iterdir():
-            if f.is_file() and f.stat().st_size > 0:
-                if f.name.endswith(".tmp") or f.name.endswith(".bin"):
-                    continue
-                if f.name.startswith(target_prefixes):
-                    ext = f.suffix.lower()
-                    if ext in browser_renderable_exts:
-                        if f.name.startswith(tuple(f"thumb_{gv}_{message_id}." for gv in gid_variants)):
-                            found_thumbs.append(str(f.resolve()))
-                        else:
-                            found_previews.append(str(f.resolve()))
+        browser_renderable_exts = (".jpg", ".webp", ".png", ".gif", ".mp4", ".webm", ".ogg", ".oga", ".opus", ".mp3", ".jpeg", ".m4a", ".aac", ".wav")
+        found_thumbs: List[str] = []
+        found_previews: List[str] = []
+
+        # Probe exact expected filenames in hash-indexed directory lookups (zero iterdir()!)
+        for gv in (bare_gid, raw_gid, full_gid):
+            if not gv:
+                continue
+            for ext in browser_renderable_exts:
+                t_cand = vault_dir / f"thumb_{gv}_{message_id}{ext}"
+                if t_cand.is_file() and t_cand.stat().st_size > 0:
+                    found_thumbs.append(str(t_cand.resolve()))
+                    break
+            for p_prefix in ("preview", "ghost"):
+                for ext in browser_renderable_exts:
+                    p_cand = vault_dir / f"{p_prefix}_{gv}_{message_id}{ext}"
+                    if p_cand.is_file() and p_cand.stat().st_size > 0:
+                        found_previews.append(str(p_cand.resolve()))
+                        if ext == ".mp3" or target_format != "mp3":
+                            break
+                if found_previews and (target_format != "mp3" or found_previews[0].lower().endswith(".mp3")):
+                    break
+
+        def _memo_media(path_str: str) -> str:
+            cap = 300 if any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO")) else 1000
+            if len(self._media_path_cache) >= cap:
+                for old_k in list(self._media_path_cache.keys())[:max(1, cap // 3)]:
+                    self._media_path_cache.pop(old_k, None)
+            self._media_path_cache[cache_key] = path_str
+            return path_str
 
         # If MP3 format is requested, prioritize MP3 or transcode on demand from cached OGG
         if target_format == 'mp3':
             mp3_match = next((p for p in found_previews if p.lower().endswith('.mp3')), None)
             if mp3_match:
-                return mp3_match
+                return _memo_media(mp3_match)
             ogg_match = next((p for p in found_previews if p.lower().endswith(('.ogg', '.oga', '.opus'))), None)
             if ogg_match:
                 target_mp3 = vault_dir / f"preview_{bare_gid}_{message_id}.mp3"
                 if await self._transcode_to_mp3(Path(ogg_match), target_mp3):
-                    return str(target_mp3.resolve())
+                    return _memo_media(str(target_mp3.resolve()))
 
         if prefer_thumb:
             if found_thumbs:
-                return found_thumbs[0]
+                return _memo_media(found_thumbs[0])
             if found_previews:
-                return found_previews[0]
+                return _memo_media(found_previews[0])
         else:
             if found_previews:
-                return found_previews[0]
+                return _memo_media(found_previews[0])
             if found_thumbs:
-                return found_thumbs[0]
+                return _memo_media(found_thumbs[0])
 
-        # 3. If not cached, fetch via Telegram client if connected
+        # 3. If not cached, fetch via Telegram client if connected (bounded timeouts)
         if not self.client or not self.client.is_connected():
             return None
 
         try:
-            entity = await self.get_group_entity(group_id)
+            entity = await asyncio.wait_for(self.get_group_entity(group_id), timeout=8.0)
             if not entity:
                 return None
-            msg = await self.client.get_messages(entity, ids=message_id)
+            msg = await asyncio.wait_for(self.client.get_messages(entity, ids=message_id), timeout=10.0)
             if not msg or not getattr(msg, 'media', None):
                 return None
 
@@ -5049,12 +5077,12 @@ class SuperBanEngine:
                 thumb_target = vault_dir / f"thumb_{bare_gid}_{message_id}.jpg"
                 tmp_thumb = vault_dir / f"thumb_{bare_gid}_{message_id}_{secrets.token_hex(4)}.tmp"
                 try:
-                    downloaded = await self.client.download_media(msg, file=str(tmp_thumb), thumb=-1)
+                    downloaded = await asyncio.wait_for(self.client.download_media(msg, file=str(tmp_thumb), thumb=-1), timeout=12.0)
                 except Exception:
                     downloaded = None
                 if not downloaded:
                     try:
-                        downloaded = await self.client.download_media(msg, file=str(tmp_thumb), thumb=0)
+                        downloaded = await asyncio.wait_for(self.client.download_media(msg, file=str(tmp_thumb), thumb=0), timeout=12.0)
                     except Exception:
                         downloaded = None
                 if not downloaded and getattr(getattr(msg, 'media', None), 'document', None):
@@ -5062,7 +5090,7 @@ class SuperBanEngine:
                     if getattr(doc, 'thumbs', None) and len(doc.thumbs) > 0:
                         for th in reversed(doc.thumbs):
                             try:
-                                downloaded = await self.client.download_media(th, file=str(tmp_thumb))
+                                downloaded = await asyncio.wait_for(self.client.download_media(th, file=str(tmp_thumb)), timeout=10.0)
                                 if downloaded:
                                     break
                             except Exception:
@@ -5076,13 +5104,13 @@ class SuperBanEngine:
             if not downloaded and not is_tgs:
                 tmp_target = vault_dir / f"preview_{bare_gid}_{message_id}_{secrets.token_hex(4)}.tmp"
                 try:
-                    dl = await self.client.download_media(msg, file=str(tmp_target))
+                    dl = await asyncio.wait_for(self.client.download_media(msg, file=str(tmp_target)), timeout=15.0)
                 except Exception as dl_err:
                     # If file reference expired, refresh message once and retry
                     from telethon.errors import FileReferenceExpiredError
                     if isinstance(dl_err, FileReferenceExpiredError):
-                        msg = await self.client.get_messages(entity, ids=message_id)
-                        dl = await self.client.download_media(msg, file=str(tmp_target))
+                        msg = await asyncio.wait_for(self.client.get_messages(entity, ids=message_id), timeout=10.0)
+                        dl = await asyncio.wait_for(self.client.download_media(msg, file=str(tmp_target)), timeout=15.0)
                     else:
                         raise dl_err
                 if dl and Path(dl).exists() and Path(dl).stat().st_size > 0:
@@ -5150,12 +5178,15 @@ class SuperBanEngine:
             return None
 
         try:
-            entity = await self.client.get_entity(uid)
+            entity = await asyncio.wait_for(self.client.get_entity(uid), timeout=8.0)
             if not entity:
                 none_file.touch()
                 return None
 
-            dl = await self.client.download_profile_photo(entity, file=str(target_file), download_big=big)
+            dl = await asyncio.wait_for(
+                self.client.download_profile_photo(entity, file=str(target_file), download_big=big),
+                timeout=10.0,
+            )
             if dl and Path(dl).exists() and Path(dl).stat().st_size > 0:
                 return str(Path(dl).resolve())
             else:

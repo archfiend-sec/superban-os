@@ -722,6 +722,13 @@ class SentinelShield:
                         try:
                             if hasattr(self.db, "get_sentinel_db_counts"):
                                 total_intercepted, total_ghosts, operator_count = await self.db.get_sentinel_db_counts()
+                            elif hasattr(self.db, "_ro_fetchone"):
+                                r1 = await self.db._ro_fetchone("SELECT COUNT(*) FROM intercepted_messages")
+                                r2 = await self.db._ro_fetchone("SELECT COUNT(*) FROM intercepted_messages WHERE is_deleted = 1")
+                                r3 = await self.db._ro_fetchone("SELECT COUNT(*) FROM operator_clearances WHERE status = 'active'")
+                                total_intercepted = int(r1[0] or 0) if r1 else 0
+                                total_ghosts = int(r2[0] or 0) if r2 else 0
+                                operator_count = int(r3[0] or 0) if r3 else 0
                             elif hasattr(self.db, "cursor") and self.db.cursor is not None:
                                 async with self.db.lock:
                                     self.db.cursor.execute("SELECT COUNT(*) FROM intercepted_messages")
@@ -836,6 +843,10 @@ class SentinelShield:
                         try:
                             if hasattr(self.db, "get_recent_entities_summary"):
                                 recent_entities = await self.db.get_recent_entities_summary(limit=6)
+                            elif hasattr(self.db, "_ro_fetchall"):
+                                recent_entities = await self.db._ro_fetchall(
+                                    "SELECT entity_type, entity_value, group_title FROM extracted_entities ORDER BY id DESC LIMIT 6"
+                                )
                             elif hasattr(self.db, "cursor") and self.db.cursor is not None:
                                 async with self.db.lock:
                                     self.db.cursor.execute(

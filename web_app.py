@@ -202,7 +202,7 @@ async def main():
     _constrained_runtime = any(os.environ.get(k) for k in ("RENDER", "RENDER_SERVICE_ID", "DOCKER", "DYNO"))
 
     async def _runtime_health_monitor_loop():
-        poll_interval = 10.0 if _constrained_runtime else 30.0
+        poll_interval = 30.0
         while not getattr(engine, "_shutting_down", False):
             try:
                 await asyncio.sleep(poll_interval)
@@ -220,8 +220,8 @@ async def main():
                     if soft_lim is not None:
                         engine.sync_metrics["memory_soft_limit_mb"] = soft_lim
                 if rss_mb is not None and soft_lim is not None and hasattr(engine, "release_memory_pressure"):
-                    aggressive_at = soft_lim * (0.69 if _constrained_runtime else 0.80)
-                    soft_at = soft_lim * (0.58 if _constrained_runtime else 0.70)
+                    aggressive_at = soft_lim * (0.78 if _constrained_runtime else 0.85)
+                    soft_at = soft_lim * (0.68 if _constrained_runtime else 0.75)
                     if rss_mb >= aggressive_at:
                         mem_st = engine.release_memory_pressure(aggressive=True)
                         logger.warning(f"⚠️ Runtime memory pressure detected (RSS={mem_st['rss_mb']}MB / soft={mem_st['limit_mb']}MB, lag={lag_ms}ms) — trimmed caches, GC & malloc_trim")
